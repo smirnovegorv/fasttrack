@@ -5,7 +5,7 @@ use eframe::egui::{
     Stroke, TextEdit,
 };
 
-use crate::app::OpenIssue;
+use crate::model::OpenIssue;
 use crate::theme::*;
 use crate::widgets::{avatar, human_size};
 
@@ -13,6 +13,8 @@ use crate::widgets::{avatar, human_size};
 pub enum PanelAction {
     Close,
     SaveTitle(String),
+    StartEditTitle,
+    CancelEditTitle,
 }
 
 pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
@@ -71,8 +73,8 @@ pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
             Frame::NONE
                 .inner_margin(Margin::symmetric(20, 12))
                 .show(ui, |ui| {
-                    if let Some(save) = title(ui, open, &summary) {
-                        action = Some(PanelAction::SaveTitle(save));
+                    if let Some(next) = title(ui, open, &summary) {
+                        action = Some(next);
                     }
 
                     ui.add_space(10.0);
@@ -116,7 +118,9 @@ pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
 }
 
 /// Заголовок: текст без рамки, по клику — поле ввода с кнопками.
-fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<String> {
+///
+/// Панель не меняет состояние сама: она сообщает о намерении, а решает модель.
+fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<PanelAction> {
     if !open.title_editing {
         let label = ui.add(
             egui::Label::new(RichText::new(summary).font(bold(18.0)).color(TEXT))
@@ -125,11 +129,7 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Strin
         if label.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
-        if label.clicked() {
-            open.title_editing = true;
-            open.title_draft = summary.to_owned();
-        }
-        return None;
+        return label.clicked().then_some(PanelAction::StartEditTitle);
     }
 
     ui.add(
@@ -139,7 +139,7 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Strin
             .desired_width(f32::INFINITY),
     );
 
-    let mut save = None;
+    let mut action = None;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let draft = open.title_draft.trim();
@@ -150,15 +150,14 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Strin
             .add_enabled(can_save, egui::Button::new("Сохранить"))
             .clicked()
         {
-            save = Some(draft.to_owned());
+            action = Some(PanelAction::SaveTitle(draft.to_owned()));
         }
         if ui.button("Отмена").clicked() {
-            open.title_editing = false;
-            open.title_draft.clear();
+            action = Some(PanelAction::CancelEditTitle);
         }
     });
 
-    save
+    action
 }
 
 fn chips(

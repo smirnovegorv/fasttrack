@@ -9,6 +9,7 @@ mod board_view;
 mod config;
 mod issue_cache;
 mod issue_panel;
+mod model;
 mod smoke;
 mod theme;
 mod widgets;

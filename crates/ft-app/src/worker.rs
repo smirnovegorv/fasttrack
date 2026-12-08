@@ -48,7 +48,7 @@ const PREFETCH_CONCURRENCY: usize = 3;
 /// ручного нажатия «Показать».
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Command {
     /// Переключить организацию: пересоздать клиент и кеш картинок.
     SwitchOrganization(SavedOrganization),
