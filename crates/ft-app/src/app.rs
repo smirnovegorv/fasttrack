@@ -195,6 +195,19 @@ impl FastTrackerApp {
                         let effects = self.model.reload();
                         self.apply(effects);
                     }
+
+                    let can_write = !self.model.config().write_queues.is_empty();
+                    let new_issue =
+                        egui::Button::new(RichText::new("+ Задача").font(regular(12.5)));
+                    if ui
+                        .add_enabled(can_write, new_issue)
+                        .on_disabled_hover_text(
+                            "Запись запрещена: в настройках нет ни одной очереди",
+                        )
+                        .clicked()
+                    {
+                        self.model.open_new_issue();
+                    }
                 });
             });
     }
@@ -227,7 +240,85 @@ impl FastTrackerApp {
             }
             Some(PanelAction::StartEditTitle) => self.model.start_title_edit(),
             Some(PanelAction::CancelEditTitle) => self.model.cancel_title_edit(),
+            Some(PanelAction::StartEditDescription) => self.model.start_description_edit(),
+            Some(PanelAction::CancelEditDescription) => self.model.cancel_description_edit(),
+            Some(PanelAction::SaveDescription) => {
+                let effects = self.model.save_description();
+                self.apply(effects);
+            }
+            Some(PanelAction::SubmitComment) => {
+                let effects = self.model.submit_comment();
+                self.apply(effects);
+            }
             None => {}
+        }
+    }
+
+    /// Окно создания задачи.
+    fn new_issue_window(&mut self, ctx: &egui::Context) {
+        if !self.model.form.visible {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new("Новая задача")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.model.form.queue)
+                            .desired_width(160.0)
+                            .hint_text("ARCHGAN"),
+                    );
+                });
+                ui.add_space(6.0);
+
+                ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.model.form.summary)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Коротко о задаче"),
+                );
+                ui.add_space(6.0);
+
+                ui.label(RichText::new("Описание").font(regular(12.0)).color(MUTED));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.model.form.description)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Разметка Markdown, как в веб-клиенте"),
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let ready = !self.model.form.summary.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Создать"))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !keep_open || cancel {
+            self.model.close_new_issue();
+        }
+        if submit {
+            let effects = self.model.submit_new_issue();
+            self.apply(effects);
         }
     }
 
@@ -282,10 +373,14 @@ impl FastTrackerApp {
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 6)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let text = match &self.model.status {
-                        Status::Loading => "Загрузка…".to_owned(),
-                        Status::Ready => format!("Задач на доске: {}", self.model.issues.len()),
-                        Status::Failed(message) => format!("Ошибка: {message}"),
+                    // Сообщение о результате действия важнее счётчика.
+                    let text = match (&self.model.notice, &self.model.status) {
+                        (Some(notice), _) => notice.clone(),
+                        (None, Status::Loading) => "Загрузка…".to_owned(),
+                        (None, Status::Ready) => {
+                            format!("Задач на доске: {}", self.model.issues.len())
+                        }
+                        (None, Status::Failed(message)) => format!("Ошибка: {message}"),
                     };
                     ui.label(RichText::new(text).font(regular(11.5)).color(MUTED));
 
@@ -418,6 +513,7 @@ impl eframe::App for FastTrackerApp {
         self.top_bar(ui);
         self.details_panel(ui);
         self.bottom_bar(ui);
+        self.new_issue_window(ui.ctx());
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))

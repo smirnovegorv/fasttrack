@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ft_api::{
-    Credentials, IssuePatch, IssueQuery, Token, TrackerClient, TrackerWriter, UreqTransport,
-    WriteAccess,
+    Credentials, IssuePatch, IssueQuery, NewIssue, Token, TrackerClient, TrackerWriter,
+    UreqTransport, WriteAccess,
 };
 use ft_core::{Attachment, Board, Comment, Issue, IssueKey};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
@@ -71,6 +71,22 @@ pub enum Command {
         key: IssueKey,
         summary: String,
     },
+    /// Сохранить описание задачи.
+    SetDescription {
+        key: IssueKey,
+        description: String,
+    },
+    /// Создать задачу в очереди.
+    CreateIssue {
+        queue: String,
+        summary: String,
+        description: String,
+    },
+    /// Добавить комментарий.
+    AddComment {
+        key: IssueKey,
+        text: String,
+    },
     /// Перевести задачу в статус: так работает перетаскивание между колонками.
     MoveIssue {
         key: IssueKey,
@@ -110,6 +126,13 @@ pub enum Event {
     /// Переход выполнен.
     IssueMoved {
         key: IssueKey,
+    },
+    /// Задача создана.
+    IssueCreated(Box<Issue>),
+    /// Комментарий добавлен.
+    CommentAdded {
+        key: IssueKey,
+        comment: Comment,
     },
     /// Переход не удался: карточку нужно вернуть на место.
     MoveFailed {
@@ -421,16 +444,7 @@ fn run(
                     Ok(issue) => {
                         // Кеш приводим к новому состоянию, чтобы следующий
                         // клик не показал старый заголовок.
-                        let extras = issues.get(&key).and_then(|entry| entry.extras.clone());
-                        issues.put(
-                            key,
-                            match extras {
-                                Some((comments, attachments)) => {
-                                    CachedIssue::full(issue.clone(), comments, attachments)
-                                }
-                                None => CachedIssue::text_only(issue.clone()),
-                            },
-                        );
+                        remember_issue(&mut issues, &issue);
                         emit(
                             &events,
                             &ctx,
@@ -440,6 +454,61 @@ fn run(
                             },
                         );
                     }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::SetDescription { key, description } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match writer.update_issue(&key, &IssuePatch::new().description(description)) {
+                    Ok(issue) => {
+                        remember_issue(&mut issues, &issue);
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::IssueOpened {
+                                issue: Box::new(issue),
+                                cached: false,
+                            },
+                        );
+                    }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::CreateIssue {
+                queue,
+                summary,
+                description,
+            } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let draft = NewIssue::new(queue, summary).description(description);
+
+                match writer.create_issue(&draft) {
+                    Ok(issue) => {
+                        remember_issue(&mut issues, &issue);
+                        emit(&events, &ctx, Event::IssueCreated(Box::new(issue)));
+                    }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::AddComment { key, text } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match writer.add_comment(&key, &text) {
+                    Ok(comment) => emit(&events, &ctx, Event::CommentAdded { key, comment }),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }
@@ -565,6 +634,22 @@ fn execute_transition(
 fn mentions_resolution(message: &str) -> bool {
     let lowered = message.to_lowercase();
     lowered.contains("резолюц") || lowered.contains("resolution")
+}
+
+/// Кладёт задачу в кеш после записи: следующий клик покажет свежие данные.
+fn remember_issue(issues: &mut IssueCache, issue: &Issue) {
+    let extras = issues
+        .get(&issue.key)
+        .and_then(|entry| entry.extras.clone());
+    issues.put(
+        issue.key.clone(),
+        match extras {
+            Some((comments, attachments)) => {
+                CachedIssue::full(issue.clone(), comments, attachments)
+            }
+            None => CachedIssue::text_only(issue.clone()),
+        },
+    );
 }
 
 fn emit(events: &Sender<Event>, ctx: &egui::Context, event: Event) {

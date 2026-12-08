@@ -18,6 +18,10 @@ pub enum PanelAction {
     SaveTitle(String),
     StartEditTitle,
     CancelEditTitle,
+    StartEditDescription,
+    CancelEditDescription,
+    SaveDescription,
+    SubmitComment,
 }
 
 pub fn show(
@@ -108,14 +112,18 @@ pub fn show(
                     // У карточки с доски описания нет: показываем заглушку,
                     // пока не придёт полная задача.
                     if open.full {
-                        description_section(ui, open, images);
+                        if let Some(next) = description_section(ui, open, images) {
+                            action = Some(next);
+                        }
                     } else {
                         loading(ui, "Описание");
                     }
                     ui.add_space(16.0);
                     attachments(ui, open);
                     ui.add_space(16.0);
-                    comments(ui, open);
+                    if let Some(next) = comments(ui, open) {
+                        action = Some(next);
+                    }
                 });
         });
 
@@ -211,19 +219,64 @@ fn chip(ui: &mut egui::Ui, text: &str, kind: &str) {
 
 fn description_section(
     ui: &mut egui::Ui,
-    open: &OpenIssue,
+    open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
-) {
+) -> Option<PanelAction> {
     let Some(issue) = &open.issue else {
-        return;
+        return None;
     };
-    if issue.description.trim().is_empty() {
-        return;
-    }
+    let description = issue.description.clone();
+    let key = issue.key.clone();
+    let editing = open.description_editing;
+    let mut action = None;
 
-    ui.label(RichText::new("Описание").font(bold(13.0)).color(MUTED));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Описание").font(bold(13.0)).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !editing
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("Редактировать").font(regular(11.0)))
+                            .frame(false),
+                    )
+                    .clicked()
+            {
+                action = Some(PanelAction::StartEditDescription);
+            }
+        });
+    });
     ui.add_space(6.0);
 
+    if editing {
+        ui.add(
+            TextEdit::multiline(&mut open.description_draft)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .font(mono(12.0))
+                .hint_text("Разметка Markdown, как в веб-клиенте"),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Сохранить").clicked() {
+                action = Some(PanelAction::SaveDescription);
+            }
+            if ui.button("Отмена").clicked() {
+                action = Some(PanelAction::CancelEditDescription);
+            }
+        });
+        return action;
+    }
+
+    if description.trim().is_empty() {
+        ui.label(
+            RichText::new("Описание пустое")
+                .font(regular(12.0))
+                .color(MUTED),
+        );
+        return action;
+    }
+
+    let attachments = open.attachments.as_deref().unwrap_or(&[]);
     Frame::NONE
         .fill(PANEL)
         .corner_radius(CornerRadius::same(8))
@@ -231,12 +284,14 @@ fn description_section(
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             let context = DescriptionContext {
-                issue: &issue.key,
-                attachments: open.attachments.as_deref().unwrap_or(&[]),
+                issue: &key,
+                attachments,
                 images,
             };
-            description::show(ui, &issue.description, &context);
+            description::show(ui, &description, &context);
         });
+
+    action
 }
 
 fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
@@ -276,46 +331,70 @@ fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
     }
 }
 
-fn comments(ui: &mut egui::Ui, open: &OpenIssue) {
-    let Some(comments) = &open.comments else {
+fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
+    let Some(count) = open.comments.as_ref().map(Vec::len) else {
         loading(ui, "Комментарии");
-        return;
+        return None;
     };
 
     ui.label(
-        RichText::new(format!("Комментарии · {}", comments.len()))
+        RichText::new(format!("Комментарии · {count}"))
             .font(bold(13.0))
             .color(MUTED),
     );
     ui.add_space(6.0);
 
-    if comments.is_empty() {
+    if count == 0 {
         ui.label(
             RichText::new("Комментариев нет")
                 .font(regular(12.0))
                 .color(MUTED),
         );
-        return;
+        ui.add_space(8.0);
     }
 
-    for comment in comments {
-        Frame::NONE
-            .fill(PANEL)
-            .corner_radius(CornerRadius::same(8))
-            .stroke(Stroke::new(1.0, BORDER))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(author) = &comment.author {
-                        avatar(ui, author, 20.0);
-                        ui.label(RichText::new(&author.display).font(bold(12.5)).color(TEXT));
-                    }
+    if let Some(comments) = &open.comments {
+        for comment in comments {
+            Frame::NONE
+                .fill(PANEL)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0, BORDER))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(author) = &comment.author {
+                            avatar(ui, author, 20.0);
+                            ui.label(RichText::new(&author.display).font(bold(12.5)).color(TEXT));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&comment.text).font(regular(13.0)).color(TEXT));
                 });
-                ui.add_space(4.0);
-                ui.label(RichText::new(&comment.text).font(regular(13.0)).color(TEXT));
-            });
-        ui.add_space(6.0);
+            ui.add_space(6.0);
+        }
     }
+
+    // Поле нового комментария.
+    ui.add(
+        TextEdit::multiline(&mut open.comment_draft)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text("Написать комментарий…"),
+    );
+    ui.add_space(6.0);
+
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let ready = !open.comment_draft.trim().is_empty();
+        if ui
+            .add_enabled(ready, egui::Button::new("Отправить"))
+            .clicked()
+        {
+            action = Some(PanelAction::SubmitComment);
+        }
+    });
+
+    action
 }
 
 fn loading(ui: &mut egui::Ui, what: &str) {

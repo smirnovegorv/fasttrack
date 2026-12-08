@@ -42,6 +42,9 @@ pub struct OpenIssue {
     pub attachments: Option<Vec<Attachment>>,
     pub title_editing: bool,
     pub title_draft: String,
+    pub description_editing: bool,
+    pub description_draft: String,
+    pub comment_draft: String,
 }
 
 impl std::fmt::Debug for OpenIssue {
@@ -65,6 +68,9 @@ impl OpenIssue {
             attachments: None,
             title_editing: false,
             title_draft: String::new(),
+            description_editing: false,
+            description_draft: String::new(),
+            comment_draft: String::new(),
         }
     }
 
@@ -72,6 +78,15 @@ impl OpenIssue {
         self.issue = Some(issue);
         self.full = true;
     }
+}
+
+/// Черновик новой задачи.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewIssueForm {
+    pub visible: bool,
+    pub queue: String,
+    pub summary: String,
+    pub description: String,
 }
 
 /// Состояние окна целиком.
@@ -85,6 +100,10 @@ pub struct BoardModel {
     pub selected: Option<IssueKey>,
     pub open: Option<OpenIssue>,
     pub query: String,
+    /// Форма создания задачи.
+    pub form: NewIssueForm,
+    /// Сообщение о результате действия: «задача создана» и подобное.
+    pub notice: Option<String>,
     /// Какие обложки уже запрошены: повторно не просим.
     requested_images: std::collections::HashSet<String>,
     /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
@@ -104,6 +123,8 @@ impl BoardModel {
             selected: None,
             open: None,
             query: String::new(),
+            form: NewIssueForm::default(),
+            notice: None,
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
         }
@@ -210,6 +231,40 @@ impl BoardModel {
             Event::Cover { .. } => Vec::new(),
             Event::IssueMoved { key } => {
                 self.pending_moves.remove(&key);
+                Vec::new()
+            }
+            Event::IssueCreated(issue) => {
+                let issue = *issue;
+                // Форма закрывается только по подтверждению сервера.
+                self.form = NewIssueForm::default();
+                self.notice = Some(format!("Задача {} создана", issue.key));
+
+                // Если задача попала на текущую доску, показываем её сразу;
+                // иначе перечитываем доску: правило отбора могло её не взять.
+                if self
+                    .board
+                    .as_ref()
+                    .is_some_and(|board| issue.is_on_board(board.id))
+                {
+                    self.issues.insert(0, issue);
+                    Vec::new()
+                } else {
+                    self.reload()
+                }
+            }
+            Event::CommentAdded { key, comment } => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    open.comments.get_or_insert_with(Vec::new).push(comment);
+                    open.comment_draft.clear();
+                }
+                if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
+                    card.comments_count += 1;
+                }
+                if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    if let Some(issue) = open.issue.as_mut() {
+                        issue.comments_count += 1;
+                    }
+                }
                 Vec::new()
             }
             Event::MoveFailed { key, message } => {
@@ -335,6 +390,9 @@ impl BoardModel {
 
     /// Открывает задачу: карточка с доски даёт мгновенный предпросмотр.
     pub fn open_issue(&mut self, key: IssueKey) -> Vec<Effect> {
+        // Сообщение о прошлом действии больше не актуально.
+        self.notice = None;
+
         let preview = self.issues.iter().find(|issue| issue.key == key).cloned();
 
         self.selected = Some(key.clone());
@@ -446,6 +504,136 @@ impl BoardModel {
                 issue.status = status;
             }
         }
+    }
+
+    /// Показывает форму новой задачи.
+    pub fn open_new_issue(&mut self) {
+        // По умолчанию берём первую очередь, в которую разрешена запись.
+        let queue = self
+            .config
+            .write_queues
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        self.form = NewIssueForm {
+            visible: true,
+            queue,
+            summary: String::new(),
+            description: String::new(),
+        };
+    }
+
+    pub fn close_new_issue(&mut self) {
+        self.form = NewIssueForm::default();
+    }
+
+    /// Отправляет новую задачу на создание.
+    ///
+    /// Проверки до запроса: без заголовка Трекер откажет, а в чужую очередь
+    /// писать нельзя — об этом лучше сказать сразу.
+    pub fn submit_new_issue(&mut self) -> Vec<Effect> {
+        let summary = self.form.summary.trim().to_owned();
+        let queue = self.form.queue.trim().to_owned();
+
+        if summary.is_empty() {
+            self.notice = Some("Нужен заголовок задачи".to_owned());
+            return Vec::new();
+        }
+        if queue.is_empty() {
+            self.notice = Some("Нужна очередь".to_owned());
+            return Vec::new();
+        }
+        if !self.allows_queue(&queue) {
+            self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
+            return Vec::new();
+        }
+
+        vec![Effect::Worker(Command::CreateIssue {
+            queue,
+            summary,
+            description: self.form.description.clone(),
+        })]
+    }
+
+    /// Отправляет комментарий к открытой задаче.
+    pub fn submit_comment(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        let text = open.comment_draft.trim().to_owned();
+        if text.is_empty() {
+            return Vec::new();
+        }
+
+        let key = open.key.clone();
+        let queue = open
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
+
+        if let Some(queue) = &queue {
+            if !self.allows_queue(queue) {
+                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
+                return Vec::new();
+            }
+        }
+
+        vec![Effect::Worker(Command::AddComment { key, text })]
+    }
+
+    pub fn start_description_edit(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(issue) = &open.issue else {
+            return;
+        };
+        open.description_draft = issue.description.clone();
+        open.description_editing = true;
+    }
+
+    pub fn cancel_description_edit(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.description_editing = false;
+            open.description_draft.clear();
+        }
+    }
+
+    /// Сохраняет описание открытой задачи.
+    pub fn save_description(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        let key = open.key.clone();
+        let queue = open
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
+
+        if let Some(queue) = &queue {
+            if !self.allows_queue(queue) {
+                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
+                return Vec::new();
+            }
+        }
+
+        let Some(open) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let description = std::mem::take(&mut open.description_draft);
+        open.description_editing = false;
+
+        vec![Effect::Worker(Command::SetDescription { key, description })]
+    }
+
+    /// Разрешена ли запись в очередь.
+    fn allows_queue(&self, queue: &str) -> bool {
+        self.config
+            .write_queues
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(queue))
     }
 
     /// Просит картинки, вставленные в описание задачи.
@@ -1025,5 +1213,242 @@ mod tests {
         let back = model.move_issue_to_status(&key("A-1"), "needInfo");
         assert_eq!(model.issues[0].status.key, "needInfo");
         assert!(!back.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use ft_core::EntityRef;
+
+    fn key(text: &str) -> IssueKey {
+        IssueKey::parse(text).expect("ключ корректен")
+    }
+
+    fn issue(text: &str) -> Issue {
+        Issue {
+            key: key(text),
+            summary: format!("Задача {text}"),
+            description: "Старое описание".to_owned(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: Some(EntityRef::new("1", "ARCHGAN", "Генератор")),
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            cover: None,
+        }
+    }
+
+    fn board() -> Board {
+        Board {
+            id: 5,
+            name: "Пять".to_owned(),
+            columns: Vec::new(),
+            use_ranking: false,
+        }
+    }
+
+    /// Модель с открытой задачей и разрешённой записью в ARCHGAN.
+    fn ready() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.write_queues = vec!["ARCHGAN".to_owned()];
+
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: board(),
+            issues: vec![issue("A-1")],
+        });
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+        model
+    }
+
+    #[test]
+    fn new_issue_form_starts_with_allowed_queue() {
+        let mut model = ready();
+        model.open_new_issue();
+
+        assert!(model.form.visible);
+        assert_eq!(model.form.queue, "ARCHGAN");
+    }
+
+    #[test]
+    fn new_issue_needs_a_summary() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "   ".to_owned();
+
+        let effects = model.submit_new_issue();
+
+        assert!(effects.is_empty());
+        assert!(model.form.visible, "форма не закрывается до ответа сервера");
+        assert!(matches!(&model.notice, Some(text) if text.contains("заголовок")));
+    }
+
+    #[test]
+    fn new_issue_in_foreign_queue_is_refused() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.queue = "APARTMENTS".to_owned();
+        model.form.summary = "Задача".to_owned();
+
+        let effects = model.submit_new_issue();
+
+        assert!(effects.is_empty(), "запрос в чужую очередь не уходит");
+        assert!(matches!(&model.notice, Some(text) if text.contains("APARTMENTS")));
+    }
+
+    #[test]
+    fn new_issue_emits_create_command() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "  Новая задача  ".to_owned();
+        model.form.description = "Описание".to_owned();
+
+        let effects = model.submit_new_issue();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::CreateIssue { queue, summary, description })]
+                if queue == "ARCHGAN" && summary == "Новая задача" && description == "Описание"
+        ));
+    }
+
+    #[test]
+    fn created_issue_closes_form_and_appears_on_board() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "Новая".to_owned();
+
+        let mut created = issue("A-7");
+        created.board_ids = vec![5];
+        model.on_event(Event::IssueCreated(Box::new(created)));
+
+        assert!(!model.form.visible);
+        assert_eq!(model.issues.len(), 2);
+        assert_eq!(model.issues[0].key.as_str(), "A-7");
+        assert!(matches!(&model.notice, Some(text) if text.contains("A-7")));
+    }
+
+    #[test]
+    fn created_issue_from_other_board_reloads() {
+        let mut model = ready();
+        let mut created = issue("B-1");
+        created.board_ids = vec![9];
+
+        let effects = model.on_event(Event::IssueCreated(Box::new(created)));
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::LoadBoard { board_id: 5, .. })]
+        ));
+    }
+
+    #[test]
+    fn comment_is_sent() {
+        let mut model = ready();
+        model.open.as_mut().expect("задача открыта").comment_draft = "  Проверил  ".to_owned();
+
+        let effects = model.submit_comment();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::AddComment { text, .. })] if text == "Проверил"
+        ));
+    }
+
+    #[test]
+    fn empty_comment_is_not_sent() {
+        let mut model = ready();
+        model.open.as_mut().expect("задача открыта").comment_draft = "   ".to_owned();
+
+        assert!(model.submit_comment().is_empty());
+    }
+
+    #[test]
+    fn added_comment_appears_and_counter_grows() {
+        let mut model = ready();
+        model.open.as_mut().expect("задача открыта").comment_draft = "Текст".to_owned();
+
+        model.on_event(Event::CommentAdded {
+            key: key("A-1"),
+            comment: Comment {
+                id: "1".to_owned(),
+                text: "Текст".to_owned(),
+                author: None,
+                created_at: None,
+            },
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(open.comments.as_ref().map(Vec::len), Some(1));
+        assert!(
+            open.comment_draft.is_empty(),
+            "поле очищается после отправки"
+        );
+        assert_eq!(model.issues[0].comments_count, 1);
+    }
+
+    #[test]
+    fn description_edit_uses_the_draft() {
+        let mut model = ready();
+        model.start_description_edit();
+
+        let open = model.open.as_mut().expect("задача открыта");
+        assert!(open.description_editing);
+        assert_eq!(open.description_draft, "Старое описание");
+        open.description_draft = "Новое описание".to_owned();
+
+        let effects = model.save_description();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::SetDescription { description, .. })]
+                if description == "Новое описание"
+        ));
+        assert!(
+            !model
+                .open
+                .as_ref()
+                .expect("задача открыта")
+                .description_editing
+        );
+    }
+
+    #[test]
+    fn description_edit_can_be_cancelled() {
+        let mut model = ready();
+        model.start_description_edit();
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .description_draft = "Новое".to_owned();
+
+        model.cancel_description_edit();
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert!(!open.description_editing);
+        assert!(open.description_draft.is_empty());
+    }
+
+    #[test]
+    fn writing_is_refused_without_permission() {
+        let mut model = ready();
+        model.config.write_queues = Vec::new();
+        model.open.as_mut().expect("задача открыта").comment_draft = "Текст".to_owned();
+
+        assert!(model.submit_comment().is_empty());
+        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
     }
 }
