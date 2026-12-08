@@ -427,3 +427,18 @@ fn issue_with_broken_key_is_rejected() {
 
     assert!(matches!(error, ApiError::Domain(_)));
 }
+
+#[test]
+fn dismissed_users_are_not_offered() {
+    let client = cloud_client(FakeTransport::ok("users.json"));
+    let users = client.users().expect("список получен");
+
+    assert_eq!(users.len(), 2, "уволенный аккаунт не попадает в список");
+    let logins: Vec<&str> = users
+        .iter()
+        .filter_map(|user| user.login.as_deref())
+        .collect();
+    assert!(logins.contains(&"active.user"));
+    assert!(logins.contains(&"another.active"));
+    assert!(!logins.contains(&"former.user"));
+}

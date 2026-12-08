@@ -88,6 +88,9 @@ pub struct UserDto {
     pub display: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    /// Уволен: аккаунт остался, но человек в организации больше не работает.
+    #[serde(default)]
+    pub dismissed: bool,
 }
 
 impl UserDto {

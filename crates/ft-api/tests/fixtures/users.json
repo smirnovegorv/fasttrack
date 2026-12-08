@@ -1,0 +1,38 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/users/1001",
+    "uid": 1001,
+    "login": "active.user",
+    "firstName": "Активный",
+    "lastName": "Сотрудник",
+    "display": "Активный Сотрудник",
+    "email": "active@example.com",
+    "external": false,
+    "hasLicense": true,
+    "dismissed": false
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/users/1002",
+    "uid": 1002,
+    "login": "former.user",
+    "firstName": "Бывший",
+    "lastName": "Сотрудник",
+    "display": "Бывший Сотрудник",
+    "email": "former@example.com",
+    "external": false,
+    "hasLicense": false,
+    "dismissed": true
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/users/1003",
+    "uid": 1003,
+    "login": "another.active",
+    "firstName": "Ещё",
+    "lastName": "Активный",
+    "display": "Ещё Активный",
+    "email": "another@example.com",
+    "external": false,
+    "hasLicense": true,
+    "dismissed": false
+  }
+]

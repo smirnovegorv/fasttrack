@@ -127,9 +127,16 @@ impl<T: HttpTransport> TrackerClient<T> {
     }
 
     /// Сотрудники организации: из них выбирается исполнитель.
+    ///
+    /// Уволенные не попадают в список: у них остаётся аккаунт, но назначать
+    /// им задачи бессмысленно. Признак — поле `dismissed` в ответе.
     pub fn users(&self) -> Result<Vec<User>, ApiError> {
         let dtos: Vec<dto::UserDto> = self.get("/users", &page_query())?;
-        Ok(dtos.iter().map(convert::user).collect())
+        Ok(dtos
+            .iter()
+            .filter(|user| !user.dismissed)
+            .map(convert::user)
+            .collect())
     }
 
     pub fn links(&self, key: &IssueKey) -> Result<Vec<Link>, ApiError> {
