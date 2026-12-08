@@ -32,6 +32,10 @@ pub struct FastTrackerApp {
     widths: HashMap<String, f32>,
     /// Высота самой длинной колонки: по ней выравниваются остальные.
     board_height: f32,
+    /// Номер открытия панели задачи: с ним сбрасывается её ширина.
+    panel_generation: u32,
+    /// Была ли панель открыта на прошлом кадре.
+    panel_was_open: bool,
     new_org_id: String,
     new_org_title: String,
     /// Идущий вход через Яндекс: пока он не закончился, окно показывает
@@ -59,6 +63,8 @@ impl FastTrackerApp {
             images: HashMap::new(),
             widths: HashMap::new(),
             board_height: 0.0,
+            panel_generation: 0,
+            panel_was_open: false,
             new_org_id: String::new(),
             new_org_title: String::new(),
             login: None,
@@ -250,18 +256,28 @@ impl FastTrackerApp {
     }
 
     fn details_panel(&mut self, ui: &mut egui::Ui) {
+        // Каждое открытие задачи начинается с половины ширины окна: ширину
+        // запоминает сам egui, поэтому новое открытие получает новый номер.
+        let is_open = self.model.open.is_some();
+        if is_open && !self.panel_was_open {
+            self.panel_generation = self.panel_generation.wrapping_add(1);
+        }
+        self.panel_was_open = is_open;
+
         if self.model.open.is_none() {
             return;
         }
 
+        let half = (ui.ctx().content_rect().width() * 0.5).clamp(360.0, 980.0);
+
         // Поля берём по отдельности: панели нужен доступ и к открытой задаче,
         // и к текстурам картинок одновременно.
         let Self { model, images, .. } = self;
-        let response = egui::Panel::right("issue_panel")
+        let response = egui::Panel::right(("issue_panel", self.panel_generation))
             // Ширину можно менять, потянув за левый край.
             .resizable(true)
-            .default_size(470.0)
-            .size_range(340.0..=900.0)
+            .default_size(half)
+            .size_range(340.0..=1200.0)
             .show_separator_line(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {

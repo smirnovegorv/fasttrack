@@ -39,6 +39,80 @@ pub fn brand(ui: &mut egui::Ui) {
     });
 }
 
+/// Значок вложения: плитка с картинкой или файлом, имя — в подсказке.
+///
+/// Вложения показываются строкой мелких плиток: столбец с именами занимал
+/// пол-экрана и сдвигал комментарии вниз.
+pub fn attachment_tile(ui: &mut egui::Ui, is_image: bool, name: &str, size: u64) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let hovered = response.hovered();
+
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(7),
+        if hovered { GHOST } else { PANEL },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0, if hovered { ACCENT } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let color = if hovered { ACCENT } else { MUTED };
+    let stroke = egui::Stroke::new(1.3, color);
+    let inner = rect.shrink(9.0);
+
+    if is_image {
+        // Рамка с горкой и солнцем — узнаваемый значок картинки.
+        ui.painter().rect_stroke(
+            inner,
+            egui::CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(inner.left() + 1.5, inner.bottom() - 1.5),
+                egui::pos2(inner.center().x - 1.0, inner.center().y + 0.5),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(inner.center().x - 1.0, inner.center().y + 0.5),
+                egui::pos2(inner.right() - 1.5, inner.bottom() - 1.5),
+            ],
+            stroke,
+        );
+        ui.painter().circle_filled(
+            egui::pos2(inner.right() - 3.5, inner.top() + 3.0),
+            1.2,
+            color,
+        );
+    } else {
+        // Лист с загнутым углом.
+        ui.painter().rect_stroke(
+            inner,
+            egui::CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(inner.right() - 4.0, inner.top()),
+                egui::pos2(inner.right(), inner.top() + 4.0),
+            ],
+            stroke,
+        );
+    }
+
+    response.on_hover_text(format!("{name} · {}", human_size(size)))
+}
+
 /// Основное действие: залитая кнопка во всю ширину.
 ///
 /// Недоступная кнопка становится серой: полупрозрачный синий с белым текстом

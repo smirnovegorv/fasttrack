@@ -50,6 +50,9 @@ pub struct OpenIssue {
     pub comment_draft: String,
     /// Поле срока: дата вводится текстом.
     pub deadline_draft: String,
+    /// Раздел «Параметры задачи» раскрыт: по умолчанию он свёрнут, чтобы
+    /// текст и комментарии были видны сразу.
+    pub parameters_open: bool,
 }
 
 impl std::fmt::Debug for OpenIssue {
@@ -78,6 +81,7 @@ impl OpenIssue {
             description_draft: String::new(),
             comment_draft: String::new(),
             deadline_draft: String::new(),
+            parameters_open: false,
         }
     }
 

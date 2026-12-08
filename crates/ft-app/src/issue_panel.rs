@@ -11,7 +11,7 @@ use ft_core::IssueKey;
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
-use crate::widgets::{avatar, human_size, icon_button, Icon};
+use crate::widgets::{attachment_tile, avatar, icon_button, Icon};
 
 #[derive(Debug)]
 pub enum PanelAction {
@@ -128,10 +128,27 @@ pub fn show(
                         loading(ui, "Описание");
                     }
 
-                    // Свойства и их правка — ниже текста, как в веб-клиенте.
-                    ui.add_space(16.0);
-                    if let Some(next) = fields_block(ui, open, dictionaries) {
-                        action = Some(next);
+                    // Правка свойств — ниже текста и свёрнута: чаще всего
+                    // задачу открывают читать, а не менять поля.
+                    ui.add_space(14.0);
+                    let arrow = if open.parameters_open { "v" } else { ">" };
+                    let header = ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("{arrow} Параметры задачи"))
+                                .font(bold(13.0))
+                                .color(MUTED),
+                        )
+                        .frame(false),
+                    );
+                    if header.clicked() {
+                        open.parameters_open = !open.parameters_open;
+                    }
+
+                    if open.parameters_open {
+                        ui.add_space(10.0);
+                        if let Some(next) = fields_block(ui, open, dictionaries) {
+                            action = Some(next);
+                        }
                     }
 
                     ui.add_space(16.0);
@@ -444,32 +461,19 @@ fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
         return;
     }
 
-    ui.label(
-        RichText::new(format!("Вложения · {}", attachments.len()))
-            .font(bold(13.0))
-            .color(MUTED),
-    );
-    ui.add_space(6.0);
-
-    for attachment in attachments {
-        ui.horizontal(|ui| {
-            let mark = if attachment.is_image() {
-                "картинка"
-            } else {
-                "файл"
-            };
-            ui.label(
-                RichText::new(&attachment.name)
-                    .font(regular(12.5))
-                    .color(TEXT),
-            );
-            ui.label(
-                RichText::new(format!("{mark}, {}", human_size(attachment.size)))
-                    .font(regular(11.0))
-                    .color(MUTED),
-            );
-        });
-    }
+    // Плитки в строку: столбец с именами файлов отодвигал комментарии
+    // за нижний край окна.
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Вложения · {}", attachments.len()))
+                .font(bold(13.0))
+                .color(MUTED),
+        );
+        ui.add_space(6.0);
+        for attachment in attachments {
+            attachment_tile(ui, attachment.is_image(), &attachment.name, attachment.size);
+        }
+    });
 }
 
 fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
