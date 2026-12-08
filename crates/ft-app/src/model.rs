@@ -244,7 +244,15 @@ impl BoardModel {
                 }));
                 effects
             }
-            Event::BoardPage { issues, has_more } => {
+            Event::BoardPage {
+                board_id,
+                issues,
+                has_more,
+            } => {
+                // Страница пришла для прежней доски — не наше дело.
+                if self.board.as_ref().map(|board| board.id) != Some(board_id) {
+                    return Vec::new();
+                }
                 // Догруженные задачи добавляем в конец, повторы пропускаем:
                 // за время загрузки доска могла обновиться.
                 for issue in issues {
@@ -1948,6 +1956,7 @@ mod page_tests {
     fn loaded_page_is_appended_without_duplicates() {
         let mut model = ready();
         model.on_event(Event::BoardPage {
+            board_id: 5,
             issues: vec![issue("A-1"), issue("A-2")],
             has_more: false,
         });
@@ -1961,6 +1970,7 @@ mod page_tests {
     fn last_page_stops_the_button() {
         let mut model = ready();
         model.on_event(Event::BoardPage {
+            board_id: 5,
             issues: vec![issue("A-2")],
             has_more: false,
         });
@@ -1972,6 +1982,7 @@ mod page_tests {
     fn refresh_after_paging_keeps_all_issues() {
         let mut model = ready();
         model.on_event(Event::BoardPage {
+            board_id: 5,
             issues: vec![issue("A-2")],
             has_more: false,
         });

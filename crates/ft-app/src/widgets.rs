@@ -35,22 +35,15 @@ pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32) {
 }
 
 /// Цвет приоритета по ключу Трекера.
+///
+/// Ключи задаёт сам Трекер: blocker, critical, important, normal, minor,
+/// minimal, trivial.
 pub fn priority_color(key: &str) -> Color32 {
     match key {
-        "critical" | "blocker" => Color32::from_rgb(0xDE, 0x35, 0x35),
-        "high" => Color32::from_rgb(0xE8, 0x84, 0x1B),
-        "low" | "trivial" => Color32::from_rgb(0x94, 0x9E, 0xAD),
-        _ => Color32::from_rgb(0x2F, 0x6F, 0xED),
-    }
-}
-
-/// Короткая метка приоритета.
-pub fn priority_badge(key: &str) -> &'static str {
-    match key {
-        "critical" | "blocker" => "P1",
-        "high" => "P2",
-        "low" | "trivial" => "P4",
-        _ => "P3",
+        "blocker" | "critical" => Color32::from_rgb(0xDE, 0x35, 0x35),
+        "important" => Color32::from_rgb(0xE8, 0x84, 0x1B),
+        "normal" => Color32::from_rgb(0x2F, 0x6F, 0xED),
+        _ => Color32::from_rgb(0x94, 0x9E, 0xAD),
     }
 }
 
@@ -142,10 +135,13 @@ pub fn human_size(bytes: u64) -> String {
 
 /// Цвет статуса по его категории.
 ///
-/// Категории задаёт Трекер: `new`, `inProgress`, `done`, `cancelled`.
+/// Категории задаёт Трекер: `new`, `paused`, `inProgress`, `done`, `cancelled`.
+/// `paused` — это ожидание («требуется информация», «ожидает деплоя»),
+/// в веб-клиенте такие статусы жёлтые.
 pub fn status_color(category: Option<&str>) -> Color32 {
     match category {
         Some("inProgress") => ACCENT,
+        Some("paused") => Color32::from_rgb(0xB0, 0x7A, 0x00),
         Some("done") => Color32::from_rgb(0x1E, 0x9E, 0x62),
         Some("cancelled") => Color32::from_rgb(0xC0, 0x39, 0x39),
         Some("new") | None => Color32::from_rgb(0x5C, 0x6B, 0x85),
@@ -199,15 +195,6 @@ mod tests {
         assert_eq!(human_size(512), "512 Б");
         assert_eq!(human_size(509_423), "497 КБ");
         assert_eq!(human_size(2_231_462), "2,1 МБ");
-    }
-
-    #[test]
-    fn priorities_map_to_badges() {
-        assert_eq!(priority_badge("critical"), "P1");
-        assert_eq!(priority_badge("high"), "P2");
-        assert_eq!(priority_badge("normal"), "P3");
-        assert_eq!(priority_badge("low"), "P4");
-        assert_eq!(priority_badge("unknown"), "P3");
     }
 
     #[test]

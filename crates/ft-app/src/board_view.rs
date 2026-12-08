@@ -13,7 +13,7 @@ use eframe::egui::{
 use ft_core::{Board, BoardColumn, Issue, IssueKey};
 
 use crate::theme::*;
-use crate::widgets::{avatar, human_duration, priority_badge, priority_color, status_color};
+use crate::widgets::{avatar, human_duration, priority_color, status_color};
 
 /// Ширина колонки по умолчанию и пределы растягивания.
 pub const COLUMN_WIDTH_DEFAULT: f32 = 300.0;
@@ -378,8 +378,8 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(priority) = &issue.priority {
                 ui.label(
-                    RichText::new(priority_badge(&priority.key))
-                        .font(mono(10.0))
+                    RichText::new(&priority.display)
+                        .font(regular(10.5))
                         .color(priority_color(&priority.key)),
                 );
             }
@@ -399,6 +399,7 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
         let color = status_color(issue.status_category.as_deref());
         let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, color);
+        ui.add_space(5.0);
         ui.label(
             RichText::new(&issue.status.display)
                 .font(regular(10.5))

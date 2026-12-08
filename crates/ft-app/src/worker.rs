@@ -50,6 +50,13 @@ const CACHE_CAPACITY: usize = 64;
 const PREFETCH_LIMIT: usize = 24;
 const PREFETCH_CONCURRENCY: usize = 3;
 
+/// Сколько страниц доски грузим автоматически: 10 × 100 = 1000 задач.
+///
+/// Веб-клиент показывает доску целиком, поэтому и здесь догружаем все
+/// страницы сразу, а не ждём нажатия кнопки. Предел нужен, чтобы огромная
+/// доска не тянулась бесконечно.
+const BOARD_PAGES_LIMIT: u32 = 10;
+
 /// Как часто доска обновляется сама: чужие правки должны появляться без
 /// ручного нажатия «Показать».
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -139,6 +146,7 @@ pub enum Event {
     },
     /// Догруженная страница задач.
     BoardPage {
+        board_id: u64,
         issues: Vec<Issue>,
         has_more: bool,
     },
@@ -350,7 +358,6 @@ fn run(
                 last_board = Some(BoardSpec {
                     id: board_id,
                     query: query.clone(),
-                    pages: 1,
                 });
 
                 let search = IssueQuery::new(query)
@@ -387,6 +394,24 @@ fn run(
                                 has_more,
                             },
                         );
+
+                        // Остальные страницы догружаем сразу: веб-клиент
+                        // показывает доску целиком, без кнопок.
+                        if has_more {
+                            load_remaining_pages(
+                                Arc::clone(client),
+                                events.clone(),
+                                ctx.clone(),
+                                BoardSpec {
+                                    id: board_id,
+                                    query: last_board
+                                        .as_ref()
+                                        .map(|spec| spec.query.clone())
+                                        .unwrap_or_default(),
+                                },
+                                2,
+                            );
+                        }
                     }
                     (Some(Err(error)), _) | (_, Some(Err(error))) => {
                         emit(&events, &ctx, Event::Failed(describe(&error)));
@@ -616,27 +641,7 @@ fn run(
                     continue;
                 };
 
-                let search = IssueQuery::new(spec.query.clone())
-                    .per_page(PAGE_SIZE)
-                    .page(page)
-                    .fields(BOARD_FIELDS)
-                    .expand(["sfDecoration"]);
-
-                match client.search(&search) {
-                    Ok(issues) => {
-                        let issues: Vec<Issue> = issues
-                            .into_iter()
-                            .filter(|issue| issue.is_on_board(spec.id))
-                            .collect();
-                        let has_more = issues.len() as u32 == PAGE_SIZE;
-
-                        if let Some(current) = last_board.as_mut() {
-                            current.pages = current.pages.max(page);
-                        }
-                        emit(&events, &ctx, Event::BoardPage { issues, has_more });
-                    }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
+                load_remaining_pages(Arc::clone(client), events.clone(), ctx.clone(), spec, page);
             }
 
             Command::RemoveLink { key, link_id } => {
@@ -786,8 +791,6 @@ fn run(
 struct BoardSpec {
     id: u64,
     query: String,
-    /// Сколько страниц уже загружено.
-    pages: u32,
 }
 
 /// Через сколько после создания задачи сверить доску с сервером.
@@ -797,9 +800,9 @@ struct BoardSpec {
 /// показал задачу, приложение оставит её на доске до следующего раза.
 const RECONCILE_DELAY: Duration = Duration::from_secs(5);
 
-/// Фоновое обновление доски: перезапрашиваются только задачи, колонки уже
-/// загружены и меняются редко. Обновляем все загруженные страницы, иначе
-/// дальние карточки остались бы со старыми данными.
+/// Фоновое обновление доски: перезапрашиваются задачи, колонки уже загружены
+/// и меняются редко. Обходим страницы, пока они приходят полными, — так
+/// обновление не обрежет доску до первой сотни.
 ///
 /// Ошибки намеренно не показываются: фоновое обновление не должно перебивать
 /// сообщение о том, что пользователь сделал сам.
@@ -811,7 +814,7 @@ fn refresh_board(
 ) {
     let mut collected = Vec::new();
 
-    for page in 1..=spec.pages {
+    for page in 1..=BOARD_PAGES_LIMIT {
         let search = IssueQuery::new(spec.query.clone())
             .per_page(PAGE_SIZE)
             .page(page)
@@ -820,11 +823,15 @@ fn refresh_board(
 
         match client.search(&search) {
             Ok(issues) => {
+                let found = issues.len() as u32;
                 collected.extend(
                     issues
                         .into_iter()
                         .filter(|issue| issue.is_on_board(spec.id)),
                 );
+                if found < PAGE_SIZE {
+                    break;
+                }
             }
             Err(error) => {
                 eprintln!("обновление доски: {error}");
@@ -834,6 +841,52 @@ fn refresh_board(
     }
 
     emit(events, ctx, Event::BoardRefreshed { issues: collected });
+}
+
+/// Догружает остальные страницы доски в отдельном потоке.
+///
+/// Веб-клиент показывает доску целиком; здесь так же, но без ожидания:
+/// пока грузятся страницы, интерфейс уже работает с первой.
+fn load_remaining_pages(
+    client: Arc<TrackerClient<UreqTransport>>,
+    events: Sender<Event>,
+    ctx: egui::Context,
+    spec: BoardSpec,
+    from: u32,
+) {
+    std::thread::spawn(move || {
+        for page in from..=BOARD_PAGES_LIMIT {
+            let search = IssueQuery::new(spec.query.clone())
+                .per_page(PAGE_SIZE)
+                .page(page)
+                .fields(BOARD_FIELDS)
+                .expand(["sfDecoration"]);
+
+            let Ok(issues) = client.search(&search) else {
+                return;
+            };
+
+            let full_page = issues.len() as u32 == PAGE_SIZE;
+            let issues: Vec<Issue> = issues
+                .into_iter()
+                .filter(|issue| issue.is_on_board(spec.id))
+                .collect();
+
+            emit(
+                &events,
+                &ctx,
+                Event::BoardPage {
+                    board_id: spec.id,
+                    issues,
+                    has_more: full_page && page < BOARD_PAGES_LIMIT,
+                },
+            );
+
+            if !full_page {
+                return;
+            }
+        }
+    });
 }
 
 /// Выполняет переход, подставляя резолюцию, если Трекер её требует.
