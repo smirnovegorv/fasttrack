@@ -291,7 +291,7 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Panel
         TextEdit::multiline(&mut open.title_draft)
             .font(bold(18.0))
             .desired_rows(2)
-            .desired_width(f32::INFINITY),
+            .desired_width(ui.available_width()),
     );
 
     let mut action = None;
@@ -392,7 +392,7 @@ fn description_section(
         ui.add(
             TextEdit::multiline(&mut open.description_draft)
                 .desired_rows(10)
-                .desired_width(f32::INFINITY)
+                .desired_width(ui.available_width())
                 .font(mono(12.0))
                 .hint_text("Разметка Markdown, как в веб-клиенте"),
         );
@@ -519,7 +519,7 @@ fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     ui.add(
         TextEdit::multiline(&mut open.comment_draft)
             .desired_rows(3)
-            .desired_width(f32::INFINITY)
+            .desired_width(ui.available_width())
             .hint_text("Написать комментарий…"),
     );
     ui.add_space(6.0);

@@ -36,7 +36,12 @@ struct CardDrag {
 #[derive(Debug)]
 pub enum BoardAction {
     Select(IssueKey),
-    Move { key: IssueKey, status_key: String },
+    Move {
+        key: IssueKey,
+        status_key: String,
+    },
+    /// Клик мимо карточек: выделение и панель задачи закрываются.
+    Deselect,
 }
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
@@ -104,6 +109,20 @@ pub fn show(
         });
 
     drag_ghost(ui);
+
+    // Клик по пустому месту доски закрывает панель задачи. Проверяем после
+    // отрисовки: если ни карточка, ни зона приёма клик не забрали — значит он
+    // пришёлся на фон.
+    if action.is_none() {
+        let clicked = ui.input(|input| input.pointer.any_click());
+        let inside = ui
+            .input(|input| input.pointer.interact_pos())
+            .is_some_and(|position| ui.max_rect().contains(position));
+        if clicked && inside {
+            action = Some(BoardAction::Deselect);
+        }
+    }
+
     action
 }
 

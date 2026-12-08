@@ -221,8 +221,10 @@ impl FastTrackerApp {
         // и к текстурам картинок одновременно.
         let Self { model, images, .. } = self;
         let response = egui::Panel::right("issue_panel")
-            .exact_size(470.0)
-            .resizable(false)
+            // Ширину можно менять, потянув за левый край.
+            .resizable(true)
+            .default_size(470.0)
+            .size_range(340.0..=900.0)
             .show_separator_line(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
@@ -310,7 +312,7 @@ impl FastTrackerApp {
                 ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.model.form.summary)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(ui.available_width())
                         .hint_text("Коротко о задаче"),
                 );
                 ui.add_space(6.0);
@@ -319,7 +321,7 @@ impl FastTrackerApp {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.model.form.description)
                         .desired_rows(7)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(ui.available_width())
                         .hint_text("Разметка Markdown, как в веб-клиенте"),
                 );
 
@@ -389,6 +391,7 @@ impl FastTrackerApp {
                 let effects = self.model.move_issue_to_status(&key, &status_key);
                 self.apply(effects);
             }
+            Some(BoardAction::Deselect) => self.model.close_issue(),
             None => {}
         }
     }
