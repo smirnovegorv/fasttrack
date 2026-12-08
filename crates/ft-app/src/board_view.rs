@@ -409,6 +409,7 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
             let seconds = chrono::Utc::now()
                 .signed_duration_since(start)
                 .num_seconds();
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(human_duration(seconds))
                     .font(regular(10.5))
