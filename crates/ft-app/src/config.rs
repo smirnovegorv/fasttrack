@@ -1,7 +1,10 @@
-//! Настройки приложения: сохранённые организации и выбранная доска.
+//! Настройки приложения: сохранённые организации, выбранная доска и токен.
 //!
-//! Файл лежит в каталоге настроек пользователя. Токен там не хранится:
-//! его место — защищённое хранилище ОС или переменная окружения.
+//! Всё лежит в каталоге настроек пользователя. Токен, полученный входом через
+//! Яндекс, приложение сохраняет там же, чтобы следующий запуск не спрашивал
+//! вход заново; переменная окружения по-прежнему важнее файла. Каталог
+//! принадлежит учётной записи Windows, другие пользователи машины в него не
+//! попадают.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +18,9 @@ const TOKEN_FILE: &str = "token";
 
 /// Переменная окружения с токеном: удобна для запуска из консоли и CI.
 pub const TOKEN_ENV: &str = "FASTTRACKER_TOKEN";
+
+/// Переменная окружения с идентификатором OAuth-приложения.
+pub const OAUTH_CLIENT_ENV: &str = "FASTTRACKER_OAUTH_CLIENT_ID";
 
 /// Организация, которую пользователь добавил вручную.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +67,31 @@ pub struct Config {
     /// и так коллега ничего не испортит, пока сам не разрешит.
     #[serde(default)]
     pub write_queues: Vec<String>,
+    /// Идентификатор OAuth-приложения Яндекса для входа через браузер.
+    ///
+    /// Выдаётся при регистрации приложения на `oauth.yandex.ru`; адрес
+    /// возврата — `http://127.0.0.1:21332/callback`.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
 }
 
 impl Config {
+    /// Идентификатор OAuth-приложения: переменная окружения важнее настроек.
+    pub fn oauth_client_id(&self) -> Option<String> {
+        let from_env = std::env::var(OAUTH_CLIENT_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
+        from_env.or_else(|| {
+            self.oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
     /// Путь к файлу настроек.
     pub fn default_path() -> Option<PathBuf> {
         dirs::config_dir().map(|dir| dir.join(APP_DIR).join(CONFIG_FILE))
@@ -114,6 +142,18 @@ impl Config {
     pub fn select(&mut self, id: impl Into<String>) {
         self.selected = Some(id.into());
     }
+}
+
+/// Кладёт токен в каталог настроек: следующий запуск подхватит его сам.
+///
+/// Файл лежит в профиле пользователя; на Windows другие учётные записи в него
+/// не попадают. Переменная окружения по-прежнему важнее файла.
+pub fn save_token(token: &Token) -> std::io::Result<()> {
+    let dir = dirs::config_dir()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "нет каталога настроек"))?
+        .join(APP_DIR);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(TOKEN_FILE), token.expose())
 }
 
 /// Читает токен: сначала переменная окружения, затем файл в настройках.

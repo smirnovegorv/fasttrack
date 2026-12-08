@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::auth::AuthError;
@@ -149,9 +150,26 @@ impl LoopbackServer {
         expected_state: &str,
         timeout: Duration,
     ) -> Result<String, AuthError> {
+        self.wait_for_code_with(expected_state, timeout, &AtomicBool::new(false))
+    }
+
+    /// То же, но ожидание можно прервать: пользователь нажал «Отмена».
+    ///
+    /// Прерывание нужно, чтобы занятый порт освободился сразу: иначе
+    /// повторный вход не найдёт свободного порта.
+    pub fn wait_for_code_with(
+        &self,
+        expected_state: &str,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<String, AuthError> {
         let deadline = Instant::now() + timeout;
 
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(AuthError::Cancelled);
+            }
+
             match self.listener.accept() {
                 Ok((mut stream, _)) => match self.handle(&mut stream, expected_state) {
                     Verdict::Accepted(code) => return Ok(code),

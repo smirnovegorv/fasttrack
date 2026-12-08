@@ -167,6 +167,11 @@ impl BoardModel {
         &self.config
     }
 
+    /// Настройки для правки: интерфейс меняет их и просит сохранить.
+    pub fn config_mut(&mut self) -> &mut Config {
+        &mut self.config
+    }
+
     pub fn organization(&self) -> Option<&str> {
         self.config.selected.as_deref()
     }

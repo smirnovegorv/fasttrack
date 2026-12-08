@@ -13,6 +13,7 @@ use ft_images::DecodedImage;
 use crate::board_view::{self, BoardAction};
 use crate::config::{self, Config, SavedOrganization};
 use crate::issue_panel::{self, PanelAction};
+use crate::login::LoginFlow;
 use crate::model::{BoardModel, Effect, Status};
 use crate::theme::*;
 use crate::widgets::avatar;
@@ -31,6 +32,13 @@ pub struct FastTrackerApp {
     board_height: f32,
     new_org_id: String,
     new_org_title: String,
+    /// Идущий вход через Яндекс: пока он не закончился, окно показывает
+    /// ожидание.
+    login: Option<LoginFlow>,
+    /// Чем закончился прошлый вход.
+    login_error: Option<String>,
+    /// Идентификатор OAuth-приложения, если он ещё не сохранён.
+    client_id_draft: String,
 }
 
 impl FastTrackerApp {
@@ -47,6 +55,9 @@ impl FastTrackerApp {
             board_height: 0.0,
             new_org_id: String::new(),
             new_org_title: String::new(),
+            login: None,
+            login_error: None,
+            client_id_draft: String::new(),
         };
 
         app.start_worker(&cc.egui_ctx);
@@ -463,6 +474,38 @@ impl FastTrackerApp {
             });
     }
 
+    /// Проверяет, чем закончился вход через Яндекс.
+    fn poll_login(&mut self, ctx: &egui::Context) {
+        let Some(flow) = &self.login else {
+            return;
+        };
+
+        match flow.poll() {
+            // Пока ждём браузер, окно должно перерисовываться: иначе
+            // результат появится только по движению мыши.
+            None => ctx.request_repaint_after(std::time::Duration::from_millis(120)),
+            Some(Ok(token)) => {
+                self.login = None;
+                match config::save_token(&token) {
+                    Ok(()) => {
+                        self.login_error = None;
+                        self.start_worker(ctx);
+                    }
+                    Err(error) => {
+                        self.login_error =
+                            Some(format!("Вход выполнен, но токен не сохранён: {error}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Some(Err(message)) => {
+                self.login = None;
+                self.login_error = Some(message);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn no_credentials_screen(&mut self, ui: &mut egui::Ui) {
         let has_token = config::load_token().is_some();
 
@@ -476,22 +519,8 @@ impl FastTrackerApp {
                             .color(TEXT),
                     );
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Задайте переменную окружения FASTTRACKER_TOKEN или положите токен \
-                             в файл token в каталоге настроек приложения.",
-                        )
-                        .font(regular(13.0))
-                        .color(TEXT),
-                    );
-                    if let Some(path) = Config::default_path() {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!("Каталог настроек: {}", path.display()))
-                                .font(mono(11.0))
-                                .color(MUTED),
-                        );
-                    }
+
+                    self.login_block(ui);
                     return;
                 }
 
@@ -539,6 +568,108 @@ impl FastTrackerApp {
             });
     }
 
+    /// Вход через браузер: кнопка, ожидание, отмена.
+    fn login_block(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.login_error {
+            ui.label(RichText::new(error).font(regular(13.0)).color(DANGER));
+            ui.add_space(8.0);
+        }
+
+        if self.login.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Ждём подтверждения в браузере…")
+                        .font(regular(13.0))
+                        .color(TEXT),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Откроется страница Яндекса. Разрешите доступ, и окно откроется само.",
+                )
+                .font(regular(12.0))
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+            let cancel = ui.button("Отмена");
+            if cancel.clicked() {
+                if let Some(flow) = &self.login {
+                    flow.cancel();
+                }
+                self.login = None;
+            }
+            return;
+        }
+
+        ui.label(
+            RichText::new(
+                "Войдите через Яндекс — приложение откроет браузер и получит токен доступа \
+                 к Трекеру. Пароль приложению не передаётся.",
+            )
+            .font(regular(13.0))
+            .color(TEXT),
+        );
+        ui.add_space(12.0);
+
+        let saved_client = self.model.config().oauth_client_id();
+        if saved_client.is_none() {
+            ui.label(
+                RichText::new("Идентификатор OAuth-приложения")
+                    .font(regular(12.0))
+                    .color(MUTED),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.client_id_draft)
+                    .desired_width(320.0)
+                    .hint_text("например, 1a2b3c4d5e6f7g8h"),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Приложение регистрируется на oauth.yandex.ru: адрес возврата \
+                     http://127.0.0.1:21332/callback, доступ — Яндекс.Трекер.",
+                )
+                .font(regular(11.5))
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+        }
+
+        let typed = self.client_id_draft.trim().to_owned();
+        let ready = saved_client.is_some() || !typed.is_empty();
+        if ui
+            .add_enabled(ready, egui::Button::new("Войти через Яндекс"))
+            .clicked()
+        {
+            let client_id = saved_client.unwrap_or_else(|| typed.clone());
+            if self.model.config().oauth_client_id().is_none() {
+                self.model.config_mut().oauth_client_id = Some(client_id.clone());
+                self.persist();
+            }
+            self.login_error = None;
+            self.login = Some(LoginFlow::start(client_id));
+        }
+
+        ui.add_space(20.0);
+        ui.label(
+            RichText::new(
+                "Можно и без входа: задайте переменную окружения FASTTRACKER_TOKEN \
+                 или положите токен в файл token в каталоге настроек приложения.",
+            )
+            .font(regular(12.0))
+            .color(MUTED),
+        );
+        if let Some(path) = Config::default_path() {
+            ui.label(
+                RichText::new(format!("Каталог настроек: {}", path.display()))
+                    .font(mono(11.0))
+                    .color(MUTED),
+            );
+        }
+    }
+
     fn save_new_organization(&mut self, ctx: &egui::Context) {
         let id = self.new_org_id.trim().to_owned();
         let title = match self.new_org_title.trim() {
@@ -565,6 +696,7 @@ impl FastTrackerApp {
 impl eframe::App for FastTrackerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.worker.is_none() {
+            self.poll_login(ui.ctx());
             self.no_credentials_screen(ui);
             return;
         }

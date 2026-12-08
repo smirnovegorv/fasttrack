@@ -10,6 +10,7 @@ mod config;
 mod description;
 mod issue_cache;
 mod issue_panel;
+mod login;
 mod model;
 mod smoke;
 mod theme;

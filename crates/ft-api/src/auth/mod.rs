@@ -40,6 +40,47 @@ pub enum AuthError {
     #[error("Трекер не принял токен: {0}")]
     BadToken(String),
 
+    #[error("вход отменён")]
+    Cancelled,
+
     #[error(transparent)]
     Transport(#[from] crate::transport::TransportError),
+}
+
+/// Случайная строка для параметра `state`: связывает ответ браузера с начатым
+/// входом и не даёт подменить код.
+pub fn random_state() -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use rand::RngCore;
+
+    let mut bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Полный вход через браузер: локальный сервер, страница согласия, обмен кода
+/// на токен.
+///
+/// `open` получает готовый адрес страницы согласия — приложение открывает его
+/// системным браузером, а тест подставляет свой обработчик и сам отвечает по
+/// локальному адресу. `cancelled` позволяет прервать ожидание и сразу
+/// освободить порт.
+pub fn login_via_browser<T: crate::transport::HttpTransport>(
+    client: &OauthClient<T>,
+    ports: &[u16],
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+    open: impl FnOnce(&str),
+) -> Result<AccessToken, AuthError> {
+    let server = LoopbackServer::bind(ports)?;
+    let redirect_uri = server.redirect_uri().to_owned();
+    let pkce = PkceCode::generate();
+    let state = random_state();
+
+    let url = client.authorize_url(&redirect_uri, &state, pkce.challenge());
+    open(&url);
+
+    let code = server.wait_for_code_with(&state, timeout, cancelled)?;
+    client.exchange_code(&code, pkce.verifier(), &redirect_uri)
 }

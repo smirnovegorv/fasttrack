@@ -15,6 +15,7 @@ pub const BORDER: Color32 = Color32::from_rgb(0xDD, 0xE1, 0xE8);
 pub const TEXT: Color32 = Color32::from_rgb(0x1B, 0x26, 0x3B);
 pub const MUTED: Color32 = Color32::from_rgb(0x66, 0x72, 0x85);
 pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6F, 0xED);
+pub const DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x39);
 
 const BOLD_FAMILY: &str = "bold";
 
