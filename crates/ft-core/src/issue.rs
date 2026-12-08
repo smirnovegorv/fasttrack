@@ -132,6 +132,8 @@ pub struct Link {
     pub direction: LinkDirection,
     /// Тип связи в терминах Трекера: `subtask`, `relates`, `depends` и т. п.
     pub link_type: String,
+    /// Подпись для интерфейса: «Подзадача», «Родительская задача», «Связана с».
+    pub label: String,
     pub target_key: IssueKey,
     pub target_summary: String,
 }
