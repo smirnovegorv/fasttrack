@@ -58,6 +58,18 @@ impl Board {
         column.statuses.first()
     }
 
+    /// Оставляет только задачи, которые показываются на этой доске.
+    ///
+    /// Нужно как страховка: запрос в Трекер можно написать как угодно, а доска
+    /// не должна показывать чужие задачи. Принадлежность берётся из самой
+    /// задачи — `boards` в ответе API.
+    pub fn keep_members(&self, issues: Vec<Issue>) -> Vec<Issue> {
+        issues
+            .into_iter()
+            .filter(|issue| issue.is_on_board(self.id))
+            .collect()
+    }
+
     /// Раскладывает задачи по колонкам, сохраняя порядок колонок и задач.
     ///
     /// Задачи со статусом, которого нет ни в одной колонке, попадают в
@@ -246,5 +258,28 @@ mod tests {
 
         assert_eq!(grouped.ungrouped.len(), 1);
         assert_eq!(grouped.ungrouped[0].key.as_str(), "BACKEND-2");
+    }
+
+    #[test]
+    fn keeps_only_issues_of_this_board() {
+        let issues = vec![
+            issue("BACKEND-1", "open"),
+            {
+                let mut foreign = issue("APARTMENTS-341", "inProgress");
+                foreign.board_ids = vec![8];
+                foreign
+            },
+            {
+                let mut nowhere = issue("TEAM-1", "open");
+                nowhere.board_ids = Vec::new();
+                nowhere
+            },
+        ];
+
+        let board = board();
+        let kept = board.keep_members(issues);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].key.as_str(), "BACKEND-1");
     }
 }

@@ -177,19 +177,18 @@ fn run(
                 })();
 
                 match result {
-                    Ok((columns, issues)) => emit(
-                        &events,
-                        &ctx,
-                        Event::Board {
-                            board: Board {
-                                id: board_id,
-                                name,
-                                columns,
-                                use_ranking: false,
-                            },
-                            issues,
-                        },
-                    ),
+                    Ok((columns, issues)) => {
+                        let board = Board {
+                            id: board_id,
+                            name,
+                            columns,
+                            use_ranking: false,
+                        };
+                        // Запрос можно написать как угодно, но доска не должна
+                        // показывать задачи, которых на ней нет.
+                        let issues = board.keep_members(issues);
+                        emit(&events, &ctx, Event::Board { board, issues });
+                    }
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

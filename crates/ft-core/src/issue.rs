@@ -100,6 +100,14 @@ impl Issue {
     pub fn web_url(&self) -> String {
         format!("{WEB_BASE}/issue/{}", self.key)
     }
+
+    /// Показывается ли задача на указанной доске.
+    ///
+    /// Принадлежность доске лежит в самой задаче: отдельного запроса
+    /// «задачи доски» в API нет.
+    pub fn is_on_board(&self, board_id: u64) -> bool {
+        self.board_ids.contains(&board_id)
+    }
 }
 
 /// Комментарий к задаче.

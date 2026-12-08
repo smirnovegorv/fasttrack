@@ -71,7 +71,12 @@ pub fn run(args: &SmokeArgs) -> Result<(), Box<dyn Error>> {
 
     println!("\nЗапрос: {query}");
     println!("Найдено задач: {}", issues.len());
-    report(&board, &issues);
+
+    // На доске показываются только её задачи: принадлежность лежит в самой
+    // задаче, поэтому лишние отбрасываются.
+    let on_board = board.keep_members(issues);
+    println!("Из них на доске: {}", on_board.len());
+    report(&board, &on_board);
 
     Ok(())
 }

@@ -15,8 +15,14 @@ use crate::theme::*;
 use crate::widgets::avatar;
 use crate::worker::{Command, Details, Event, Worker};
 
-/// Запрос, с которым доска показывает задачи по умолчанию.
-const DEFAULT_QUERY: &str = "Resolution: empty()";
+/// Запрос по умолчанию: задачи выбранной доски.
+///
+/// Поле `Boards` во множественном числе — единственный способ отобрать задачи
+/// доски на стороне Трекера. `Resolution: empty()` для этого не годится:
+/// он возвращает задачи всей организации, включая чужие доски.
+fn board_query(board_id: u64) -> String {
+    format!("Boards: {board_id}")
+}
 
 enum Status {
     Loading,
@@ -61,7 +67,7 @@ impl FastTrackerApp {
             details: None,
             covers: HashMap::new(),
             requested_covers: HashSet::new(),
-            query: DEFAULT_QUERY.to_owned(),
+            query: String::new(),
             new_org_id: String::new(),
             new_org_title: String::new(),
         };
@@ -131,6 +137,7 @@ impl FastTrackerApp {
             Some(board) => {
                 self.config.board = Some(board.id);
                 self.save_config();
+                self.query = board_query(board.id);
                 self.load_board(board.id, board.name);
             }
             None => self.status = Status::Failed("В организации нет досок".to_owned()),
@@ -267,6 +274,7 @@ impl FastTrackerApp {
                     if let Some((id, name)) = board_pick {
                         self.config.board = Some(id);
                         self.save_config();
+                        self.query = board_query(id);
                         self.load_board(id, name);
                     }
 
