@@ -183,6 +183,20 @@ pub fn save_token(token: &Token) -> std::io::Result<()> {
     std::fs::write(dir.join(TOKEN_FILE), token.expose())
 }
 
+/// Удаляет сохранённый токен: следующий запуск снова попросит вход.
+pub fn clear_token() -> std::io::Result<()> {
+    let Some(dir) = dirs::config_dir() else {
+        return Ok(());
+    };
+    let path = dir.join(APP_DIR).join(TOKEN_FILE);
+
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Читает токен: сначала переменная окружения, затем файл в настройках.
 pub fn load_token() -> Option<Token> {
     if let Ok(value) = std::env::var(TOKEN_ENV) {

@@ -39,6 +39,8 @@ pub struct FastTrackerApp {
     login_error: Option<String>,
     /// Идентификатор OAuth-приложения, если он ещё не сохранён.
     client_id_draft: String,
+    /// Токен, вставленный со страницы Яндекса.
+    token_draft: String,
 }
 
 impl FastTrackerApp {
@@ -58,6 +60,7 @@ impl FastTrackerApp {
             login: None,
             login_error: None,
             client_id_draft: String::new(),
+            token_draft: String::new(),
         };
 
         app.start_worker(&cc.egui_ctx);
@@ -193,6 +196,15 @@ impl FastTrackerApp {
                         if let Some(user) = &self.model.myself {
                             avatar(ui, user, 26.0);
                             ui.label(RichText::new(&user.display).font(regular(12.5)).color(TEXT));
+                        }
+                        // Выход нужен, чтобы сменить учётную запись или
+                        // исправить неверный токен.
+                        if ui
+                            .button(RichText::new("Выйти").font(regular(11.5)))
+                            .on_hover_text("Забыть токен и вернуться к экрану входа")
+                            .clicked()
+                        {
+                            self.logout(ui.ctx());
                         }
                     });
                 });
@@ -682,19 +694,77 @@ impl FastTrackerApp {
         ui.add_space(20.0);
         ui.label(
             RichText::new(
-                "Можно и без входа: задайте переменную окружения FASTTRACKER_TOKEN \
-                 или положите токен в файл token в каталоге настроек приложения.",
+                "Если у вашего OAuth-приложения нельзя указать локальный адрес возврата, \
+                 возьмите токен со страницы Яндекса:",
             )
             .font(regular(12.0))
             .color(MUTED),
         );
-        if let Some(path) = Config::default_path() {
-            ui.label(
-                RichText::new(format!("Каталог настроек: {}", path.display()))
-                    .font(mono(11.0))
-                    .color(MUTED),
-            );
+        ui.add_space(6.0);
+
+        if ui.button("Открыть страницу с токеном").clicked() {
+            let client_id = self
+                .model
+                .config()
+                .oauth_client_id()
+                .unwrap_or_else(|| typed.clone());
+            if !client_id.is_empty() {
+                let url = ft_api::auth::token_page_url(&client_id);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
         }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.token_draft)
+                    .desired_width(320.0)
+                    .password(true)
+                    .hint_text("вставьте токен"),
+            );
+            let ready = !self.token_draft.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new("Войти")).clicked() {
+                self.accept_token(ui.ctx());
+            }
+        });
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new(
+                "Можно и вовсе без входа: задайте переменную окружения FASTTRACKER_TOKEN \
+                 или положите токен в файл token в каталоге настроек приложения.",
+            )
+            .font(regular(11.5))
+            .color(MUTED),
+        );
+    }
+
+    /// Забывает токен и возвращает экран входа.
+    fn logout(&mut self, ctx: &egui::Context) {
+        let _ = config::clear_token();
+        self.worker = None;
+        self.images.clear();
+        self.model = BoardModel::new(self.model.config().clone());
+        self.login_error = None;
+        ctx.request_repaint();
+    }
+
+    /// Принимает токен, вставленный вручную, и запускает работу.
+    fn accept_token(&mut self, ctx: &egui::Context) {
+        let value = self.token_draft.trim().to_owned();
+        if value.is_empty() {
+            return;
+        }
+
+        let token = ft_api::Token::new(value);
+        if let Err(error) = config::save_token(&token) {
+            self.login_error = Some(format!("Не удалось сохранить токен: {error}"));
+            return;
+        }
+
+        self.token_draft.clear();
+        self.login_error = None;
+        self.start_worker(ctx);
+        ctx.request_repaint();
     }
 
     fn save_new_organization(&mut self, ctx: &egui::Context) {

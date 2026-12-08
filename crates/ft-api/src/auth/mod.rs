@@ -59,6 +59,17 @@ pub fn random_state() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Страница, на которой Яндекс показывает готовый токен.
+///
+/// Нужна, когда у OAuth-приложения нельзя указать локальный адрес возврата:
+/// пользователь копирует токен со страницы и вставляет в приложение.
+pub fn token_page_url(client_id: &str) -> String {
+    format!(
+        "https://oauth.yandex.ru/authorize?response_type=token&client_id={client_id}&redirect_uri={}",
+        oauth::VERIFICATION_REDIRECT
+    )
+}
+
 /// Полный вход через браузер: локальный сервер, страница согласия, обмен кода
 /// на токен.
 ///
