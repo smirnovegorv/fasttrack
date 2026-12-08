@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::{DomainError, EntityRef, User, WEB_BASE};
+use crate::{Cover, DomainError, EntityRef, User, WEB_BASE};
 
 /// Ключ задачи вида `BACKEND-1302`.
 ///
@@ -91,6 +91,8 @@ pub struct Issue {
     /// Количество комментариев: API отдаёт счётчик, а не тексты.
     pub comments_count: u32,
     pub favorite: bool,
+    /// Обложка карточки на доске, если её выбрали.
+    pub cover: Option<Cover>,
 }
 
 impl Issue {
@@ -246,6 +248,7 @@ mod tests {
             board_ids: vec![63],
             comments_count: 2,
             favorite: false,
+            cover: None,
         }
     }
 

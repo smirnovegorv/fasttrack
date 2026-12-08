@@ -131,6 +131,7 @@ mod tests {
             board_ids,
             comments_count: 0,
             favorite: false,
+            cover: None,
         }
     }
 

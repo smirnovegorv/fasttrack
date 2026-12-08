@@ -9,7 +9,7 @@ use ft_api::{
     ApiError, Credentials, HttpRequest, HttpResponse, HttpTransport, IssueQuery, Organization,
     Token, TrackerClient, TransportError,
 };
-use ft_core::IssueKey;
+use ft_core::{Cover, IssueKey};
 
 #[derive(Debug, Clone)]
 struct FakeTransport {
@@ -246,6 +246,12 @@ fn issue_parses_dates_boards_and_comment_counters() {
     assert!(issue.favorite);
     assert!(issue.created_at.is_some());
     assert!(issue.updated_at.is_some());
+    assert_eq!(
+        issue.cover,
+        Some(Cover::File {
+            attachment_id: 2933
+        })
+    );
     assert_eq!(issue.web_url(), "https://tracker.yandex.ru/issue/TEAM-42");
 }
 

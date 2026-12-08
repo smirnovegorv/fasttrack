@@ -78,5 +78,11 @@
   },
   "commentWithExternalMessageCount": 1,
   "commentWithoutExternalMessageCount": 2,
-  "favorite": true
+  "favorite": true,
+  "sfDecoration": {
+    "background": {
+      "attachmentId": 2933,
+      "type": "FILE"
+    }
+  }
 }

@@ -5,13 +5,13 @@
 //! только этот модуль.
 
 use ft_core::{
-    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkDirection,
-    Transition, User,
+    Attachment, Board, BoardColumn, Comment, Cover, EntityRef, Issue, IssueKey, Link,
+    LinkDirection, Transition, User,
 };
 
 use crate::dto::{
-    self, AttachmentDto, BoardColumnDto, BoardDto, CommentDto, EntityDto, IssueDto, LinkDto,
-    TransitionDto, UserDto,
+    self, AttachmentDto, BoardColumnDto, BoardDto, CommentDto, DecorationDto, EntityDto, IssueDto,
+    LinkDto, TransitionDto, UserDto,
 };
 use crate::error::ApiError;
 
@@ -58,6 +58,7 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
     let updated_at = dto.updated_at.as_deref().and_then(dto::parse_datetime);
     let board_ids = dto.boards.iter().map(|board| board.id).collect();
     let comments_count = dto.comments_count();
+    let cover = cover(dto.sf_decoration.as_ref());
 
     Ok(Issue {
         key,
@@ -73,6 +74,7 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
         board_ids,
         comments_count,
         favorite: dto.favorite,
+        cover,
     })
 }
 
@@ -110,6 +112,25 @@ pub fn transition(dto: TransitionDto) -> Transition {
         display: dto.display,
         to_status_key: to.map(EntityDto::key_or_id).unwrap_or_default(),
         to_status_display: to.map(EntityDto::display_name).unwrap_or_default(),
+    }
+}
+
+/// Обложка карточки.
+///
+/// Трекер даёт только ссылку: номер вложения для своей картинки или номер
+/// в галерее для встроенной. Неизвестный тип оформления пропускается.
+pub fn cover(dto: Option<&DecorationDto>) -> Option<Cover> {
+    let background = dto?.background.as_ref()?;
+    match background.kind.as_str() {
+        "FILE" => background
+            .attachment_id
+            .clone()
+            .and_then(|id| id.into_string().parse().ok())
+            .map(|attachment_id| Cover::File { attachment_id }),
+        "GALLERY" => background.id.clone().map(|id| Cover::Gallery {
+            id: id.into_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -243,6 +264,55 @@ mod tests {
         let attachment = attachment(dto).expect("вложение разбирается");
         assert_eq!(attachment.dimensions(), None);
         assert_eq!(attachment.preview_url(), "https://example/file");
+    }
+
+    #[test]
+    fn cover_from_uploaded_image() {
+        let dto: DecorationDto =
+            serde_json::from_str(r#"{"background":{"attachmentId":2933,"type":"FILE"}}"#).unwrap();
+        assert_eq!(
+            cover(Some(&dto)),
+            Some(Cover::File {
+                attachment_id: 2933
+            })
+        );
+    }
+
+    #[test]
+    fn cover_from_gallery() {
+        let dto: DecorationDto =
+            serde_json::from_str(r#"{"background":{"id":"9","type":"GALLERY"}}"#).unwrap();
+        assert_eq!(cover(Some(&dto)), Some(Cover::Gallery { id: "9".into() }));
+    }
+
+    #[test]
+    fn cover_ignores_unknown_type() {
+        let dto: DecorationDto =
+            serde_json::from_str(r#"{"background":{"id":"9","type":"STRIPE"}}"#).unwrap();
+        assert_eq!(cover(Some(&dto)), None);
+    }
+
+    #[test]
+    fn cover_without_background_is_absent() {
+        let dto: DecorationDto = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(cover(Some(&dto)), None);
+        assert_eq!(cover(None), None);
+    }
+
+    #[test]
+    fn issue_carries_cover() {
+        let dto: IssueDto = serde_json::from_str(
+            r#"{"key":"A-1","summary":"С обложкой",
+                "sfDecoration":{"background":{"attachmentId":2933,"type":"FILE"}}}"#,
+        )
+        .unwrap();
+        let issue = issue(dto).unwrap();
+        assert_eq!(
+            issue.cover,
+            Some(Cover::File {
+                attachment_id: 2933
+            })
+        );
     }
 
     #[test]

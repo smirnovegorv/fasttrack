@@ -136,6 +136,30 @@ pub struct IssueDto {
     pub comment_without_external_message_count: u32,
     #[serde(default)]
     pub favorite: bool,
+    /// Оформление карточки: обложка на доске.
+    #[serde(default)]
+    pub sf_decoration: Option<DecorationDto>,
+}
+
+/// Оформление карточки задачи.
+///
+/// Поле называется `sfDecoration`; внутри лежит ссылка на обложку.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DecorationDto {
+    #[serde(default)]
+    pub background: Option<BackgroundDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundDto {
+    /// `FILE` — своя картинка, `GALLERY` — встроенная.
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub attachment_id: Option<IdValue>,
 }
 
 impl IssueDto {

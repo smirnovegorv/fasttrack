@@ -6,6 +6,7 @@
 
 mod attachment;
 mod board;
+mod cover;
 mod entity;
 mod error;
 mod issue;
@@ -13,6 +14,7 @@ mod user;
 
 pub use attachment::Attachment;
 pub use board::{Board, BoardColumn, BoardGrouping, ColumnGroup};
+pub use cover::Cover;
 pub use entity::EntityRef;
 pub use error::DomainError;
 pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, Transition};
