@@ -1,19 +1,31 @@
 //! FastTracker — нативный клиент Яндекс Трекера.
 //!
-//! Пока это служебные режимы: `smoke` читает доску, `write-test` проверяет
-//! запись в разрешённой очереди. Интерфейс появится на следующем шаге.
+//! Без аргументов открывается окно. Служебные режимы `smoke` и `write-test`
+//! остаются для проверки API из консоли.
 
+mod app;
 mod args;
+mod board_view;
+mod config;
+mod issue_panel;
 mod smoke;
+mod theme;
+mod widgets;
+mod worker;
 mod write_test;
+
+use eframe::egui;
 
 const USAGE: &str = "\
 FastTracker
 
-  fasttracker smoke --org <идентификатор> --board <номер> [--kind 360|cloud]
+  fasttracker
+      Открывает окно приложения.
+
+  fasttracker smoke --org <идентификатор> --board <номер> [--query <запрос>] [--kind 360|cloud]
       Читает доску и печатает задачи по колонкам.
 
-  fasttracker write-test --org <идентификатор> --queue <ключ очереди> [--kind 360|cloud]
+  fasttracker write-test --org <идентификатор> --queue <ключ очереди> [--key <задача>] [--kind 360|cloud]
       Проверяет запись: создаёт задачу, меняет статус, комментирует, правит
       поля и закрывает её. Пишет только в указанную очередь.
 
@@ -22,11 +34,6 @@ FastTracker
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
-    if argv.is_empty() {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
-    }
-
     if let Err(error) = run(&argv) {
         eprintln!("Ошибка: {error}");
         std::process::exit(1);
@@ -34,9 +41,37 @@ fn main() {
 }
 
 fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    match argv[0].as_str() {
-        "smoke" => smoke::run(&args::parse_smoke(&argv[1..])?),
-        "write-test" => write_test::run(&args::parse_write_test(&argv[1..])?),
-        other => Err(format!("неизвестная команда: {other}\n\n{USAGE}").into()),
+    match argv.first().map(String::as_str) {
+        None => run_window(),
+        Some("smoke") => smoke::run(&args::parse_smoke(&argv[1..])?),
+        Some("write-test") => write_test::run(&args::parse_write_test(&argv[1..])?),
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => Err(format!("неизвестная команда: {other}\n\n{USAGE}").into()),
     }
+}
+
+fn run_window() -> Result<(), Box<dyn std::error::Error>> {
+    let options = eframe::NativeOptions {
+        // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1000.0, 640.0])
+            .with_title("FastTracker"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "fasttracker",
+        options,
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(app::FastTrackerApp::new(cc)))
+        }),
+    )?;
+
+    Ok(())
 }

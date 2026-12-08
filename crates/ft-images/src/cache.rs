@@ -164,25 +164,34 @@ impl<F: ImageFetcher> ImageCache<F> {
 
     /// Отдаёт картинку: из памяти, с диска или из сети — в этом порядке.
     pub fn load(&self, url: &str) -> Result<Arc<DecodedImage>, ImageError> {
-        if let Some(image) = self.lock_memory().get(url) {
+        self.load_keyed(url, url)
+    }
+
+    /// Загружает картинку по адресу, но кеширует под отдельным ключом.
+    ///
+    /// Нужно для ссылок, которые меняются: подписанные адреса S3 живут сутки,
+    /// а картинка остаётся той же. Ключ должен быть стабильным (например,
+    /// номер вложения), адрес — одноразовым.
+    pub fn load_keyed(&self, key: &str, url: &str) -> Result<Arc<DecodedImage>, ImageError> {
+        if let Some(image) = self.lock_memory().get(key) {
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(image);
         }
 
         // Пока качаем одну картинку, остальные потоки ждут её же, а не качают
         // то же самое повторно.
-        let lock = self.url_lock(url);
+        let lock = self.url_lock(key);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if let Some(image) = self.lock_memory().get(url) {
+        if let Some(image) = self.lock_memory().get(key) {
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(image);
         }
 
-        if let Some(image) = self.read_from_disk(url) {
+        if let Some(image) = self.read_from_disk(key) {
             self.counters.disk_hits.fetch_add(1, Ordering::Relaxed);
             let image = Arc::new(image);
-            self.lock_memory().put(url.to_owned(), image.clone());
+            self.lock_memory().put(key.to_owned(), image.clone());
             return Ok(image);
         }
 
@@ -196,10 +205,10 @@ impl<F: ImageFetcher> ImageCache<F> {
 
         // Диск — ускорение, а не источник истины: если запись не удалась,
         // картинка всё равно показывается.
-        let _ = self.write_to_disk(url, &image);
+        let _ = self.write_to_disk(key, &image);
 
         let image = Arc::new(image);
-        self.lock_memory().put(url.to_owned(), image.clone());
+        self.lock_memory().put(key.to_owned(), image.clone());
         Ok(image)
     }
 
@@ -337,6 +346,46 @@ mod tests {
 
     fn cache(dir: PathBuf, fetcher: FakeFetcher) -> ImageCache<FakeFetcher> {
         ImageCache::new(fetcher, dir, CacheConfig::default())
+    }
+
+    #[test]
+    fn keyed_load_reuses_cache_for_rotating_urls() {
+        let cache = cache(temp_dir("keyed"), FakeFetcher::new(png(8, 8)));
+
+        cache
+            .load_keyed(
+                "7730273:cover:2933",
+                "https://s3.example/thumb?signature=AAA",
+            )
+            .expect("загружено");
+        cache
+            .load_keyed(
+                "7730273:cover:2933",
+                "https://s3.example/thumb?signature=BBB",
+            )
+            .expect("загружено");
+
+        let stats = cache.stats();
+        assert_eq!(
+            stats.network_hits, 1,
+            "новая подпись не повод качать заново"
+        );
+        assert_eq!(stats.memory_hits, 1);
+        assert_eq!(cache.memory_len(), 1);
+    }
+
+    #[test]
+    fn same_url_under_different_keys_is_stored_twice() {
+        let cache = cache(temp_dir("two-keys"), FakeFetcher::new(png(4, 4)));
+
+        cache
+            .load_keyed("a", "https://example/x.png")
+            .expect("загружено");
+        cache
+            .load_keyed("b", "https://example/x.png")
+            .expect("загружено");
+
+        assert_eq!(cache.memory_len(), 2);
     }
 
     #[test]

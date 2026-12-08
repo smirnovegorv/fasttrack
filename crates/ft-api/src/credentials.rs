@@ -31,11 +31,16 @@ impl fmt::Debug for Token {
 }
 
 /// Вид организации: от него зависит имя заголовка с её идентификатором.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Имена в файле настроек фиксированы: `cloud` и `yandex_360`. Менять их
+/// нельзя — старые файлы перестанут читаться.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrgKind {
     /// Организация Yandex Cloud — заголовок `X-Cloud-Org-ID`.
     Cloud,
     /// Организация Яндекс 360 — заголовок `X-Org-ID`.
+    #[serde(rename = "yandex_360")]
     Yandex360,
 }
 
