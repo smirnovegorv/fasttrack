@@ -358,9 +358,6 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
                     .color(MUTED),
             );
         }
-        if let Some(queue) = &issue.queue {
-            ui.label(RichText::new(&queue.key).font(mono(10.0)).color(MUTED));
-        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(assignee) = &issue.assignee {

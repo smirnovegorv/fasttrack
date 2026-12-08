@@ -23,13 +23,17 @@ use crate::config::SavedOrganization;
 use crate::issue_cache::{CachedIssue, IssueCache};
 
 /// Поля задачи для доски: только то, что показывается на карточке.
-const BOARD_FIELDS: [&str; 8] = [
+///
+/// `queue` нужен не для показа, а для проверки: в ответе на создание задачи
+/// списка досок нет, и принадлежность к доске определяется по очереди.
+const BOARD_FIELDS: [&str; 9] = [
     "key",
     "summary",
     "status",
     "assignee",
     "priority",
     "type",
+    "queue",
     "boards",
     "sfDecoration",
 ];
@@ -98,6 +102,12 @@ pub enum Command {
     },
     /// Загрузить справочники: сотрудники, приоритеты, типы задач.
     LoadDictionaries,
+    /// Сверить доску с сервером: индекс доски обновляется не мгновенно,
+    /// поэтому сразу после создания задачи её там ещё нет.
+    ReconcileBoard {
+        board_id: u64,
+        query: String,
+    },
     /// Добавить комментарий.
     AddComment {
         key: IssueKey,
@@ -155,8 +165,9 @@ pub enum Event {
     IssueMoved {
         key: IssueKey,
     },
-    /// Задача создана.
-    IssueCreated(Box<Issue>),
+    /// Задача создана. `None` — запрос прошёл, но ответ не разобрался:
+    /// задачу всё равно нужно показать на доске.
+    IssueCreated(Option<Box<Issue>>),
     /// Комментарий добавлен.
     CommentAdded {
         key: IssueKey,
@@ -201,7 +212,21 @@ impl Worker {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
-        std::thread::spawn(move || run(command_rx, event_tx, token, write_queues, cache_dir, ctx));
+        // Копия отправителя нужна потоку, чтобы планировать отложенные дела:
+        // сверку доски после создания задачи.
+        let self_tx = command_tx.clone();
+
+        std::thread::spawn(move || {
+            run(
+                command_rx,
+                self_tx,
+                event_tx,
+                token,
+                write_queues,
+                cache_dir,
+                ctx,
+            )
+        });
 
         Self {
             commands: command_tx,
@@ -238,6 +263,7 @@ impl ImageFetcher for TrackerFetcher {
 
 fn run(
     commands: Receiver<Command>,
+    self_tx: Sender<Command>,
     events: Sender<Event>,
     token: Token,
     write_queues: Vec<String>,
@@ -553,10 +579,31 @@ fn run(
                 match writer.create_issue(&draft) {
                     Ok(issue) => {
                         remember_issue(&mut issues, &issue);
-                        emit(&events, &ctx, Event::IssueCreated(Box::new(issue)));
+                        schedule_reconcile(&self_tx, last_board.as_ref());
+                        emit(&events, &ctx, Event::IssueCreated(Some(Box::new(issue))));
+                    }
+                    // Запрос прошёл, а ответ разобрать не вышло: задача уже
+                    // создана, поэтому доску всё равно нужно перечитать.
+                    Err(ft_api::ApiError::Decode { .. }) => {
+                        schedule_reconcile(&self_tx, last_board.as_ref());
+                        emit(&events, &ctx, Event::IssueCreated(None));
                     }
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
+            }
+
+            Command::ReconcileBoard { board_id, query } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+                // Доска могла смениться, пока ждали: тогда сверять нечего.
+                let Some(spec) = last_board
+                    .as_ref()
+                    .filter(|spec| spec.id == board_id && spec.query == query)
+                else {
+                    continue;
+                };
+                refresh_board(client, spec, &events, &ctx);
             }
 
             Command::LoadMore { page } => {
@@ -741,6 +788,13 @@ struct BoardSpec {
     pages: u32,
 }
 
+/// Через сколько после создания задачи сверить доску с сервером.
+///
+/// Новая задача появляется в выборке доски не мгновенно: индекс обновляется
+/// пару секунд (замерено ~3 с). Сверка идёт с запасом; если сервер всё ещё не
+/// показал задачу, приложение оставит её на доске до следующего раза.
+const RECONCILE_DELAY: Duration = Duration::from_secs(5);
+
 /// Фоновое обновление доски: перезапрашиваются только задачи, колонки уже
 /// загружены и меняются редко. Обновляем все загруженные страницы, иначе
 /// дальние карточки остались бы со старыми данными.
@@ -808,6 +862,25 @@ fn execute_transition(
 fn mentions_resolution(message: &str) -> bool {
     let lowered = message.to_lowercase();
     lowered.contains("резолюц") || lowered.contains("resolution")
+}
+
+/// Планирует сверку доски чуть позже: сразу после создания задачи её ещё нет
+/// в выборке доски, индекс обновляется пару секунд.
+fn schedule_reconcile(commands: &Sender<Command>, spec: Option<&BoardSpec>) {
+    let Some(spec) = spec else {
+        return;
+    };
+
+    let command = Command::ReconcileBoard {
+        board_id: spec.id,
+        query: spec.query.clone(),
+    };
+    let sender = commands.clone();
+
+    std::thread::spawn(move || {
+        std::thread::sleep(RECONCILE_DELAY);
+        let _ = sender.send(command);
+    });
 }
 
 /// Кладёт задачу в кеш после записи: следующий клик покажет свежие данные.

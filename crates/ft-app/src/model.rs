@@ -292,23 +292,23 @@ impl BoardModel {
                 Vec::new()
             }
             Event::IssueCreated(issue) => {
-                let issue = *issue;
                 // Форма закрывается только по подтверждению сервера.
                 self.form = NewIssueForm::default();
-                self.notice = Some(format!("Задача {} создана", issue.key));
+                self.notice = Some(match &issue {
+                    Some(issue) => format!("Задача {} создана", issue.key),
+                    None => "Задача создана".to_owned(),
+                });
 
-                // Если задача попала на текущую доску, показываем её сразу;
-                // иначе перечитываем доску: правило отбора могло её не взять.
-                if self
-                    .board
-                    .as_ref()
-                    .is_some_and(|board| issue.is_on_board(board.id))
-                {
-                    self.issues.insert(0, issue);
-                    Vec::new()
-                } else {
-                    self.reload()
+                // Карточку показываем сразу: в выборке доски новая задача
+                // появляется только через пару секунд, а ждать не хочется.
+                // Сверку с сервером поток сделает сам.
+                if let Some(issue) = issue {
+                    let issue = *issue;
+                    if self.issue_fits_board(&issue) {
+                        self.issues.insert(0, issue);
+                    }
                 }
+                Vec::new()
             }
             Event::CommentAdded { key, comment } => {
                 if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
@@ -793,6 +793,31 @@ impl BoardModel {
         }
 
         vec![Effect::Worker(Command::PatchIssue { key, patch })]
+    }
+
+    /// Попадает ли задача на текущую доску.
+    ///
+    /// В ответе на создание списка досок нет, поэтому смотрим на очередь:
+    /// если на доске уже есть задачи этой очереди, новая тоже на ней.
+    fn issue_fits_board(&self, issue: &Issue) -> bool {
+        let Some(board) = &self.board else {
+            return false;
+        };
+
+        if issue.board_ids.contains(&board.id) {
+            return true;
+        }
+
+        let Some(queue) = issue.queue.as_ref().map(|queue| queue.key.as_str()) else {
+            return false;
+        };
+
+        self.issues.iter().any(|known| {
+            known
+                .queue
+                .as_ref()
+                .is_some_and(|known_queue| known_queue.key == queue)
+        })
     }
 
     /// Разрешена ли запись в очередь.
@@ -1512,33 +1537,53 @@ mod write_tests {
     }
 
     #[test]
-    fn created_issue_closes_form_and_appears_on_board() {
+    fn created_issue_appears_on_board_immediately() {
         let mut model = ready();
         model.open_new_issue();
         model.form.summary = "Новая".to_owned();
 
-        let mut created = issue("A-7");
-        created.board_ids = vec![5];
-        model.on_event(Event::IssueCreated(Box::new(created)));
+        let effects = model.on_event(Event::IssueCreated(Some(Box::new(issue("A-7")))));
 
         assert!(!model.form.visible);
-        assert_eq!(model.issues.len(), 2);
-        assert_eq!(model.issues[0].key.as_str(), "A-7");
         assert!(matches!(&model.notice, Some(text) if text.contains("A-7")));
+        assert_eq!(
+            model.issues[0].key.as_str(),
+            "A-7",
+            "карточка показывается сразу, не дожидаясь индекса доски"
+        );
+        assert!(
+            effects.is_empty(),
+            "сверку с сервером делает поток, а не модель"
+        );
     }
 
     #[test]
-    fn created_issue_from_other_board_reloads() {
+    fn created_issue_from_another_queue_is_not_inserted() {
         let mut model = ready();
         let mut created = issue("B-1");
-        created.board_ids = vec![9];
+        // Как в ответе на создание: доски не заполнены.
+        created.board_ids = Vec::new();
+        created.queue = Some(EntityRef::new("2", "APARTMENTS", "Квартиры"));
 
-        let effects = model.on_event(Event::IssueCreated(Box::new(created)));
+        model.on_event(Event::IssueCreated(Some(Box::new(created))));
 
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::Worker(Command::LoadBoard { board_id: 5, .. })]
-        ));
+        assert!(
+            model.issues.iter().all(|known| known.key.as_str() != "B-1"),
+            "чужая очередь на эту доску не попадает"
+        );
+    }
+
+    #[test]
+    fn unparsed_creation_response_still_closes_the_form() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "Новая".to_owned();
+
+        let effects = model.on_event(Event::IssueCreated(None));
+
+        assert!(!model.form.visible, "форма закрывается: задача создана");
+        assert_eq!(model.notice.as_deref(), Some("Задача создана"));
+        assert!(effects.is_empty());
     }
 
     #[test]

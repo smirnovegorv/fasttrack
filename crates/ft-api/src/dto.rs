@@ -109,6 +109,18 @@ pub struct BoardIdDto {
     pub id: u64,
 }
 
+/// Читает поле, которое может быть `null`: тогда берётся значение по умолчанию.
+///
+/// `#[serde(default)]` справляется только с отсутствующим полем, а на `null`
+/// разбор падает. Трекер так поступает с `boards` в ответе на создание задачи.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDto {
@@ -131,7 +143,9 @@ pub struct IssueDto {
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
-    #[serde(default)]
+    /// Доски задачи. При создании Трекер отдаёт `null`, поэтому поле терпит
+    /// и отсутствие, и `null`.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub boards: Vec<BoardIdDto>,
     #[serde(default)]
     pub comment_with_external_message_count: u32,

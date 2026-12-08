@@ -388,3 +388,20 @@ mod tests {
         assert_eq!(link(dto).unwrap().label, "relates");
     }
 }
+
+#[test]
+fn issue_from_create_response_has_no_boards() {
+    // Ровно так отвечает Трекер на создание задачи: доски не заполнены.
+    let dto: IssueDto = serde_json::from_str(
+        r#"{"key":"ARCHGAN-12","summary":"Новая","boards":null,
+                "status":{"id":"1","key":"open","display":"Открыт"},
+                "queue":{"id":"9","key":"ARCHGAN","display":"Генератор"},
+                "description":null}"#,
+    )
+    .expect("ответ на создание разбирается");
+
+    let issue = issue(dto).expect("задача разбирается");
+    assert!(issue.board_ids.is_empty());
+    assert_eq!(issue.status.key, "open");
+    assert!(!issue.is_on_board(5));
+}
