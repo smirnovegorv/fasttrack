@@ -59,7 +59,10 @@ pub fn show(
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         // Иначе перетаскивание карточки или края колонки прокручивает доску.
-        .drag_to_scroll(false)
+        .scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        })
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
