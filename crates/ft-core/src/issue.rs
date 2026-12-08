@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::{Cover, DomainError, EntityRef, User, WEB_BASE};
+use crate::{Cover, DomainError, EntityRef, User};
 
 /// Ключ задачи вида `BACKEND-1302`.
 ///
@@ -105,7 +105,7 @@ pub struct Issue {
 impl Issue {
     /// Ссылка на задачу в веб-версии — её удобно отправить коллеге.
     pub fn web_url(&self) -> String {
-        format!("{WEB_BASE}/issue/{}", self.key)
+        crate::issue_url(self.key.as_str())
     }
 
     /// Показывается ли задача на указанной доске.
@@ -274,7 +274,7 @@ mod tests {
     fn builds_web_url() {
         assert_eq!(
             sample_issue().web_url(),
-            "https://tracker.yandex.ru/issue/BACKEND-1"
+            "https://tracker.yandex.ru/BACKEND-1"
         );
     }
 }

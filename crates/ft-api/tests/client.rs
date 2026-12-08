@@ -254,7 +254,7 @@ fn issue_parses_dates_boards_and_comment_counters() {
             image_url: None,
         })
     );
-    assert_eq!(issue.web_url(), "https://tracker.yandex.ru/issue/TEAM-42");
+    assert_eq!(issue.web_url(), "https://tracker.yandex.ru/TEAM-42");
 }
 
 #[test]

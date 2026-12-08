@@ -476,7 +476,7 @@ impl BoardModel {
     /// Ссылка на открытую задачу в веб-клиенте.
     pub fn open_issue_url(&self) -> Option<String> {
         let open = self.open.as_ref()?;
-        Some(format!("{}/issue/{}", ft_core::WEB_BASE, open.key))
+        Some(ft_core::issue_url(open.key.as_str()))
     }
 
     /// Открывает задачу: карточка с доски даёт мгновенный предпросмотр.

@@ -20,5 +20,13 @@ pub use error::DomainError;
 pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, Transition};
 pub use user::User;
 
-/// Адрес веб-версии Трекера. Задачи открываются по `{WEB_BASE}/issue/{ключ}`.
+/// Адрес веб-версии Трекера. Задачи открываются по `{WEB_BASE}/{ключ}`.
 pub const WEB_BASE: &str = "https://tracker.yandex.ru";
+
+/// Адрес задачи в веб-клиенте: `https://tracker.yandex.ru/ARCHGAN-5`.
+///
+/// Именно такой адрес открывает браузер: форма с `/issue/` в Трекере не
+/// работает.
+pub fn issue_url(key: &str) -> String {
+    format!("{WEB_BASE}/{key}")
+}
