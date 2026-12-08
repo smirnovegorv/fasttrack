@@ -1,0 +1,7 @@
+# Единые переводы строк в репозитории, независимо от настроек git у разработчика
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary

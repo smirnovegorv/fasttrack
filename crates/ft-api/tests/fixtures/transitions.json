@@ -1,0 +1,24 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/openMeta",
+    "id": "openMeta",
+    "display": "Открыть",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/1",
+      "id": "1",
+      "key": "open",
+      "display": "Открыто"
+    }
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/closedMeta",
+    "id": "closedMeta",
+    "display": "Закрыть",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/4",
+      "id": "4",
+      "key": "closed",
+      "display": "Закрыто"
+    }
+  }
+]

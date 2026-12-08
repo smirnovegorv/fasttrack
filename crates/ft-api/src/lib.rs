@@ -1,1 +1,29 @@
-//! Клиент API Яндекс Трекера. Наполняется по мере разработки.
+//! Клиент REST API Яндекс Трекера.
+//!
+//! Слои:
+//! - [`dto`] — структуры ровно как в JSON;
+//! - `convert` — перевод в доменные типы `ft-core`;
+//! - [`TrackerClient`] — методы API и разбор ошибок;
+//! - [`HttpTransport`] — граница с сетью, заменяемая в тестах.
+//!
+//! Особенности Трекера, которые учтены в коде, собраны в `docs/api-notes.md`.
+
+mod client;
+mod convert;
+mod credentials;
+mod dto;
+mod error;
+mod query;
+mod transport;
+mod ureq_transport;
+pub mod write;
+
+pub use client::TrackerClient;
+pub use credentials::{Credentials, OrgKind, Organization, Token};
+pub use error::ApiError;
+pub use query::IssueQuery;
+pub use transport::{
+    HttpRequest, HttpResponse, HttpTransport, Method, RateLimiter, RequestClass, TransportError,
+};
+pub use ureq_transport::UreqTransport;
+pub use write::{IssuePatch, TrackerWriter, WriteAccess};

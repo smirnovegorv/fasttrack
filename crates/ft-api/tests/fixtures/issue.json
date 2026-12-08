@@ -1,0 +1,82 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+  "id": "6b12680ae7f58930e572c281",
+  "key": "TEAM-42",
+  "version": 10,
+  "summary": "Проверить расчёт выемки на больших участках",
+  "description": "На участках больше 20 га расчёт занимает больше двух секунд.",
+  "status": {
+    "self": "https://api.tracker.yandex.net/v3/statuses/3",
+    "id": "3",
+    "key": "inProgress",
+    "display": "В работе"
+  },
+  "priority": {
+    "self": "https://api.tracker.yandex.net/v3/priorities/3",
+    "id": "3",
+    "key": "normal",
+    "display": "Средний"
+  },
+  "type": {
+    "self": "https://api.tracker.yandex.net/v3/issuetypes/2",
+    "id": "2",
+    "key": "task",
+    "display": "Задача"
+  },
+  "queue": {
+    "self": "https://api.tracker.yandex.net/v3/queues/TEAM",
+    "id": "4",
+    "key": "TEAM",
+    "display": "Team"
+  },
+  "assignee": {
+    "self": "https://api.tracker.yandex.net/v3/users/8000000000000002",
+    "id": "8000000000000002",
+    "display": "Анна Сидорова",
+    "cloudUid": "aje8000000000000002",
+    "passportUid": 8000000000000,
+    "login": "anna.sidorova",
+    "email": "anna.sidorova@example.com"
+  },
+  "createdBy": {
+    "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+    "id": "8000000000000001",
+    "display": "Иван Петров",
+    "cloudUid": "aje8000000000000001",
+    "passportUid": 8000000000000,
+    "login": "ivan.petrov",
+    "email": "ivan.petrov@example.com"
+  },
+  "followers": [
+    {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+      "id": "8000000000000001",
+      "display": "Иван Петров",
+      "cloudUid": "aje8000000000000001",
+      "passportUid": 8000000000000,
+      "login": "ivan.petrov",
+      "email": "ivan.petrov@example.com"
+    }
+  ],
+  "createdAt": "2026-10-14T12:39:46.882+0000",
+  "updatedAt": "2026-12-08T13:21:50.606+0000",
+  "boards": [
+    {
+      "id": 2
+    }
+  ],
+  "previousStatus": {
+    "self": "https://api.tracker.yandex.net/v3/statuses/1",
+    "id": "1",
+    "key": "open",
+    "display": "Открыто"
+  },
+  "statusType": {
+    "id": "inProgress",
+    "display": "В работе",
+    "key": "inProgress"
+  },
+  "commentWithExternalMessageCount": 1,
+  "commentWithoutExternalMessageCount": 2,
+  "favorite": true
+}

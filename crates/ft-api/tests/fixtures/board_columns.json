@@ -1,0 +1,47 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/boards/2/columns/1",
+    "id": 1,
+    "name": "Открыто",
+    "statuses": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/statuses/1",
+        "id": "1",
+        "key": "open",
+        "display": "Открыто"
+      }
+    ]
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/boards/2/columns/2",
+    "id": 2,
+    "name": "В работе",
+    "statuses": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/statuses/3",
+        "id": "3",
+        "key": "inProgress",
+        "display": "В работе"
+      },
+      {
+        "self": "https://api.tracker.yandex.net/v3/statuses/35",
+        "id": "35",
+        "key": "blocked",
+        "display": "Заблокировано"
+      }
+    ]
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/boards/2/columns/3",
+    "id": 3,
+    "name": "Готово",
+    "statuses": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/statuses/4",
+        "id": "4",
+        "key": "closed",
+        "display": "Закрыто"
+      }
+    ]
+  }
+]

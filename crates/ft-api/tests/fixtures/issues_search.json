@@ -1,0 +1,35 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+    "id": "6b12680ae7f58930e572c281",
+    "key": "TEAM-42",
+    "summary": "Проверить расчёт выемки на больших участках",
+    "status": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/3",
+      "id": "3",
+      "key": "inProgress",
+      "display": "В работе"
+    },
+    "assignee": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000002",
+      "id": "8000000000000002",
+      "display": "Анна Сидорова",
+      "cloudUid": "aje8000000000000002",
+      "passportUid": 8000000000000,
+      "login": "anna.sidorova",
+      "email": "anna.sidorova@example.com"
+    }
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-43",
+    "id": "7c23791bf8a69041f683d392",
+    "key": "TEAM-43",
+    "summary": "Экспорт ТЭП в XLSX падает на пустой очереди",
+    "status": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/1",
+      "id": "1",
+      "key": "open",
+      "display": "Открыто"
+    }
+  }
+]

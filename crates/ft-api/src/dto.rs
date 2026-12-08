@@ -1,0 +1,340 @@
+//! Структуры ответов API Трекера.
+//!
+//! Это «сырой» слой: поля называются так же, как в JSON, ничего не
+//! переименовывается вручную. Перевод в доменные типы — в модуле [`crate::convert`].
+
+use chrono::{DateTime, FixedOffset};
+use serde::Deserialize;
+
+/// Идентификатор Трекера: в разных ответах приходит то числом, то строкой.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum IdValue {
+    Number(u64),
+    Text(String),
+}
+
+impl IdValue {
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Number(value) => value.to_string(),
+            Self::Text(value) => value,
+        }
+    }
+}
+
+/// Разбор даты Трекера: `2026-10-14T12:39:46.882+0000`.
+///
+/// Смещение идёт без двоеточия, поэтому RFC 3339 напрямую не подходит.
+/// Дробная часть бывает не всегда, поэтому пробуем несколько форматов.
+pub fn parse_datetime(value: &str) -> Option<DateTime<FixedOffset>> {
+    const WITH_MILLIS: &str = "%Y-%m-%dT%H:%M:%S%.3f%z";
+    const WITHOUT_MILLIS: &str = "%Y-%m-%dT%H:%M:%S%z";
+
+    DateTime::parse_from_str(value, WITH_MILLIS)
+        .or_else(|_| DateTime::parse_from_str(value, WITHOUT_MILLIS))
+        .or_else(|_| DateTime::parse_from_rfc3339(value))
+        .ok()
+}
+
+/// Справочная сущность: статус, приоритет, очередь, тип задачи.
+///
+/// В разных ответах имя лежит в `display` или в `name`, а `key` может
+/// отсутствовать — поэтому поля необязательные.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EntityDto {
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl EntityDto {
+    /// Человекочитаемое имя: `display`, если есть, иначе `name`.
+    pub fn display_name(&self) -> String {
+        self.display
+            .clone()
+            .or_else(|| self.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Машинное имя: `key`, если есть, иначе идентификатор.
+    pub fn key_or_id(&self) -> String {
+        self.key
+            .clone()
+            .or_else(|| self.id.clone().map(IdValue::into_string))
+            .unwrap_or_default()
+    }
+}
+
+/// Пользователь.
+///
+/// Два разных формата: вложенный пользователь (исполнитель, автор) приходит
+/// с полем `id`, а ответ `/myself` — с полем `uid`. Поэтому оба необязательные.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserDto {
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub uid: Option<IdValue>,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+impl UserDto {
+    /// Идентификатор из любого из двух полей.
+    pub fn user_id(&self) -> String {
+        self.id
+            .clone()
+            .or_else(|| self.uid.clone())
+            .map(IdValue::into_string)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BoardIdDto {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueDto {
+    pub key: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: Option<EntityDto>,
+    #[serde(default)]
+    pub priority: Option<EntityDto>,
+    #[serde(default, rename = "type")]
+    pub issue_type: Option<EntityDto>,
+    #[serde(default)]
+    pub queue: Option<EntityDto>,
+    #[serde(default)]
+    pub assignee: Option<UserDto>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub boards: Vec<BoardIdDto>,
+    #[serde(default)]
+    pub comment_with_external_message_count: u32,
+    #[serde(default)]
+    pub comment_without_external_message_count: u32,
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+impl IssueDto {
+    /// Всего комментариев: API разделяет их на синхронизированные с внешними
+    /// системами и остальные.
+    pub fn comments_count(&self) -> u32 {
+        self.comment_with_external_message_count + self.comment_without_external_message_count
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardDto {
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub use_ranking: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BoardColumnDto {
+    pub id: IdValue,
+    /// В списке колонок доски поле называется `name`, в отдельных ответах — `display`.
+    #[serde(default, alias = "display")]
+    pub name: String,
+    #[serde(default)]
+    pub statuses: Vec<EntityDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentDto {
+    pub id: IdValue,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub created_by: Option<UserDto>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TransitionDto {
+    pub id: String,
+    #[serde(default)]
+    pub display: String,
+    #[serde(default)]
+    pub to: Option<EntityDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkTypeDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub inward: String,
+    #[serde(default)]
+    pub outward: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LinkDto {
+    pub id: IdValue,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default, rename = "type")]
+    pub link_type: Option<LinkTypeDto>,
+    #[serde(default)]
+    pub object: Option<EntityDto>,
+}
+
+/// Ответ с ошибкой: Трекер кладёт текст в массив `errorMessages`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorDto {
+    #[serde(default)]
+    pub error_messages: Option<Vec<String>>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl ErrorDto {
+    /// Одна строка с описанием ошибки для интерфейса.
+    pub fn describe(&self) -> Option<String> {
+        if let Some(messages) = &self.error_messages {
+            if !messages.is_empty() {
+                return Some(messages.join("; "));
+            }
+        }
+        self.message.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tracker_date_with_millis() {
+        let parsed =
+            parse_datetime("2026-10-14T12:39:46.882+0000").expect("дата должна разбираться");
+        // 2026-10-14T12:39:46Z
+        assert_eq!(parsed.timestamp(), 1_791_981_586);
+        assert_eq!(parsed.offset().local_minus_utc(), 0);
+    }
+
+    #[test]
+    fn keeps_offset_of_tracker_date() {
+        let parsed =
+            parse_datetime("2026-12-08T16:18:23.605+0300").expect("дата должна разбираться");
+        assert_eq!(parsed.offset().local_minus_utc(), 3 * 3600);
+    }
+
+    #[test]
+    fn parses_tracker_date_without_millis() {
+        assert!(parse_datetime("2026-10-14T12:39:46+0000").is_some());
+    }
+
+    #[test]
+    fn parses_rfc3339_as_fallback() {
+        assert!(parse_datetime("2026-10-14T12:39:46.882+03:00").is_some());
+    }
+
+    #[test]
+    fn rejects_garbage_date() {
+        assert!(parse_datetime("вчера").is_none());
+    }
+
+    #[test]
+    fn id_accepts_number_and_string() {
+        let number: IdValue = serde_json::from_str("9530").unwrap();
+        let text: IdValue = serde_json::from_str("\"69bd1f5b0d\"").unwrap();
+        assert_eq!(number.into_string(), "9530");
+        assert_eq!(text.into_string(), "69bd1f5b0d");
+    }
+
+    #[test]
+    fn entity_prefers_display_over_name() {
+        let dto: EntityDto =
+            serde_json::from_str(r#"{"id":"3","key":"inProgress","display":"В работе"}"#).unwrap();
+        assert_eq!(dto.display_name(), "В работе");
+        assert_eq!(dto.key_or_id(), "inProgress");
+    }
+
+    #[test]
+    fn entity_falls_back_to_name_and_id() {
+        let dto: EntityDto = serde_json::from_str(r#"{"id":20,"name":"Открыто"}"#).unwrap();
+        assert_eq!(dto.display_name(), "Открыто");
+        assert_eq!(dto.key_or_id(), "20");
+    }
+
+    #[test]
+    fn comments_count_sums_both_counters() {
+        let dto: IssueDto = serde_json::from_str(
+            r#"{"key":"A-1","commentWithExternalMessageCount":2,
+                "commentWithoutExternalMessageCount":3}"#,
+        )
+        .unwrap();
+        assert_eq!(dto.comments_count(), 5);
+    }
+
+    #[test]
+    fn issue_parses_with_minimal_payload() {
+        // Поиск с проекцией полей отдаёт только запрошенные поля.
+        let dto: IssueDto = serde_json::from_str(r#"{"key":"A-1","summary":"Тест"}"#).unwrap();
+        assert_eq!(dto.key, "A-1");
+        assert!(dto.status.is_none());
+        assert_eq!(dto.comments_count(), 0);
+    }
+
+    #[test]
+    fn user_id_comes_from_id_or_uid() {
+        let nested: UserDto =
+            serde_json::from_str(r#"{"id":"8000000000000002","display":"Анна"}"#).unwrap();
+        let myself: UserDto =
+            serde_json::from_str(r#"{"uid":8000000000000001,"display":"Иван"}"#).unwrap();
+        assert_eq!(nested.user_id(), "8000000000000002");
+        assert_eq!(myself.user_id(), "8000000000000001");
+    }
+
+    #[test]
+    fn error_dto_joins_messages() {
+        let dto: ErrorDto =
+            serde_json::from_str(r#"{"errorMessages":["первая","вторая"]}"#).unwrap();
+        assert_eq!(dto.describe().as_deref(), Some("первая; вторая"));
+    }
+
+    #[test]
+    fn error_dto_falls_back_to_message() {
+        let dto: ErrorDto = serde_json::from_str(r#"{"message":"нет доступа"}"#).unwrap();
+        assert_eq!(dto.describe().as_deref(), Some("нет доступа"));
+    }
+
+    #[test]
+    fn board_column_accepts_display_alias() {
+        let dto: BoardColumnDto =
+            serde_json::from_str(r#"{"id":"4","display":"Разработка"}"#).unwrap();
+        assert_eq!(dto.name, "Разработка");
+    }
+}

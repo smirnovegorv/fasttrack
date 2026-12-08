@@ -1,0 +1,207 @@
+//! Перевод ответов API в доменные типы.
+//!
+//! Держим перевод отдельно от [`crate::dto`]: DTO повторяют JSON, домен —
+//! то, с чем работает интерфейс. Если Трекер переименует поле, правится
+//! только этот модуль.
+
+use ft_core::{
+    Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkDirection, Transition, User,
+};
+
+use crate::dto::{
+    self, BoardColumnDto, BoardDto, CommentDto, EntityDto, IssueDto, LinkDto, TransitionDto,
+    UserDto,
+};
+use crate::error::ApiError;
+
+/// Статус-заглушка для задачи, в ответе которой статуса не было.
+fn unknown_status() -> EntityRef {
+    EntityRef::new("", "", "Без статуса")
+}
+
+pub fn entity(dto: &EntityDto) -> EntityRef {
+    EntityRef::new(
+        dto.id
+            .as_ref()
+            .map(|id| id.clone().into_string())
+            .unwrap_or_default(),
+        dto.key_or_id(),
+        dto.display_name(),
+    )
+}
+
+pub fn user(dto: &UserDto) -> User {
+    User {
+        id: dto.user_id(),
+        login: dto.login.clone(),
+        display: dto.display.clone().unwrap_or_default(),
+        email: dto.email.clone(),
+    }
+}
+
+pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
+    let key = IssueKey::parse(&dto.key)?;
+
+    // Сначала считаем всё, что требует заимствования, и только потом
+    // переносим строки из DTO в домен.
+    let status = dto
+        .status
+        .as_ref()
+        .map(entity)
+        .unwrap_or_else(unknown_status);
+    let priority = dto.priority.as_ref().map(entity);
+    let issue_type = dto.issue_type.as_ref().map(entity);
+    let queue = dto.queue.as_ref().map(entity);
+    let assignee = dto.assignee.as_ref().map(user);
+    let created_at = dto.created_at.as_deref().and_then(dto::parse_datetime);
+    let updated_at = dto.updated_at.as_deref().and_then(dto::parse_datetime);
+    let board_ids = dto.boards.iter().map(|board| board.id).collect();
+    let comments_count = dto.comments_count();
+
+    Ok(Issue {
+        key,
+        summary: dto.summary,
+        description: dto.description.unwrap_or_default(),
+        status,
+        priority,
+        issue_type,
+        queue,
+        assignee,
+        created_at,
+        updated_at,
+        board_ids,
+        comments_count,
+        favorite: dto.favorite,
+    })
+}
+
+pub fn board(dto: BoardDto) -> Board {
+    Board {
+        id: dto.id,
+        name: dto.name,
+        // Колонки приходят отдельным запросом: в списке досок их состав неполный.
+        columns: Vec::new(),
+        use_ranking: dto.use_ranking,
+    }
+}
+
+pub fn board_column(dto: BoardColumnDto) -> BoardColumn {
+    BoardColumn {
+        id: dto.id.into_string(),
+        name: dto.name,
+        statuses: dto.statuses.iter().map(entity).collect(),
+    }
+}
+
+pub fn comment(dto: CommentDto) -> Comment {
+    Comment {
+        id: dto.id.into_string(),
+        text: dto.text,
+        author: dto.created_by.as_ref().map(user),
+        created_at: dto.created_at.as_deref().and_then(dto::parse_datetime),
+    }
+}
+
+pub fn transition(dto: TransitionDto) -> Transition {
+    let to = dto.to.as_ref();
+    Transition {
+        id: dto.id,
+        display: dto.display,
+        to_status_key: to.map(EntityDto::key_or_id).unwrap_or_default(),
+        to_status_display: to.map(EntityDto::display_name).unwrap_or_default(),
+    }
+}
+
+/// Связь с другой задачей.
+///
+/// Возвращает `None`, если ключ связанной задачи не разбирается: одна битая
+/// связь не должна ронять показ всей карточки.
+pub fn link(dto: LinkDto) -> Option<Link> {
+    let object = dto.object.as_ref()?;
+    let target_key = IssueKey::parse(&object.key_or_id()).ok()?;
+
+    let direction = match dto.direction.as_str() {
+        "outward" => LinkDirection::Outward,
+        _ => LinkDirection::Inward,
+    };
+
+    // Трекер называет связь по-разному с каждой стороны: `inward` — как
+    // выглядит связь со стороны этой задачи, `outward` — со стороны той.
+    let (link_type, label) = match dto.link_type.as_ref() {
+        Some(kind) => {
+            let label = match direction {
+                LinkDirection::Inward => kind.inward.clone(),
+                LinkDirection::Outward => kind.outward.clone(),
+            };
+            let label = if label.is_empty() {
+                kind.id.clone()
+            } else {
+                label
+            };
+            (kind.id.clone(), label)
+        }
+        None => (String::new(), String::new()),
+    };
+
+    Some(Link {
+        id: dto.id.into_string(),
+        direction,
+        link_type,
+        label,
+        target_key,
+        target_summary: object.display_name(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_without_status_gets_placeholder() {
+        let dto: IssueDto =
+            serde_json::from_str(r#"{"key":"A-1","summary":"Без статуса"}"#).unwrap();
+        let issue = issue(dto).unwrap();
+        assert_eq!(issue.status.display, "Без статуса");
+        assert!(issue.board_ids.is_empty());
+    }
+
+    #[test]
+    fn rejects_issue_with_broken_key() {
+        let dto: IssueDto = serde_json::from_str(r#"{"key":"сломано"}"#).unwrap();
+        assert!(issue(dto).is_err());
+    }
+
+    #[test]
+    fn link_is_skipped_when_target_key_is_broken() {
+        let dto: LinkDto =
+            serde_json::from_str(r#"{"id":1,"direction":"inward","object":{"key":"nope"}}"#)
+                .unwrap();
+        assert!(link(dto).is_none());
+    }
+
+    #[test]
+    fn link_maps_direction_and_type() {
+        let dto: LinkDto = serde_json::from_str(
+            r#"{"id":7,"direction":"outward",
+                "type":{"id":"subtask","inward":"Подзадача","outward":"Родительская задача"},
+                "object":{"key":"A-2","display":"Дочерняя"}}"#,
+        )
+        .unwrap();
+        let link = link(dto).unwrap();
+        assert_eq!(link.direction, LinkDirection::Outward);
+        assert_eq!(link.link_type, "subtask");
+        assert_eq!(link.label, "Родительская задача");
+        assert_eq!(link.target_key.as_str(), "A-2");
+    }
+
+    #[test]
+    fn link_label_falls_back_to_type_when_names_missing() {
+        let dto: LinkDto = serde_json::from_str(
+            r#"{"id":7,"direction":"inward","type":{"id":"relates"},
+                "object":{"key":"A-3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(link(dto).unwrap().label, "relates");
+    }
+}

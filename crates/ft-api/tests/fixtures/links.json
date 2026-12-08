@@ -1,0 +1,29 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/links/5071",
+    "id": 5071,
+    "type": {
+      "self": "https://api.tracker.yandex.net/v3/linktypes/subtask",
+      "id": "subtask",
+      "inward": "Подзадача",
+      "outward": "Родительская задача"
+    },
+    "direction": "inward",
+    "object": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-41",
+      "id": "5a11569cf7b58930e572c111",
+      "key": "TEAM-41",
+      "display": "Ускорить расчёт выемки"
+    },
+    "createdBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+      "id": "8000000000000001",
+      "display": "Иван Петров",
+      "cloudUid": "aje8000000000000001",
+      "passportUid": 8000000000000,
+      "login": "ivan.petrov",
+      "email": "ivan.petrov@example.com"
+    },
+    "createdAt": "2026-10-14T12:40:00.000+0000"
+  }
+]

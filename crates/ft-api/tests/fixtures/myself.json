@@ -1,0 +1,16 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+  "uid": 8000000000000001,
+  "trackerUid": 8000000000000001,
+  "passportUid": 1130000000000001,
+  "cloudUid": "aje0000000000000001",
+  "login": "ivan.petrov",
+  "display": "Иван Петров",
+  "email": "ivan.petrov@example.com",
+  "admin": false,
+  "hasLicense": true,
+  "organizationInfo": {
+    "name": "example-org",
+    "cloudId": "bpf0000000000000000"
+  }
+}

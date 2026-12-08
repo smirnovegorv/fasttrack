@@ -1,0 +1,243 @@
+//! Клиент REST API Трекера.
+//!
+//! Клиент ничего не знает про сеть напрямую: запросы идут через
+//! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
+
+use ft_core::{Board, BoardColumn, Comment, Issue, IssueKey, Link, Transition, User};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use url::Url;
+
+use crate::convert;
+use crate::credentials::Credentials;
+use crate::dto;
+use crate::error::ApiError;
+use crate::query::IssueQuery;
+use crate::transport::{
+    HttpRequest, HttpResponse, HttpTransport, Method, RequestClass, TransportError,
+};
+
+/// Размер страницы для списков: максимум, который отдаёт API.
+const PAGE_SIZE: u32 = 100;
+
+/// Сколько символов ответа показывать в тексте ошибки.
+const ERROR_BODY_LIMIT: usize = 300;
+
+#[derive(Debug)]
+pub struct TrackerClient<T: HttpTransport> {
+    transport: T,
+    base_url: String,
+    credentials: Credentials,
+}
+
+impl<T: HttpTransport> TrackerClient<T> {
+    pub const DEFAULT_BASE_URL: &'static str = "https://api.tracker.yandex.net/v3";
+
+    pub fn new(transport: T, credentials: Credentials) -> Self {
+        Self::with_base_url(transport, credentials, Self::DEFAULT_BASE_URL)
+    }
+
+    /// Клиент с другим адресом API — нужен тестам и локальным стендам.
+    pub fn with_base_url(
+        transport: T,
+        credentials: Credentials,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            transport,
+            base_url: base_url.into(),
+            credentials,
+        }
+    }
+
+    pub fn credentials(&self) -> &Credentials {
+        &self.credentials
+    }
+
+    /// Текущий пользователь. Заодно проверяет, что токен и организация верные.
+    pub fn myself(&self) -> Result<User, ApiError> {
+        let dto: dto::UserDto = self.get("/myself", &[])?;
+        Ok(convert::user(&dto))
+    }
+
+    /// Доски организации. Колонки здесь пустые: их отдаёт [`Self::board_columns`].
+    pub fn boards(&self) -> Result<Vec<Board>, ApiError> {
+        let dtos: Vec<dto::BoardDto> = self.get("/boards", &page_query())?;
+        Ok(dtos.into_iter().map(convert::board).collect())
+    }
+
+    /// Колонки доски вместе с привязанными к ним статусами.
+    pub fn board_columns(&self, board_id: u64) -> Result<Vec<BoardColumn>, ApiError> {
+        let dtos: Vec<dto::BoardColumnDto> =
+            self.get(&format!("/boards/{board_id}/columns"), &[])?;
+        Ok(dtos.into_iter().map(convert::board_column).collect())
+    }
+
+    /// Поиск задач на языке запросов Трекера.
+    pub fn search(&self, query: &IssueQuery) -> Result<Vec<Issue>, ApiError> {
+        let body = self.send(
+            Method::Post,
+            "/issues/_search",
+            &query.to_query(),
+            Some(query.to_body()),
+            RequestClass::Search,
+        )?;
+        let dtos: Vec<dto::IssueDto> = self.decode(&body)?;
+        dtos.into_iter().map(convert::issue).collect()
+    }
+
+    pub fn issue(&self, key: &IssueKey) -> Result<Issue, ApiError> {
+        let dto: dto::IssueDto = self.get(&format!("/issues/{key}"), &[])?;
+        convert::issue(dto)
+    }
+
+    pub fn comments(&self, key: &IssueKey) -> Result<Vec<Comment>, ApiError> {
+        let dtos: Vec<dto::CommentDto> =
+            self.get(&format!("/issues/{key}/comments"), &page_query())?;
+        Ok(dtos.into_iter().map(convert::comment).collect())
+    }
+
+    pub fn transitions(&self, key: &IssueKey) -> Result<Vec<Transition>, ApiError> {
+        let dtos: Vec<dto::TransitionDto> = self.get(&format!("/issues/{key}/transitions"), &[])?;
+        Ok(dtos.into_iter().map(convert::transition).collect())
+    }
+
+    pub fn links(&self, key: &IssueKey) -> Result<Vec<Link>, ApiError> {
+        let dtos: Vec<dto::LinkDto> = self.get(&format!("/issues/{key}/links"), &[])?;
+        Ok(dtos.into_iter().filter_map(convert::link).collect())
+    }
+
+    fn get<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<R, ApiError> {
+        let body = self.send(Method::Get, path, query, None, RequestClass::General)?;
+        self.decode(&body)
+    }
+
+    pub(crate) fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<Value>,
+        class: RequestClass,
+    ) -> Result<Vec<u8>, ApiError> {
+        let url = self.build_url(path, query)?;
+
+        let mut headers = vec![
+            (
+                "Authorization".to_owned(),
+                format!("OAuth {}", self.credentials.token.expose()),
+            ),
+            (
+                self.credentials.organization.header_name().to_owned(),
+                self.credentials.organization.id.clone(),
+            ),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+
+        let body = match body {
+            Some(value) => {
+                headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                Some(
+                    serde_json::to_vec(&value).map_err(|source| ApiError::Decode {
+                        source,
+                        body: String::new(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        let response = self.transport.execute(HttpRequest {
+            method,
+            url,
+            headers,
+            body,
+            class,
+        })?;
+
+        self.check_status(response)
+    }
+
+    fn check_status(&self, response: HttpResponse) -> Result<Vec<u8>, ApiError> {
+        match response.status {
+            200..=299 => Ok(response.body),
+            401 => Err(ApiError::Unauthorized),
+            403 => Err(ApiError::Forbidden(describe_error(&response.body))),
+            404 => Err(ApiError::NotFound(describe_error(&response.body))),
+            429 => Err(ApiError::RateLimited { retry_after: None }),
+            status => Err(ApiError::Rejected {
+                status,
+                message: describe_error(&response.body),
+            }),
+        }
+    }
+
+    pub(crate) fn decode<R: DeserializeOwned>(&self, body: &[u8]) -> Result<R, ApiError> {
+        serde_json::from_slice(body).map_err(|source| ApiError::Decode {
+            source,
+            body: truncate(&String::from_utf8_lossy(body)),
+        })
+    }
+
+    fn build_url(&self, path: &str, query: &[(String, String)]) -> Result<String, ApiError> {
+        let joined = format!(
+            "{}/{}",
+            self.base_url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
+        let mut url = Url::parse(&joined)
+            .map_err(|error| TransportError::BadUrl(format!("{joined}: {error}")))?;
+
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(
+                query
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            );
+        }
+
+        Ok(url.into())
+    }
+}
+
+fn page_query() -> Vec<(String, String)> {
+    vec![("perPage".to_owned(), PAGE_SIZE.to_string())]
+}
+
+/// Достаёт из тела ошибки человекочитаемый текст.
+fn describe_error(body: &[u8]) -> String {
+    serde_json::from_slice::<dto::ErrorDto>(body)
+        .ok()
+        .and_then(|dto| dto.describe())
+        .unwrap_or_else(|| truncate(&String::from_utf8_lossy(body)))
+}
+
+fn truncate(text: &str) -> String {
+    let mut result: String = text.chars().take(ERROR_BODY_LIMIT).collect();
+    if text.chars().count() > ERROR_BODY_LIMIT {
+        result.push('…');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_long_error_body() {
+        let long = "я".repeat(ERROR_BODY_LIMIT + 10);
+        let result = truncate(&long);
+        assert_eq!(result.chars().count(), ERROR_BODY_LIMIT + 1);
+        assert!(result.ends_with('…'));
+    }
+
+    #[test]
+    fn keeps_short_error_body_intact() {
+        assert_eq!(truncate("коротко"), "коротко");
+    }
+}

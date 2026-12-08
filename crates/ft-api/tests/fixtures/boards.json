@@ -1,0 +1,45 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/boards/2",
+    "id": 2,
+    "version": 38,
+    "name": "Desktop",
+    "useRanking": false,
+    "columns": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/boards/2/columns/1",
+        "id": "1",
+        "display": "Открыто"
+      },
+      {
+        "self": "https://api.tracker.yandex.net/v3/boards/2/columns/2",
+        "id": "2",
+        "display": "В работе"
+      },
+      {
+        "self": "https://api.tracker.yandex.net/v3/boards/2/columns/3",
+        "id": "3",
+        "display": "Готово"
+      }
+    ]
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/boards/63",
+    "id": 63,
+    "version": 35,
+    "name": "Backend",
+    "useRanking": true,
+    "columns": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/boards/63/columns/4",
+        "id": "4",
+        "display": "Разработка"
+      },
+      {
+        "self": "https://api.tracker.yandex.net/v3/boards/63/columns/11",
+        "id": "11",
+        "display": "Ревью"
+      }
+    ]
+  }
+]
