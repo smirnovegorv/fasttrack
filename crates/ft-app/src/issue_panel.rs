@@ -1,10 +1,13 @@
 //! Панель задачи: заголовок с правкой на месте, поля, вложения, комментарии.
 
+use std::collections::HashMap;
+
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, TextEdit,
 };
 
+use crate::description::{self, DescriptionContext};
 use crate::model::OpenIssue;
 use crate::theme::*;
 use crate::widgets::{avatar, human_size};
@@ -17,7 +20,11 @@ pub enum PanelAction {
     CancelEditTitle,
 }
 
-pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    open: &mut OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
+) -> Option<PanelAction> {
     let mut action = None;
 
     Frame::NONE
@@ -64,7 +71,6 @@ pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     let queue = issue.queue.clone();
     let kind = issue.issue_type.clone();
     let assignee = issue.assignee.clone();
-    let description_text = issue.description.clone();
     let editing = open.title_editing;
 
     ScrollArea::vertical()
@@ -102,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
                     // У карточки с доски описания нет: показываем заглушку,
                     // пока не придёт полная задача.
                     if open.full {
-                        description(ui, &description_text);
+                        description_section(ui, open, images);
                     } else {
                         loading(ui, "Описание");
                     }
@@ -203,20 +209,33 @@ fn chip(ui: &mut egui::Ui, text: &str, kind: &str) {
         });
 }
 
-fn description(ui: &mut egui::Ui, text: &str) {
-    if text.trim().is_empty() {
+fn description_section(
+    ui: &mut egui::Ui,
+    open: &OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
+) {
+    let Some(issue) = &open.issue else {
+        return;
+    };
+    if issue.description.trim().is_empty() {
         return;
     }
 
     ui.label(RichText::new("Описание").font(bold(13.0)).color(MUTED));
     ui.add_space(6.0);
+
     Frame::NONE
         .fill(PANEL)
         .corner_radius(CornerRadius::same(8))
         .stroke(Stroke::new(1.0, BORDER))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(regular(13.0)).color(TEXT));
+            let context = DescriptionContext {
+                issue: &issue.key,
+                attachments: open.attachments.as_deref().unwrap_or(&[]),
+                images,
+            };
+            description::show(ui, &issue.description, &context);
         });
 }
 

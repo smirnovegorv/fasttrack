@@ -76,7 +76,7 @@ pub enum Command {
         key: IssueKey,
         to_status: String,
     },
-    LoadCover {
+    LoadImage {
         key: String,
         url: String,
     },
@@ -493,7 +493,7 @@ fn run(
                 }
             }
 
-            Command::LoadCover { key, url } => {
+            Command::LoadImage { key, url } => {
                 let Some(cache) = &cache else {
                     continue;
                 };

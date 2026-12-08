@@ -24,7 +24,7 @@ pub struct FastTrackerApp {
     worker: Option<Worker>,
     /// Текстуры обложек: принадлежат отрисовке, поэтому живут здесь, а не в
     /// модели.
-    covers: HashMap<String, egui::TextureHandle>,
+    images: HashMap<String, egui::TextureHandle>,
     new_org_id: String,
     new_org_title: String,
 }
@@ -38,7 +38,7 @@ impl FastTrackerApp {
             model: BoardModel::new(config),
             config_path,
             worker: None,
-            covers: HashMap::new(),
+            images: HashMap::new(),
             new_org_id: String::new(),
             new_org_title: String::new(),
         };
@@ -99,7 +99,7 @@ impl FastTrackerApp {
             if let Event::Cover { key, image } = event {
                 let texture =
                     ctx.load_texture(&key, to_color_image(&image), egui::TextureOptions::LINEAR);
-                self.covers.insert(key, texture);
+                self.images.insert(key, texture);
                 continue;
             }
 
@@ -140,7 +140,7 @@ impl FastTrackerApp {
                         });
                     if let Some(organization) = chosen {
                         let effects = self.model.switch_organization(organization);
-                        self.covers.clear();
+                        self.images.clear();
                         self.apply(effects);
                     }
 
@@ -201,16 +201,19 @@ impl FastTrackerApp {
             return;
         }
 
+        // Поля берём по отдельности: панели нужен доступ и к открытой задаче,
+        // и к текстурам картинок одновременно.
+        let Self { model, images, .. } = self;
         let response = egui::Panel::right("issue_panel")
             .exact_size(470.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                self.model
+                model
                     .open
                     .as_mut()
-                    .and_then(|open| issue_panel::show(ui, open))
+                    .and_then(|open| issue_panel::show(ui, open, images))
             });
 
         match response.inner {
@@ -253,7 +256,7 @@ impl FastTrackerApp {
             ui,
             &board,
             &self.model.issues,
-            &self.covers,
+            &self.images,
             &organization,
             self.model.selected.as_ref(),
             height,
@@ -264,8 +267,8 @@ impl FastTrackerApp {
                 let effects = self.model.open_issue(key);
                 self.apply(effects);
             }
-            Some(BoardAction::Move { key, column_id }) => {
-                let effects = self.model.move_issue_to_column(&key, &column_id);
+            Some(BoardAction::Move { key, status_key }) => {
+                let effects = self.model.move_issue_to_status(&key, &status_key);
                 self.apply(effects);
             }
             None => {}

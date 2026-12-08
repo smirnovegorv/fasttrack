@@ -28,7 +28,7 @@ struct CardDrag {
 #[derive(Debug)]
 pub enum BoardAction {
     Select(IssueKey),
-    Move { key: IssueKey, column_id: String },
+    Move { key: IssueKey, status_key: String },
 }
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
@@ -41,7 +41,7 @@ pub fn show(
     ui: &mut egui::Ui,
     board: &Board,
     issues: &[Issue],
-    covers: &HashMap<String, egui::TextureHandle>,
+    images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
     height: f32,
@@ -68,7 +68,7 @@ pub fn show(
                         ui,
                         column,
                         &in_column,
-                        covers,
+                        images,
                         organization,
                         selected,
                         height,
@@ -88,72 +88,108 @@ fn column_view(
     ui: &mut egui::Ui,
     column: &BoardColumn,
     issues: &[&Issue],
-    covers: &HashMap<String, egui::TextureHandle>,
+    images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
     height: f32,
 ) -> Option<BoardAction> {
     let height = height.max(240.0);
     let mut action = None;
+    // Колонка может объединять несколько статусов: тогда у каждого своя зона
+    // перетаскивания, и статус берётся от той зоны, куда отпустили карточку.
+    let multiple = column.statuses.len() > 1;
 
     ui.allocate_ui_with_layout(
         Vec2::new(COLUMN_WIDTH, height),
         Layout::top_down(Align::Min),
         |ui| {
-            let frame = Frame::NONE
+            Frame::NONE
                 .fill(COLUMN)
                 .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(COLUMN_PADDING as i8));
+                .inner_margin(Margin::same(COLUMN_PADDING as i8))
+                .show(ui, |ui| {
+                    ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
+                    ui.set_min_height(height - 2.0 * COLUMN_PADDING);
+                    // Ограничение по высоте обязательно: без него список
+                    // карточек растягивает колонку за пределы окна, и
+                    // прокрутка не появляется.
+                    ui.set_max_height(height - 2.0 * COLUMN_PADDING);
 
-            let (response, dropped) = ui.dnd_drop_zone::<CardDrag, _>(frame, |ui| {
-                ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
-                ui.set_min_height(height - 2.0 * COLUMN_PADDING);
-                // Ограничение по высоте обязательно: без него список
-                // карточек растягивает колонку за пределы окна, и
-                // прокрутка не появляется.
-                ui.set_max_height(height - 2.0 * COLUMN_PADDING);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
-                    ui.label(
-                        RichText::new(issues.len().to_string())
-                            .font(mono(11.0))
-                            .color(MUTED),
-                    );
-                });
-                ui.add_space(6.0);
-
-                let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
-                let mut clicked = None;
-
-                egui::ScrollArea::vertical()
-                    .id_salt(("column", &column.id))
-                    .max_height(body)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for issue in issues {
-                            let cover = issue
-                                .cover
-                                .as_ref()
-                                .and_then(|cover| covers.get(&cover.cache_key(organization)));
-                            let is_selected = selected.is_some_and(|key| key == &issue.key);
-                            if card(ui, issue, cover, is_selected) {
-                                clicked = Some(issue.key.clone());
-                            }
-                        }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
+                        ui.label(
+                            RichText::new(issues.len().to_string())
+                                .font(mono(11.0))
+                                .color(MUTED),
+                        );
                     });
+                    ui.add_space(6.0);
 
-                clicked
-            });
+                    let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("column", &column.id))
+                        .max_height(body)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for status in &column.statuses {
+                                let in_status: Vec<&Issue> = issues
+                                    .iter()
+                                    .copied()
+                                    .filter(|issue| issue.status.key == status.key)
+                                    .collect();
 
-            if let Some(payload) = dropped {
-                action = Some(BoardAction::Move {
-                    key: payload.key.clone(),
-                    column_id: column.id.clone(),
+                                if multiple {
+                                    ui.label(
+                                        RichText::new(&status.display)
+                                            .font(regular(11.0))
+                                            .color(MUTED),
+                                    );
+                                }
+
+                                let zone = Frame::NONE
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(2));
+
+                                let (response, dropped) =
+                                    ui.dnd_drop_zone::<CardDrag, _>(zone, |ui| {
+                                        // Пустая зона должна оставаться
+                                        // видимой целью для перетаскивания.
+                                        ui.set_min_height(if in_status.is_empty() {
+                                            28.0
+                                        } else {
+                                            0.0
+                                        });
+                                        ui.set_width(ui.available_width());
+
+                                        let mut clicked = None;
+                                        for issue in &in_status {
+                                            let cover = issue.cover.as_ref().and_then(|cover| {
+                                                images.get(&cover.cache_key(organization))
+                                            });
+                                            let is_selected =
+                                                selected.is_some_and(|key| key == &issue.key);
+                                            if card(ui, issue, cover, is_selected) {
+                                                clicked = Some(issue.key.clone());
+                                            }
+                                        }
+                                        clicked
+                                    });
+
+                                if let Some(payload) = dropped {
+                                    action = Some(BoardAction::Move {
+                                        key: payload.key.clone(),
+                                        status_key: status.key.clone(),
+                                    });
+                                } else if let Some(key) = response.inner {
+                                    action = Some(BoardAction::Select(key));
+                                }
+
+                                if multiple {
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
                 });
-            } else if let Some(key) = response.inner {
-                action = Some(BoardAction::Select(key));
-            }
         },
     );
 

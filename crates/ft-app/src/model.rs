@@ -86,7 +86,7 @@ pub struct BoardModel {
     pub open: Option<OpenIssue>,
     pub query: String,
     /// Какие обложки уже запрошены: повторно не просим.
-    requested_covers: std::collections::HashSet<String>,
+    requested_images: std::collections::HashSet<String>,
     /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
     /// чтобы вернуть карточку на место при отказе.
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
@@ -104,7 +104,7 @@ impl BoardModel {
             selected: None,
             open: None,
             query: String::new(),
-            requested_covers: std::collections::HashSet::new(),
+            requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
         }
     }
@@ -190,7 +190,7 @@ impl BoardModel {
             }
             Event::IssueOpened { issue, cached } => {
                 self.apply_issue(*issue, cached);
-                Vec::new()
+                self.inline_image_effects()
             }
             Event::IssueExtras {
                 key,
@@ -205,7 +205,7 @@ impl BoardModel {
                         open.validating = false;
                     }
                 }
-                Vec::new()
+                self.inline_image_effects()
             }
             Event::Cover { .. } => Vec::new(),
             Event::IssueMoved { key } => {
@@ -323,7 +323,7 @@ impl BoardModel {
         self.open = None;
         self.selected = None;
         self.query.clear();
-        self.requested_covers.clear();
+        self.requested_images.clear();
         self.status = Status::Loading;
 
         vec![
@@ -379,44 +379,42 @@ impl BoardModel {
         vec![Effect::Worker(Command::SetSummary { key, summary })]
     }
 
-    /// Перетаскивание карточки в колонку.
+    /// Перетаскивание карточки в зону статуса.
     ///
     /// Карточка переезжает сразу, не дожидаясь ответа сервера: иначе
     /// перетаскивание ощущалось бы как зависание. Если сервер откажет,
     /// [`Event::MoveFailed`] вернёт её на место.
-    pub fn move_issue_to_column(&mut self, key: &IssueKey, column_id: &str) -> Vec<Effect> {
-        let status = self
-            .issues
-            .iter()
-            .find(|issue| &issue.key == key)
-            .map(|issue| issue.status.key.clone());
-
-        let Some(current_status) = status else {
-            return Vec::new();
-        };
-
+    pub fn move_issue_to_status(&mut self, key: &IssueKey, status_key: &str) -> Vec<Effect> {
         let Some(board) = &self.board else {
             return Vec::new();
         };
 
-        // `None` здесь означает и «задача уже в этой колонке», и «такой
-        // колонки нет» — в обоих случаях делать нечего.
-        let Some(target) = board
-            .target_status_for_column(column_id, &current_status)
-            .cloned()
-        else {
+        // Статус берём с доски: там же его отображаемое имя.
+        let target = board
+            .columns
+            .iter()
+            .flat_map(|column| column.statuses.iter())
+            .find(|status| status.key == status_key)
+            .cloned();
+
+        let Some(target) = target else {
             return Vec::new();
         };
 
+        let Some(issue) = self.issues.iter().find(|issue| &issue.key == key) else {
+            return Vec::new();
+        };
+
+        // Карточка уже в этой зоне — делать нечего.
+        if issue.status.key == target.key {
+            return Vec::new();
+        }
+
+        let current_status = issue.status.clone();
+
         // Права проверяем до запроса: писать можно только в разрешённые
         // очереди, и об отказе лучше сказать сразу.
-        let queue = self
-            .issues
-            .iter()
-            .find(|issue| &issue.key == key)
-            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
-
-        if let Some(queue) = queue {
+        if let Some(queue) = issue.queue.as_ref().map(|queue| queue.key.clone()) {
             if !self
                 .config
                 .write_queues
@@ -429,7 +427,7 @@ impl BoardModel {
         }
 
         self.pending_moves
-            .insert(key.clone(), EntityRef::new("", &current_status, ""));
+            .insert(key.clone(), EntityRef::new("", &current_status.key, ""));
         self.set_status(key, target.clone());
 
         vec![Effect::Worker(Command::MoveIssue {
@@ -450,6 +448,44 @@ impl BoardModel {
         }
     }
 
+    /// Просит картинки, вставленные в описание задачи.
+    ///
+    /// В описании Трекер хранит относительные адреса вложений, поэтому
+    /// картинку можно загрузить, только зная список вложений задачи.
+    fn inline_image_effects(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let (Some(issue), Some(attachments)) = (&open.issue, &open.attachments) else {
+            return Vec::new();
+        };
+
+        let document = ft_wiki::parse(&issue.description);
+        let mut effects = Vec::new();
+
+        for source in document.image_sources() {
+            let Some(id) = crate::description::attachment_id_from_source(&source) else {
+                continue;
+            };
+            let Some(attachment) = attachments
+                .iter()
+                .find(|attachment| attachment.id == id.to_string())
+            else {
+                continue;
+            };
+
+            let key = crate::description::image_key(&issue.key, id);
+            if self.requested_images.insert(key.clone()) {
+                effects.push(Effect::Worker(Command::LoadImage {
+                    key,
+                    url: attachment.content_url.clone(),
+                }));
+            }
+        }
+
+        effects
+    }
+
     /// Просит обложки, которые ещё не запрашивали.
     fn cover_effects(&mut self) -> Vec<Effect> {
         let Some(organization) = self.config.selected.clone() else {
@@ -463,8 +499,8 @@ impl BoardModel {
                 continue;
             };
             let key = cover.cache_key(&organization);
-            if self.requested_covers.insert(key.clone()) {
-                effects.push(Effect::Worker(Command::LoadCover {
+            if self.requested_images.insert(key.clone()) {
+                effects.push(Effect::Worker(Command::LoadImage {
                     key,
                     url: url.to_owned(),
                 }));
@@ -568,7 +604,7 @@ mod tests {
 
         let covers = effects
             .iter()
-            .filter(|effect| matches!(effect, Effect::Worker(Command::LoadCover { .. })))
+            .filter(|effect| matches!(effect, Effect::Worker(Command::LoadImage { .. })))
             .count();
         assert_eq!(covers, 1);
         assert!(effects
@@ -582,7 +618,7 @@ mod tests {
         });
         assert!(!again
             .iter()
-            .any(|effect| matches!(effect, Effect::Worker(Command::LoadCover { .. }))));
+            .any(|effect| matches!(effect, Effect::Worker(Command::LoadImage { .. }))));
     }
 
     #[test]
@@ -857,7 +893,7 @@ mod tests {
     #[test]
     fn drag_moves_card_immediately() {
         let mut model = board_with_issue(&["ARCHGAN"]);
-        let effects = model.move_issue_to_column(&key("A-1"), "11");
+        let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
 
         assert_eq!(
             model.issues[0].status.key, "inProgress",
@@ -872,7 +908,7 @@ mod tests {
     #[test]
     fn drag_into_same_column_does_nothing() {
         let mut model = board_with_issue(&["ARCHGAN"]);
-        let effects = model.move_issue_to_column(&key("A-1"), "10");
+        let effects = model.move_issue_to_status(&key("A-1"), "open");
 
         assert!(effects.is_empty());
         assert_eq!(model.issues[0].status.key, "open");
@@ -881,7 +917,7 @@ mod tests {
     #[test]
     fn drag_into_unknown_column_does_nothing() {
         let mut model = board_with_issue(&["ARCHGAN"]);
-        let effects = model.move_issue_to_column(&key("A-1"), "нет-такой");
+        let effects = model.move_issue_to_status(&key("A-1"), "нет-такой");
 
         assert!(effects.is_empty());
         assert_eq!(model.issues[0].status.key, "open");
@@ -890,7 +926,7 @@ mod tests {
     #[test]
     fn drag_to_foreign_queue_is_refused_without_request() {
         let mut model = board_with_issue(&["OTHER"]);
-        let effects = model.move_issue_to_column(&key("A-1"), "11");
+        let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
 
         assert!(effects.is_empty(), "запрос в чужую очередь не отправляется");
         assert_eq!(model.issues[0].status.key, "open", "карточка не сдвинулась");
@@ -900,7 +936,7 @@ mod tests {
     #[test]
     fn failed_move_returns_card_to_previous_column() {
         let mut model = board_with_issue(&["ARCHGAN"]);
-        model.move_issue_to_column(&key("A-1"), "11");
+        model.move_issue_to_status(&key("A-1"), "inProgress");
         assert_eq!(model.issues[0].status.key, "inProgress");
 
         model.on_event(Event::MoveFailed {
@@ -918,7 +954,7 @@ mod tests {
     #[test]
     fn successful_move_keeps_new_column() {
         let mut model = board_with_issue(&["ARCHGAN"]);
-        model.move_issue_to_column(&key("A-1"), "11");
+        model.move_issue_to_status(&key("A-1"), "inProgress");
 
         model.on_event(Event::IssueMoved { key: key("A-1") });
 
@@ -938,12 +974,56 @@ mod tests {
             cached: false,
         });
 
-        model.move_issue_to_column(&key("A-1"), "11");
+        model.move_issue_to_status(&key("A-1"), "inProgress");
 
         let open = model.open.as_ref().expect("задача открыта");
         assert_eq!(
             open.issue.as_ref().map(|issue| issue.status.key.as_str()),
             Some("inProgress")
         );
+    }
+
+    /// Колонка с двумя статусами: зона перетаскивания задаёт статус напрямую.
+    #[test]
+    fn one_column_with_two_statuses_uses_the_dropped_zone_status() {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.write_queues = vec!["ARCHGAN".to_owned()];
+
+        let mut model = BoardModel::new(config);
+        let mixed = BoardColumn {
+            id: "20".to_owned(),
+            name: "В работе".to_owned(),
+            statuses: vec![
+                EntityRef::new("1", "needInfo", "Требуется информация"),
+                EntityRef::new("2", "inProgress", "В работе"),
+            ],
+        };
+        let mut task = issue("A-1");
+        task.queue = Some(EntityRef::new("1", "ARCHGAN", "Генератор"));
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: vec![column("10", "Открыто", "open", "Открыт"), mixed.clone()],
+                use_ranking: false,
+            },
+            issues: vec![task],
+        });
+
+        // Вторая зона той же колонки — другой статус.
+        let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
+
+        assert_eq!(model.issues[0].status.key, "inProgress");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::MoveIssue { to_status, .. })] if to_status == "inProgress"
+        ));
+
+        // И первая зона тоже работает.
+        let back = model.move_issue_to_status(&key("A-1"), "needInfo");
+        assert_eq!(model.issues[0].status.key, "needInfo");
+        assert!(!back.is_empty());
     }
 }

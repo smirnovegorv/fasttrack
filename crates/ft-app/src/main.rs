@@ -7,6 +7,7 @@ mod app;
 mod args;
 mod board_view;
 mod config;
+mod description;
 mod issue_cache;
 mod issue_panel;
 mod model;
