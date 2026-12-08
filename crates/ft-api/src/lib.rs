@@ -20,7 +20,7 @@ mod ureq_transport;
 pub mod write;
 
 pub use auth::{AccessToken, AuthError, OauthClient, OauthConfig, PkceCode};
-pub use client::TrackerClient;
+pub use client::{TrackerClient, EXPAND_DECORATION};
 pub use credentials::{Credentials, OrgKind, Organization, Token};
 pub use error::ApiError;
 pub use query::IssueQuery;

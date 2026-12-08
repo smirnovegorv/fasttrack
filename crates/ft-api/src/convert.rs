@@ -117,16 +117,36 @@ pub fn transition(dto: TransitionDto) -> Transition {
 
 /// Обложка карточки.
 ///
-/// Трекер даёт только ссылку: номер вложения для своей картинки или номер
-/// в галерее для встроенной. Неизвестный тип оформления пропускается.
+/// Если запросить `expand=sfDecoration`, API подставляет подписанные ссылки на
+/// S3 — они живут сутки. Без expand приходит только номер вложения.
+/// Неизвестный тип оформления пропускается.
 pub fn cover(dto: Option<&DecorationDto>) -> Option<Cover> {
     let background = dto?.background.as_ref()?;
+
+    if let Some(attachment) = background.attachment.as_ref() {
+        let attachment_id = attachment
+            .id
+            .clone()
+            .or_else(|| background.attachment_id.clone())
+            .and_then(|id| id.into_string().parse().ok())?;
+
+        return Some(Cover::File {
+            attachment_id,
+            thumbnail_url: attachment.download_thumbnail_url.clone(),
+            image_url: attachment.download_url.clone(),
+        });
+    }
+
     match background.kind.as_str() {
         "FILE" => background
             .attachment_id
             .clone()
             .and_then(|id| id.into_string().parse().ok())
-            .map(|attachment_id| Cover::File { attachment_id }),
+            .map(|attachment_id| Cover::File {
+                attachment_id,
+                thumbnail_url: None,
+                image_url: None,
+            }),
         "GALLERY" => background.id.clone().map(|id| Cover::Gallery {
             id: id.into_string(),
         }),
@@ -273,9 +293,29 @@ mod tests {
         assert_eq!(
             cover(Some(&dto)),
             Some(Cover::File {
-                attachment_id: 2933
+                attachment_id: 2933,
+                thumbnail_url: None,
+                image_url: None,
             })
         );
+    }
+
+    #[test]
+    fn cover_expanded_with_signed_urls() {
+        let dto: DecorationDto = serde_json::from_str(
+            r#"{"background":{"type":"FILE","attachment":{
+                "id":2933,
+                "downloadUrl":"https://s3.example/full?signature=abc",
+                "downloadThumbnailUrl":"https://s3.example/thumb?signature=abc"}}}"#,
+        )
+        .unwrap();
+
+        let cover = cover(Some(&dto)).expect("обложка разбирается");
+        assert_eq!(
+            cover.preview_url(),
+            Some("https://s3.example/thumb?signature=abc")
+        );
+        assert!(cover.is_loadable());
     }
 
     #[test]
@@ -310,7 +350,9 @@ mod tests {
         assert_eq!(
             issue.cover,
             Some(Cover::File {
-                attachment_id: 2933
+                attachment_id: 2933,
+                thumbnail_url: None,
+                image_url: None,
             })
         );
     }

@@ -15,6 +15,7 @@ pub struct IssueQuery {
     per_page: Option<u32>,
     page: Option<u32>,
     fields: Vec<String>,
+    expand: Vec<String>,
 }
 
 impl IssueQuery {
@@ -55,6 +56,19 @@ impl IssueQuery {
         &self.fields
     }
 
+    /// Дополнительные данные в ответе.
+    ///
+    /// `sfDecoration` разворачивает обложку карточки в подписанные ссылки на
+    /// изображение; без него приходит только номер вложения.
+    pub fn expand<I, S>(mut self, expand: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.expand = expand.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Параметры строки запроса.
     pub fn to_query(&self) -> Vec<(String, String)> {
         let mut query = Vec::new();
@@ -67,6 +81,9 @@ impl IssueQuery {
         }
         if !self.fields.is_empty() {
             query.push(("fields".to_owned(), self.fields.join(",")));
+        }
+        if !self.expand.is_empty() {
+            query.push(("expand".to_owned(), self.expand.join(",")));
         }
         query
     }
@@ -138,7 +155,19 @@ mod tests {
     }
 
     #[test]
-    fn fields_are_java_style_comma_separated() {
+    fn expand_goes_to_query_string() {
+        let pairs = IssueQuery::all().expand(["sfDecoration"]).to_query();
+        assert!(pairs.contains(&("expand".into(), "sfDecoration".into())));
+    }
+
+    #[test]
+    fn expand_is_absent_by_default() {
+        let pairs = IssueQuery::all().to_query();
+        assert!(!pairs.iter().any(|(key, _)| key == "expand"));
+    }
+
+    #[test]
+    fn fields_are_comma_separated() {
         let pairs = IssueQuery::all()
             .fields(["key", "status", "assignee"])
             .to_query();

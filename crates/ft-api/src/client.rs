@@ -23,6 +23,9 @@ const PAGE_SIZE: u32 = 100;
 /// Сколько символов ответа показывать в тексте ошибки.
 const ERROR_BODY_LIMIT: usize = 300;
 
+/// Значение `expand`, которое раскрывает обложку карточки в ссылки.
+pub const EXPAND_DECORATION: &str = "sfDecoration";
+
 #[derive(Debug)]
 pub struct TrackerClient<T: HttpTransport> {
     transport: T,
@@ -87,7 +90,11 @@ impl<T: HttpTransport> TrackerClient<T> {
     }
 
     pub fn issue(&self, key: &IssueKey) -> Result<Issue, ApiError> {
-        let dto: dto::IssueDto = self.get(&format!("/issues/{key}"), &[])?;
+        // expand раскрывает обложку карточки в подписанные ссылки на картинку.
+        let dto: dto::IssueDto = self.get(
+            &format!("/issues/{key}"),
+            &[("expand".to_owned(), EXPAND_DECORATION.to_owned())],
+        )?;
         convert::issue(dto)
     }
 

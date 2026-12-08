@@ -160,6 +160,23 @@ pub struct BackgroundDto {
     pub id: Option<IdValue>,
     #[serde(default)]
     pub attachment_id: Option<IdValue>,
+    /// Заполняется, если запросить `expand=sfDecoration`.
+    #[serde(default)]
+    pub attachment: Option<CoverAttachmentDto>,
+}
+
+/// Вложение обложки с подписанными ссылками.
+///
+/// Ссылки временные: `X-Amz-Expires=86400`, то есть сутки.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverAttachmentDto {
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub download_thumbnail_url: Option<String>,
 }
 
 impl IssueDto {

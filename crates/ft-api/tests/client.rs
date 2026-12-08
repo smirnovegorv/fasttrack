@@ -249,7 +249,9 @@ fn issue_parses_dates_boards_and_comment_counters() {
     assert_eq!(
         issue.cover,
         Some(Cover::File {
-            attachment_id: 2933
+            attachment_id: 2933,
+            thumbnail_url: None,
+            image_url: None,
         })
     );
     assert_eq!(issue.web_url(), "https://tracker.yandex.ru/issue/TEAM-42");

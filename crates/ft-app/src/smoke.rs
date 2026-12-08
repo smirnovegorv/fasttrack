@@ -14,7 +14,15 @@ use crate::args::SmokeArgs;
 pub const TOKEN_ENV: &str = "FASTTRACKER_TOKEN";
 
 /// Поля задачи, которые нужны доске. Проекция уменьшает ответ в разы.
-const BOARD_FIELDS: [&str; 6] = ["key", "summary", "status", "assignee", "priority", "boards"];
+const BOARD_FIELDS: [&str; 7] = [
+    "key",
+    "summary",
+    "status",
+    "assignee",
+    "priority",
+    "boards",
+    "sfDecoration",
+];
 
 pub fn run(args: &SmokeArgs) -> Result<(), Box<dyn Error>> {
     let token = std::env::var(TOKEN_ENV)
@@ -53,13 +61,16 @@ pub fn run(args: &SmokeArgs) -> Result<(), Box<dyn Error>> {
         use_ranking: false,
     };
 
+    let query = args.query.as_deref().unwrap_or("Assignee: me()");
     let issues = client.search(
-        &IssueQuery::new("Assignee: me()")
+        &IssueQuery::new(query)
             .per_page(100)
-            .fields(BOARD_FIELDS),
+            .fields(BOARD_FIELDS)
+            .expand(["sfDecoration"]),
     )?;
 
-    println!("\nМоих задач: {}", issues.len());
+    println!("\nЗапрос: {query}");
+    println!("Найдено задач: {}", issues.len());
     report(&board, &issues);
 
     Ok(())
@@ -72,7 +83,12 @@ fn report(board: &Board, issues: &[Issue]) {
     for column in &grouped.columns {
         println!("  {:30} {}", column.column.name, column.issues.len());
         for issue in &column.issues {
-            println!("      {}  {}", issue.key, issue.summary);
+            println!(
+                "      {}  {}{}",
+                issue.key,
+                issue.summary,
+                cover_mark(issue)
+            );
         }
     }
 
@@ -80,10 +96,22 @@ fn report(board: &Board, issues: &[Issue]) {
         println!("  {:30} {}", "вне колонок", grouped.ungrouped.len());
         for issue in &grouped.ungrouped {
             println!(
-                "      {}  {}  (статус {})",
-                issue.key, issue.summary, issue.status.key
+                "      {}  {}  (статус {}){}",
+                issue.key,
+                issue.summary,
+                issue.status.key,
+                cover_mark(issue)
             );
         }
+    }
+}
+
+/// Пометка о том, что у карточки есть загружаемая обложка.
+fn cover_mark(issue: &Issue) -> &'static str {
+    match &issue.cover {
+        Some(cover) if cover.is_loadable() => "  · обложка",
+        Some(_) => "  · обложка без адреса",
+        None => "",
     }
 }
 

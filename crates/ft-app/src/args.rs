@@ -8,6 +8,8 @@ pub struct SmokeArgs {
     pub org: String,
     pub kind: OrgKind,
     pub board: u64,
+    /// Запрос на языке Трекера; по умолчанию — задачи текущего пользователя.
+    pub query: Option<String>,
 }
 
 /// Параметры проверки записи: организация и одна разрешённая очередь.
@@ -83,12 +85,14 @@ pub fn parse_smoke(args: &[String]) -> Result<SmokeArgs, String> {
 
     let org = take(&mut flags, "--org").ok_or("не указана организация: --org <идентификатор>")?;
     let board = take(&mut flags, "--board").ok_or("не указана доска: --board <номер>")?;
+    let query = take(&mut flags, "--query");
     let kind = kind_of(&mut flags, &org)?;
     ensure_no_extra(&flags)?;
 
     Ok(SmokeArgs {
         kind,
         org,
+        query,
         board: board
             .parse()
             .map_err(|_| format!("--board ожидает число, получено {board}"))?,
