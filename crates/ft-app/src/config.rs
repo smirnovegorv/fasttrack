@@ -171,11 +171,17 @@ impl Config {
     }
 }
 
-/// Кладёт токен в каталог настроек: следующий запуск подхватит его сам.
+/// Кладёт токен в системное хранилище секретов.
 ///
-/// Файл лежит в профиле пользователя; на Windows другие учётные записи в него
-/// не попадают. Переменная окружения по-прежнему важнее файла.
+/// Если хранилище недоступно, токен пишется в файл настроек: вход не должен
+/// пропадать из-за окружения. Переменная окружения по-прежнему важнее обоих.
 pub fn save_token(token: &Token) -> std::io::Result<()> {
+    if crate::secret::save(token.expose()).is_ok() {
+        // Файл от прежней версии или ручного входа больше не нужен.
+        let _ = remove_token_file();
+        return Ok(());
+    }
+
     let dir = dirs::config_dir()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "нет каталога настроек"))?
         .join(APP_DIR);
@@ -185,6 +191,11 @@ pub fn save_token(token: &Token) -> std::io::Result<()> {
 
 /// Удаляет сохранённый токен: следующий запуск снова попросит вход.
 pub fn clear_token() -> std::io::Result<()> {
+    crate::secret::clear();
+    remove_token_file()
+}
+
+fn remove_token_file() -> std::io::Result<()> {
     let Some(dir) = dirs::config_dir() else {
         return Ok(());
     };
@@ -197,13 +208,18 @@ pub fn clear_token() -> std::io::Result<()> {
     }
 }
 
-/// Читает токен: сначала переменная окружения, затем файл в настройках.
+/// Читает токен: сначала переменная окружения, затем системное хранилище
+/// секретов, затем файл в настройках.
 pub fn load_token() -> Option<Token> {
     if let Ok(value) = std::env::var(TOKEN_ENV) {
         let value = value.trim();
         if !value.is_empty() {
             return Some(Token::new(value));
         }
+    }
+
+    if let Some(token) = crate::secret::load() {
+        return Some(Token::new(token.trim()));
     }
 
     let path = dirs::config_dir()?.join(APP_DIR).join(TOKEN_FILE);

@@ -12,6 +12,7 @@ mod issue_cache;
 mod issue_panel;
 mod login;
 mod model;
+mod secret;
 mod smoke;
 mod theme;
 mod widgets;

@@ -18,6 +18,14 @@ serde_json.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 
+# Токен хранится в Хранилище учётных данных Windows, а не в файле.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+# На других системах связку ключей подключаем отдельно; пока остаётся файл.
+[target.'cfg(not(windows))'.dependencies]
+keyring = { version = "3", default-features = false }
+
 [[bin]]
 name = "fasttracker"
 path = "src/main.rs"
