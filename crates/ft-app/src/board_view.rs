@@ -16,6 +16,8 @@ const COLUMN_GAP: f32 = 12.0;
 const COLUMN_PADDING: f32 = 10.0;
 const CARD_GAP: f32 = 8.0;
 const COVER_HEIGHT: f32 = 96.0;
+/// Высота строки с названием колонки: нужна, чтобы посчитать высоту списка.
+const HEADER_HEIGHT: f32 = 30.0;
 
 #[derive(Debug)]
 pub enum BoardAction {
@@ -23,6 +25,11 @@ pub enum BoardAction {
 }
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
+///
+/// Высота передаётся снаружи: внутри горизонтальной прокрутки
+/// `available_height` не ограничена, и колонка без явной высоты растягивается
+/// вместо того, чтобы прокручиваться.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     board: &Board,
@@ -30,6 +37,7 @@ pub fn show(
     covers: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
+    height: f32,
 ) -> Option<BoardAction> {
     let mut action = None;
 
@@ -56,6 +64,7 @@ pub fn show(
                         covers,
                         organization,
                         selected,
+                        height,
                     ) {
                         action = Some(BoardAction::Select(clicked));
                     }
@@ -66,6 +75,7 @@ pub fn show(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn column_view(
     ui: &mut egui::Ui,
     name: &str,
@@ -73,8 +83,9 @@ fn column_view(
     covers: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
+    height: f32,
 ) -> Option<IssueKey> {
-    let height = ui.available_height().max(240.0);
+    let height = height.max(240.0);
     let mut clicked = None;
 
     ui.allocate_ui_with_layout(
@@ -88,6 +99,10 @@ fn column_view(
                 .show(ui, |ui| {
                     ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
                     ui.set_min_height(height - 2.0 * COLUMN_PADDING);
+                    // Ограничение по высоте обязательно: без него список
+                    // карточек растягивает колонку за пределы окна, и
+                    // прокрутка не появляется.
+                    ui.set_max_height(height - 2.0 * COLUMN_PADDING);
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).font(bold(14.0)).color(TEXT));
@@ -99,7 +114,10 @@ fn column_view(
                     });
                     ui.add_space(6.0);
 
+                    let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
                     egui::ScrollArea::vertical()
+                        .id_salt(("column", name))
+                        .max_height(body)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for issue in issues {

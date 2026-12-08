@@ -7,19 +7,23 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use ft_api::{Credentials, IssueQuery, Token, TrackerClient, UreqTransport};
+use ft_api::{
+    Credentials, IssuePatch, IssueQuery, Token, TrackerClient, TrackerWriter, UreqTransport,
+    WriteAccess,
+};
 use ft_core::{Attachment, Board, Comment, Issue, IssueKey};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
 
 use crate::config::SavedOrganization;
 
 /// Поля задачи для доски: только то, что показывается на карточке.
-const BOARD_FIELDS: [&str; 7] = [
+const BOARD_FIELDS: [&str; 8] = [
     "key",
     "summary",
     "status",
     "assignee",
     "priority",
+    "type",
     "boards",
     "sfDecoration",
 ];
@@ -37,21 +41,19 @@ pub enum Command {
         name: String,
         query: String,
     },
-    LoadDetails {
+    /// Открыть задачу: сначала основные поля, потом остальное.
+    LoadIssue {
         key: IssueKey,
+    },
+    /// Сохранить заголовок задачи.
+    SetSummary {
+        key: IssueKey,
+        summary: String,
     },
     LoadCover {
         key: String,
         url: String,
     },
-}
-
-/// Всё, что нужно панели задачи.
-#[derive(Debug)]
-pub struct Details {
-    pub issue: Issue,
-    pub comments: Vec<Comment>,
-    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug)]
@@ -61,7 +63,14 @@ pub enum Event {
         board: Board,
         issues: Vec<Issue>,
     },
-    Details(Box<Details>),
+    /// Задача открыта: показываем её сразу, не дожидаясь комментариев.
+    IssueOpened(Box<Issue>),
+    /// Подъехали комментарии и вложения.
+    IssueExtras {
+        key: IssueKey,
+        comments: Vec<Comment>,
+        attachments: Vec<Attachment>,
+    },
     Cover {
         key: String,
         image: Arc<DecodedImage>,
@@ -81,11 +90,16 @@ impl std::fmt::Debug for Worker {
 }
 
 impl Worker {
-    pub fn spawn(token: Token, cache_dir: PathBuf, ctx: egui::Context) -> Self {
+    pub fn spawn(
+        token: Token,
+        write_queues: Vec<String>,
+        cache_dir: PathBuf,
+        ctx: egui::Context,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
-        std::thread::spawn(move || run(command_rx, event_tx, token, cache_dir, ctx));
+        std::thread::spawn(move || run(command_rx, event_tx, token, write_queues, cache_dir, ctx));
 
         Self {
             commands: command_tx,
@@ -124,6 +138,7 @@ fn run(
     commands: Receiver<Command>,
     events: Sender<Event>,
     token: Token,
+    write_queues: Vec<String>,
     cache_dir: PathBuf,
     ctx: egui::Context,
 ) {
@@ -193,24 +208,52 @@ fn run(
                 }
             }
 
-            Command::LoadDetails { key } => {
+            Command::LoadIssue { key } => {
                 let Some(client) = &client else {
                     continue;
                 };
 
-                let result = (|| {
-                    let issue = client.issue(&key)?;
-                    let comments = client.comments(&key).unwrap_or_default();
-                    let attachments = client.attachments(&key).unwrap_or_default();
-                    Ok::<_, ft_api::ApiError>(Details {
-                        issue,
-                        comments,
-                        attachments,
-                    })
-                })();
+                // Главное показываем сразу: один запрос вместо трёх
+                // последовательных — это разница между третью секунды и
+                // полутора.
+                match client.issue(&key) {
+                    Ok(issue) => emit(&events, &ctx, Event::IssueOpened(Box::new(issue))),
+                    Err(error) => {
+                        emit(&events, &ctx, Event::Failed(describe(&error)));
+                        continue;
+                    }
+                }
 
-                match result {
-                    Ok(details) => emit(&events, &ctx, Event::Details(Box::new(details))),
+                // Комментарии и вложения независимы, поэтому грузим их
+                // одновременно.
+                let (comments, attachments) = std::thread::scope(|scope| {
+                    let comments = scope.spawn(|| client.comments(&key));
+                    let attachments = scope.spawn(|| client.attachments(&key));
+                    (
+                        comments.join().unwrap_or_else(|_| Ok(Vec::new())),
+                        attachments.join().unwrap_or_else(|_| Ok(Vec::new())),
+                    )
+                });
+
+                emit(
+                    &events,
+                    &ctx,
+                    Event::IssueExtras {
+                        key,
+                        comments: comments.unwrap_or_default(),
+                        attachments: attachments.unwrap_or_default(),
+                    },
+                );
+            }
+
+            Command::SetSummary { key, summary } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match writer.update_issue(&key, &IssuePatch::new().summary(summary)) {
+                    Ok(issue) => emit(&events, &ctx, Event::IssueOpened(Box::new(issue))),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

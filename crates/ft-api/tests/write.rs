@@ -62,7 +62,8 @@ fn key() -> IssueKey {
 fn transition_is_executed_by_post_to_its_own_path() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::allow());
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     writer
         .execute_transition(&key(), "closedMeta")
@@ -87,7 +88,8 @@ fn comment_is_posted_and_parsed_back() {
         sent: Arc::default(),
     };
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::allow());
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     let comment = writer
         .add_comment(&key(), "Готово")
@@ -115,7 +117,8 @@ fn comment_is_posted_and_parsed_back() {
 fn update_sends_only_changed_fields() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::allow());
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     writer
         .update_issue(&key(), &IssuePatch::new().summary("Новый заголовок"))
@@ -132,7 +135,8 @@ fn update_sends_only_changed_fields() {
 fn empty_patch_reads_issue_instead_of_writing() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::allow());
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     writer
         .update_issue(&key(), &IssuePatch::new())
@@ -147,7 +151,8 @@ fn empty_patch_reads_issue_instead_of_writing() {
 fn create_issue_posts_queue_and_summary() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     writer
         .create_issue(&NewIssue::new("ARCHGAN", "Проверка клиента").description("Описание"))
@@ -167,7 +172,8 @@ fn create_issue_posts_queue_and_summary() {
 fn create_issue_is_denied_for_other_queue_without_request() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     let error = writer
         .create_issue(&NewIssue::new("BACKEND", "Нельзя"))
@@ -184,7 +190,8 @@ fn create_issue_is_denied_for_other_queue_without_request() {
 fn transition_is_denied_for_other_queue() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     let foreign = IssueKey::parse("BACKEND-1").expect("ключ корректен");
     let error = writer
@@ -199,7 +206,8 @@ fn transition_is_denied_for_other_queue() {
 fn comment_is_denied_for_other_queue() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     let foreign = IssueKey::parse("RP-1").expect("ключ корректен");
     let error = writer
@@ -213,7 +221,8 @@ fn comment_is_denied_for_other_queue() {
 #[test]
 fn own_queue_is_allowed() {
     let transport = FakeTransport::new("issue.json");
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
     writer
@@ -225,7 +234,8 @@ fn own_queue_is_allowed() {
 fn transition_with_screen_sends_fields() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
-    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
 
     let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
     writer

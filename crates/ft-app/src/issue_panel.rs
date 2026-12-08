@@ -1,23 +1,22 @@
-//! Панель задачи: поля, описание, вложения, комментарии.
-
-use std::collections::HashMap;
+//! Панель задачи: заголовок с правкой на месте, поля, вложения, комментарии.
 
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
+    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, TextEdit,
 };
 
+use crate::app::OpenIssue;
 use crate::theme::*;
 use crate::widgets::{avatar, human_size};
-use crate::worker::Details;
 
 #[derive(Debug)]
 pub enum PanelAction {
     Close,
+    SaveTitle(String),
 }
 
-pub fn show(ui: &mut egui::Ui, details: &Details) -> Option<PanelAction> {
+pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     let mut action = None;
-    let issue = &details.issue;
 
     Frame::NONE
         .fill(BG)
@@ -25,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, details: &Details) -> Option<PanelAction> {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(issue.key.as_str())
+                    RichText::new(open.key.as_str())
                         .font(mono(12.0))
                         .color(ACCENT),
                 );
@@ -39,61 +38,151 @@ pub fn show(ui: &mut egui::Ui, details: &Details) -> Option<PanelAction> {
             });
         });
 
+    let Some(issue) = open.issue.as_ref() else {
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("Загружаю задачу…")
+                    .font(regular(13.0))
+                    .color(MUTED),
+            );
+        });
+        return action;
+    };
+
+    // Заголовок и остальные поля разводим по разным заимствованиям: правка
+    // заголовка меняет состояние панели.
+    let summary = issue.summary.clone();
+    let status = issue.status.clone();
+    let priority = issue.priority.clone();
+    let queue = issue.queue.clone();
+    let kind = issue.issue_type.clone();
+    let assignee = issue.assignee.clone();
+    let description_text = issue.description.clone();
+    let editing = open.title_editing;
+
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             Frame::NONE
                 .inner_margin(Margin::symmetric(20, 12))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&issue.summary).font(bold(18.0)).color(TEXT));
+                    if let Some(save) = title(ui, open, &summary) {
+                        action = Some(PanelAction::SaveTitle(save));
+                    }
+
                     ui.add_space(10.0);
-                    fields(ui, details);
+                    chips(
+                        ui,
+                        &status,
+                        priority.as_ref(),
+                        queue.as_ref(),
+                        kind.as_ref(),
+                    );
+
+                    if let Some(assignee) = &assignee {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            avatar(ui, assignee, 22.0);
+                            ui.label(
+                                RichText::new(&assignee.display)
+                                    .font(regular(13.0))
+                                    .color(TEXT),
+                            );
+                        });
+                    }
+
                     ui.add_space(16.0);
-                    description(ui, details);
+                    // У карточки с доски описания нет: показываем заглушку,
+                    // пока не придёт полная задача.
+                    if open.full {
+                        description(ui, &description_text);
+                    } else {
+                        loading(ui, "Описание");
+                    }
                     ui.add_space(16.0);
-                    attachments(ui, details);
+                    attachments(ui, open);
                     ui.add_space(16.0);
-                    comments(ui, details);
+                    comments(ui, open);
                 });
         });
 
+    let _ = editing;
     action
 }
 
-fn fields(ui: &mut egui::Ui, details: &Details) {
-    let issue = &details.issue;
+/// Заголовок: текст без рамки, по клику — поле ввода с кнопками.
+fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<String> {
+    if !open.title_editing {
+        let label = ui.add(
+            egui::Label::new(RichText::new(summary).font(bold(18.0)).color(TEXT))
+                .sense(Sense::click()),
+        );
+        if label.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        if label.clicked() {
+            open.title_editing = true;
+            open.title_draft = summary.to_owned();
+        }
+        return None;
+    }
 
-    ui.horizontal_wrapped(|ui| {
-        chip(ui, &issue.status.display, issue.status.key.as_str());
-        if let Some(priority) = &issue.priority {
-            chip(ui, &priority.display, &priority.key);
+    ui.add(
+        TextEdit::multiline(&mut open.title_draft)
+            .font(bold(18.0))
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+
+    let mut save = None;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let draft = open.title_draft.trim();
+        let changed = draft != summary.trim();
+        let can_save = changed && !draft.is_empty();
+
+        if ui
+            .add_enabled(can_save, egui::Button::new("Сохранить"))
+            .clicked()
+        {
+            save = Some(draft.to_owned());
         }
-        if let Some(queue) = &issue.queue {
-            chip(ui, &queue.display, "queue");
-        }
-        if let Some(kind) = &issue.issue_type {
-            chip(ui, &kind.display, "type");
+        if ui.button("Отмена").clicked() {
+            open.title_editing = false;
+            open.title_draft.clear();
         }
     });
 
-    if let Some(assignee) = &issue.assignee {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            avatar(ui, assignee, 22.0);
-            ui.label(
-                RichText::new(&assignee.display)
-                    .font(regular(13.0))
-                    .color(TEXT),
-            );
-        });
-    }
+    save
+}
+
+fn chips(
+    ui: &mut egui::Ui,
+    status: &ft_core::EntityRef,
+    priority: Option<&ft_core::EntityRef>,
+    queue: Option<&ft_core::EntityRef>,
+    kind: Option<&ft_core::EntityRef>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        chip(ui, &status.display, &status.key);
+        if let Some(priority) = priority {
+            chip(ui, &priority.display, &priority.key);
+        }
+        if let Some(queue) = queue {
+            chip(ui, &queue.display, "queue");
+        }
+        if let Some(kind) = kind {
+            chip(ui, &kind.display, "type");
+        }
+    });
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, kind: &str) {
     let color = match kind {
         "closed" | "resolved" => egui::Color32::from_rgb(0x1E, 0x9E, 0x62),
         "inProgress" => ACCENT,
-        "open" => MUTED,
         _ => MUTED,
     };
 
@@ -103,12 +192,17 @@ fn chip(ui: &mut egui::Ui, text: &str, kind: &str) {
         .stroke(Stroke::new(1.0, BORDER))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(regular(12.0)).color(color));
+            // Метка не переносится внутри рамки: иначе «Задача» ломается
+            // пополам у края панели вместо переноса целиком.
+            ui.add(
+                egui::Label::new(RichText::new(text).font(regular(12.0)).color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
 }
 
-fn description(ui: &mut egui::Ui, details: &Details) {
-    if details.issue.description.trim().is_empty() {
+fn description(ui: &mut egui::Ui, text: &str) {
+    if text.trim().is_empty() {
         return;
     }
 
@@ -120,27 +214,27 @@ fn description(ui: &mut egui::Ui, details: &Details) {
         .stroke(Stroke::new(1.0, BORDER))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(&details.issue.description)
-                    .font(regular(13.0))
-                    .color(TEXT),
-            );
+            ui.label(RichText::new(text).font(regular(13.0)).color(TEXT));
         });
 }
 
-fn attachments(ui: &mut egui::Ui, details: &Details) {
-    if details.attachments.is_empty() {
+fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
+    let Some(attachments) = &open.attachments else {
+        loading(ui, "Вложения");
+        return;
+    };
+    if attachments.is_empty() {
         return;
     }
 
     ui.label(
-        RichText::new(format!("Вложения · {}", details.attachments.len()))
+        RichText::new(format!("Вложения · {}", attachments.len()))
             .font(bold(13.0))
             .color(MUTED),
     );
     ui.add_space(6.0);
 
-    for attachment in &details.attachments {
+    for attachment in attachments {
         ui.horizontal(|ui| {
             let mark = if attachment.is_image() {
                 "картинка"
@@ -161,15 +255,20 @@ fn attachments(ui: &mut egui::Ui, details: &Details) {
     }
 }
 
-fn comments(ui: &mut egui::Ui, details: &Details) {
+fn comments(ui: &mut egui::Ui, open: &OpenIssue) {
+    let Some(comments) = &open.comments else {
+        loading(ui, "Комментарии");
+        return;
+    };
+
     ui.label(
-        RichText::new(format!("Комментарии · {}", details.comments.len()))
+        RichText::new(format!("Комментарии · {}", comments.len()))
             .font(bold(13.0))
             .color(MUTED),
     );
     ui.add_space(6.0);
 
-    if details.comments.is_empty() {
+    if comments.is_empty() {
         ui.label(
             RichText::new("Комментариев нет")
                 .font(regular(12.0))
@@ -178,7 +277,7 @@ fn comments(ui: &mut egui::Ui, details: &Details) {
         return;
     }
 
-    for comment in &details.comments {
+    for comment in comments {
         Frame::NONE
             .fill(PANEL)
             .corner_radius(CornerRadius::same(8))
@@ -198,6 +297,13 @@ fn comments(ui: &mut egui::Ui, details: &Details) {
     }
 }
 
-/// Список обложек панели пока не нужен, но параметр держим для единообразия.
-#[allow(dead_code)]
-fn unused(_: &HashMap<String, egui::TextureHandle>) {}
+fn loading(ui: &mut egui::Ui, what: &str) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(12.0));
+        ui.label(
+            RichText::new(format!("{what}: загружаю…"))
+                .font(regular(11.5))
+                .color(MUTED),
+        );
+    });
+}

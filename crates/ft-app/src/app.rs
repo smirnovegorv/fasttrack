@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
 use ft_api::OrgKind;
-use ft_core::{Board, Issue, IssueKey, User};
+use ft_core::{Attachment, Board, Comment, Issue, IssueKey, User};
 use ft_images::DecodedImage;
 
 use crate::board_view::{self, BoardAction};
@@ -13,7 +13,7 @@ use crate::config::{self, Config, SavedOrganization};
 use crate::issue_panel::{self, PanelAction};
 use crate::theme::*;
 use crate::widgets::avatar;
-use crate::worker::{Command, Details, Event, Worker};
+use crate::worker::{Command, Event, Worker};
 
 /// Запрос по умолчанию: задачи выбранной доски.
 ///
@@ -22,6 +22,41 @@ use crate::worker::{Command, Details, Event, Worker};
 /// он возвращает задачи всей организации, включая чужие доски.
 fn board_query(board_id: u64) -> String {
     format!("Boards: {board_id}")
+}
+
+/// Открытая задача в панели.
+///
+/// Поля приходят по мере загрузки: сначала карточка с доски (она уже есть),
+/// затем полная задача, затем комментарии и вложения. Так панель появляется
+/// мгновенно, а не через три запроса.
+pub struct OpenIssue {
+    pub key: IssueKey,
+    pub issue: Option<Issue>,
+    /// Пришла ли полная задача: у карточки с доски нет описания.
+    pub full: bool,
+    pub comments: Option<Vec<Comment>>,
+    pub attachments: Option<Vec<Attachment>>,
+    pub title_editing: bool,
+    pub title_draft: String,
+}
+
+impl OpenIssue {
+    fn new(key: IssueKey, preview: Option<Issue>) -> Self {
+        Self {
+            key,
+            issue: preview,
+            full: false,
+            comments: None,
+            attachments: None,
+            title_editing: false,
+            title_draft: String::new(),
+        }
+    }
+
+    fn loaded(&mut self, issue: Issue) {
+        self.issue = Some(issue);
+        self.full = true;
+    }
 }
 
 enum Status {
@@ -40,11 +75,10 @@ pub struct FastTrackerApp {
     board: Option<Board>,
     issues: Vec<Issue>,
     selected: Option<IssueKey>,
-    details: Option<Details>,
+    open: Option<OpenIssue>,
     covers: HashMap<String, egui::TextureHandle>,
     requested_covers: HashSet<String>,
     query: String,
-    /// Поля формы добавления организации.
     new_org_id: String,
     new_org_title: String,
 }
@@ -64,7 +98,7 @@ impl FastTrackerApp {
             board: None,
             issues: Vec::new(),
             selected: None,
-            details: None,
+            open: None,
             covers: HashMap::new(),
             requested_covers: HashSet::new(),
             query: String::new(),
@@ -76,7 +110,6 @@ impl FastTrackerApp {
         app
     }
 
-    /// Запускает фоновый поток, если есть токен и выбранная организация.
     fn start_worker(&mut self, ctx: &egui::Context) {
         let (Some(token), Some(organization)) =
             (config::load_token(), self.config.selected().cloned())
@@ -85,7 +118,12 @@ impl FastTrackerApp {
         };
 
         let cache_dir = Config::cache_dir().unwrap_or_else(|| PathBuf::from("cache"));
-        let worker = Worker::spawn(token, cache_dir, ctx.clone());
+        let worker = Worker::spawn(
+            token,
+            self.config.write_queues.clone(),
+            cache_dir,
+            ctx.clone(),
+        );
         worker.send(Command::SwitchOrganization(organization));
         worker.send(Command::LoadBoards);
 
@@ -113,7 +151,17 @@ impl FastTrackerApp {
                     self.status = Status::Ready;
                     self.request_covers();
                 }
-                Event::Details(details) => self.details = Some(*details),
+                Event::IssueOpened(issue) => self.apply_issue(*issue),
+                Event::IssueExtras {
+                    key,
+                    comments,
+                    attachments,
+                } => {
+                    if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                        open.comments = Some(comments);
+                        open.attachments = Some(attachments);
+                    }
+                }
                 Event::Cover { key, image } => {
                     let texture = ctx.load_texture(
                         &key,
@@ -124,6 +172,19 @@ impl FastTrackerApp {
                 }
                 Event::Failed(message) => self.status = Status::Failed(message),
             }
+        }
+    }
+
+    /// Обновляет открытую задачу и её карточку на доске.
+    fn apply_issue(&mut self, issue: Issue) {
+        let key = issue.key.clone();
+
+        if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+            open.loaded(issue.clone());
+        }
+
+        if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
+            *card = issue;
         }
     }
 
@@ -147,7 +208,7 @@ impl FastTrackerApp {
     fn load_board(&mut self, board_id: u64, name: String) {
         self.status = Status::Loading;
         self.issues.clear();
-        self.details = None;
+        self.open = None;
         self.selected = None;
 
         let command = Command::LoadBoard {
@@ -186,10 +247,15 @@ impl FastTrackerApp {
     }
 
     fn open_issue(&mut self, key: IssueKey) {
+        // Карточка с доски уже содержит заголовок, статус и исполнителя,
+        // поэтому панель открывается сразу, без ожидания сети.
+        let preview = self.issues.iter().find(|issue| issue.key == key).cloned();
+
         self.selected = Some(key.clone());
-        self.details = None;
+        self.open = Some(OpenIssue::new(key.clone(), preview));
+
         if let Some(worker) = &self.worker {
-            worker.send(Command::LoadDetails { key });
+            worker.send(Command::LoadIssue { key });
         }
     }
 
@@ -200,7 +266,7 @@ impl FastTrackerApp {
         self.boards.clear();
         self.board = None;
         self.issues.clear();
-        self.details = None;
+        self.open = None;
         self.selected = None;
         self.covers.clear();
         self.requested_covers.clear();
@@ -308,7 +374,7 @@ impl FastTrackerApp {
     }
 
     fn details_panel(&mut self, ui: &mut egui::Ui) {
-        if self.details.is_none() {
+        if self.open.is_none() {
             return;
         }
 
@@ -318,14 +384,31 @@ impl FastTrackerApp {
             .show_separator_line(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                self.details
-                    .as_ref()
-                    .and_then(|details| issue_panel::show(ui, details))
+                self.open
+                    .as_mut()
+                    .and_then(|open| issue_panel::show(ui, open))
             });
 
-        if matches!(response.inner, Some(PanelAction::Close)) {
-            self.details = None;
-            self.selected = None;
+        match response.inner {
+            Some(PanelAction::Close) => {
+                self.open = None;
+                self.selected = None;
+            }
+            Some(PanelAction::SaveTitle(summary)) => {
+                let Some(open) = self.open.as_mut() else {
+                    return;
+                };
+                open.title_editing = false;
+                open.title_draft.clear();
+
+                if let Some(worker) = &self.worker {
+                    worker.send(Command::SetSummary {
+                        key: open.key.clone(),
+                        summary,
+                    });
+                }
+            }
+            None => {}
         }
     }
 
@@ -352,6 +435,7 @@ impl FastTrackerApp {
         };
 
         let organization = self.config.selected.clone().unwrap_or_default();
+        let height = ui.available_height();
         let action = board_view::show(
             ui,
             &board,
@@ -359,6 +443,7 @@ impl FastTrackerApp {
             &self.covers,
             &organization,
             self.selected.as_ref(),
+            height,
         );
 
         if let Some(BoardAction::Select(key)) = action {
@@ -379,9 +464,16 @@ impl FastTrackerApp {
                     ui.label(RichText::new(text).font(regular(11.5)).color(MUTED));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let writes = if self.config.write_queues.is_empty() {
+                            "только чтение".to_owned()
+                        } else {
+                            format!("запись: {}", self.config.write_queues.join(", "))
+                        };
+                        ui.label(RichText::new(writes).font(mono(10.5)).color(MUTED));
+
                         if let Some(board) = &self.board {
                             ui.label(
-                                RichText::new(format!("доска {} · {}", board.id, board.name))
+                                RichText::new(format!("доска {}", board.id))
                                     .font(mono(10.5))
                                     .color(MUTED),
                             );

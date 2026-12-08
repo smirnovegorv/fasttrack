@@ -34,7 +34,7 @@ pub fn run(args: &WriteTestArgs) -> Result<(), Box<dyn Error>> {
         UreqTransport::new(),
         Credentials::new(Token::new(token), organization),
     );
-    let writer = TrackerWriter::new(client, WriteAccess::for_queues([args.queue.clone()]));
+    let writer = TrackerWriter::new(&client, WriteAccess::for_queues([args.queue.clone()]));
 
     println!("Очередь: {}", args.queue);
     println!(

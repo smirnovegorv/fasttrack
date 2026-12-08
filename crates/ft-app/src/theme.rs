@@ -39,6 +39,15 @@ pub fn install(ctx: &egui::Context) {
         style.visuals = make_visuals();
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
+
+        // Полосы прокрутки: узкие и заметные без наведения. Цвет ручки egui
+        // берёт из цвета текста виджетов, поэтому чёрной её делает
+        // непрозрачность — снижаем её, не трогая цвет текста.
+        style.spacing.scroll.bar_width = 9.0;
+        style.spacing.scroll.dormant_handle_opacity = 0.45;
+        style.spacing.scroll.dormant_background_opacity = 0.0;
+        style.spacing.scroll.interact_handle_opacity = 0.7;
+
         style.text_styles = [
             (TextStyle::Heading, bold(20.0)),
             (TextStyle::Body, regular(14.0)),

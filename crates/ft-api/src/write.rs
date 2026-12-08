@@ -76,14 +76,17 @@ impl WriteAccess {
 
 /// Клиент операций записи.
 ///
+/// Заимствует читающий клиент, поэтому его можно создавать на каждый вызов
+/// и не копировать настройки соединения.
+///
 /// Создаётся из читающего клиента и разрешения:
-/// `TrackerWriter::new(client, WriteAccess::for_queues(["ARCHGAN"]))`.
-pub struct TrackerWriter<T: HttpTransport> {
-    client: TrackerClient<T>,
+/// `TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]))`.
+pub struct TrackerWriter<'a, T: HttpTransport> {
+    client: &'a TrackerClient<T>,
     access: WriteAccess,
 }
 
-impl<T: HttpTransport> fmt::Debug for TrackerWriter<T> {
+impl<T: HttpTransport> fmt::Debug for TrackerWriter<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackerWriter")
             .field("client", &self.client)
@@ -92,8 +95,8 @@ impl<T: HttpTransport> fmt::Debug for TrackerWriter<T> {
     }
 }
 
-impl<T: HttpTransport> TrackerWriter<T> {
-    pub fn new(client: TrackerClient<T>, access: WriteAccess) -> Self {
+impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
+    pub fn new(client: &'a TrackerClient<T>, access: WriteAccess) -> Self {
         Self { client, access }
     }
 
@@ -104,7 +107,7 @@ impl<T: HttpTransport> TrackerWriter<T> {
     /// Читающий клиент с теми же учётными данными: нужен, чтобы после записи
     /// получить актуальное состояние задачи.
     pub fn client(&self) -> &TrackerClient<T> {
-        &self.client
+        self.client
     }
 
     /// Создать задачу и вернуть её такой, какой её отдал Трекер.

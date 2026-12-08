@@ -51,6 +51,12 @@ pub struct Config {
     /// Номер выбранной доски.
     #[serde(default)]
     pub board: Option<u64>,
+    /// Очереди, в которых приложению разрешено менять данные.
+    ///
+    /// Пустой список означает «только чтение»: так безопасен первый запуск
+    /// и так коллега ничего не испортит, пока сам не разрешит.
+    #[serde(default)]
+    pub write_queues: Vec<String>,
 }
 
 impl Config {
@@ -207,6 +213,21 @@ mod tests {
             three_sixty.contains("\"yandex_360\""),
             "имя вида организации фиксировано в файле настроек"
         );
+    }
+
+    #[test]
+    fn config_without_write_queues_is_read_only() {
+        let path = temp_path("readonly");
+        let mut config = Config::default();
+        config.add_organization(SavedOrganization::new("1", OrgKind::Cloud, "Орг"));
+        config.save(&path).expect("сохранено");
+
+        let loaded = Config::load(&path);
+        assert!(
+            loaded.write_queues.is_empty(),
+            "по умолчанию запись запрещена"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
