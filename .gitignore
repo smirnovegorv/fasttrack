@@ -1,0 +1,22 @@
+# Сборочные артефакты
+/target
+**/target
+
+# Локальные настройки и учётные данные — в репозиторий не попадают
+*.local.toml
+/credentials.json
+*.token
+
+# IDE
+/.idea
+/.vscode
+*.iml
+
+# Системное
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Логи и временные файлы
+*.log
+*.tmp
