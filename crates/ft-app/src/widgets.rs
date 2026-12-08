@@ -140,9 +140,59 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Цвет статуса по его категории.
+///
+/// Категории задаёт Трекер: `new`, `inProgress`, `done`, `cancelled`.
+pub fn status_color(category: Option<&str>) -> Color32 {
+    match category {
+        Some("inProgress") => ACCENT,
+        Some("done") => Color32::from_rgb(0x1E, 0x9E, 0x62),
+        Some("cancelled") => Color32::from_rgb(0xC0, 0x39, 0x39),
+        Some("new") | None => Color32::from_rgb(0x5C, 0x6B, 0x85),
+        Some(_) => MUTED,
+    }
+}
+
+/// Сколько задача висит в статусе: «8 ч 28 мин», «3 дн 4 ч».
+pub fn human_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+
+    if days > 0 {
+        let rest = hours % 24;
+        format!("{days} дн {rest} ч")
+    } else if hours > 0 {
+        let rest = minutes % 60;
+        format!("{hours} ч {rest} мин")
+    } else if minutes > 0 {
+        format!("{minutes} мин")
+    } else {
+        "меньше минуты".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_are_readable() {
+        assert_eq!(human_duration(30), "меньше минуты");
+        assert_eq!(human_duration(60 * 12), "12 мин");
+        assert_eq!(human_duration(60 * (8 * 60 + 28)), "8 ч 28 мин");
+        assert_eq!(human_duration(60 * 60 * 26), "1 дн 2 ч");
+        assert_eq!(human_duration(-5), "меньше минуты");
+    }
+
+    #[test]
+    fn status_colors_differ_by_category() {
+        assert_ne!(status_color(Some("inProgress")), status_color(Some("done")));
+        assert_ne!(status_color(Some("done")), status_color(Some("cancelled")));
+        assert_eq!(status_color(Some("new")), status_color(None));
+        assert_eq!(status_color(Some("странное")), MUTED);
+    }
 
     #[test]
     fn sizes_are_human_readable() {

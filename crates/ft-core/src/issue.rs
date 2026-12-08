@@ -93,6 +93,11 @@ pub struct Issue {
     pub favorite: bool,
     /// Срок выполнения, если задан.
     pub deadline: Option<chrono::NaiveDate>,
+    /// Категория статуса: `new`, `inProgress`, `done`, `cancelled`.
+    /// По ней карточка выбирает цвет.
+    pub status_category: Option<String>,
+    /// Когда задача попала в текущий статус.
+    pub status_start: Option<DateTime<FixedOffset>>,
     /// Обложка карточки на доске, если её выбрали.
     pub cover: Option<Cover>,
 }
@@ -259,6 +264,8 @@ mod tests {
             comments_count: 2,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }

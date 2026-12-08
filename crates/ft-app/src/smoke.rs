@@ -165,6 +165,8 @@ mod tests {
             comments_count: 0,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }

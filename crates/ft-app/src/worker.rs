@@ -26,10 +26,12 @@ use crate::issue_cache::{CachedIssue, IssueCache};
 ///
 /// `queue` нужен не для показа, а для проверки: в ответе на создание задачи
 /// списка досок нет, и принадлежность к доске определяется по очереди.
-const BOARD_FIELDS: [&str; 9] = [
+const BOARD_FIELDS: [&str; 11] = [
     "key",
     "summary",
     "status",
+    "statusType",
+    "statusStartTime",
     "assignee",
     "priority",
     "type",

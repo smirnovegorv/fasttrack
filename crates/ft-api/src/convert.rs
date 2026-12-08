@@ -75,6 +75,14 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
         comments_count,
         favorite: dto.favorite,
         deadline: dto.deadline.as_deref().and_then(parse_date),
+        status_category: dto
+            .status_type
+            .as_ref()
+            .map(|status_type| status_type.key_or_id()),
+        status_start: dto
+            .status_start_time
+            .as_deref()
+            .and_then(dto::parse_datetime),
         cover,
     })
 }

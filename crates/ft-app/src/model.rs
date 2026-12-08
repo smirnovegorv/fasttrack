@@ -826,6 +826,31 @@ impl BoardModel {
         })
     }
 
+    /// Можно ли менять задачи на текущей доске.
+    ///
+    /// Очередь доски в API не приходит, поэтому смотрим на очереди её задач:
+    /// если ни одна не разрешена для записи, доска только для чтения.
+    pub fn board_is_writable(&self) -> bool {
+        if self.config.write_queues.is_empty() {
+            return false;
+        }
+
+        let mut queues: Vec<&str> = self
+            .issues
+            .iter()
+            .filter_map(|issue| issue.queue.as_ref().map(|queue| queue.key.as_str()))
+            .collect();
+        queues.sort_unstable();
+        queues.dedup();
+
+        // Пустая доска: не по чему судить, разрешение берём из настроек.
+        if queues.is_empty() {
+            return true;
+        }
+
+        queues.iter().any(|queue| self.allows_queue(queue))
+    }
+
     /// Разрешена ли запись в очередь.
     fn allows_queue(&self, queue: &str) -> bool {
         self.config
@@ -930,6 +955,8 @@ mod tests {
             comments_count: 0,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }
@@ -1457,6 +1484,8 @@ mod write_tests {
             comments_count: 0,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }
@@ -1717,6 +1746,8 @@ mod field_tests {
             comments_count: 0,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }
@@ -1865,6 +1896,8 @@ mod page_tests {
             comments_count: 0,
             favorite: false,
             deadline: None,
+            status_category: None,
+            status_start: None,
             cover: None,
         }
     }

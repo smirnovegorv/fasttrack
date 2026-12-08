@@ -13,7 +13,7 @@ use eframe::egui::{
 use ft_core::{Board, BoardColumn, Issue, IssueKey};
 
 use crate::theme::*;
-use crate::widgets::{avatar, priority_badge, priority_color};
+use crate::widgets::{avatar, human_duration, priority_badge, priority_color, status_color};
 
 /// Ширина колонки по умолчанию и пределы растягивания.
 pub const COLUMN_WIDTH_DEFAULT: f32 = 300.0;
@@ -23,7 +23,9 @@ pub const COLUMN_WIDTH_MAX: f32 = 640.0;
 const COLUMN_GAP: f32 = 12.0;
 const COLUMN_PADDING: f32 = 10.0;
 const CARD_GAP: f32 = 8.0;
-const COVER_HEIGHT: f32 = 96.0;
+/// Пределы высоты превью на карточке: ниже — мелко, выше — карточка тонет.
+const COVER_HEIGHT_MIN: f32 = 90.0;
+const COVER_HEIGHT_MAX: f32 = 190.0;
 /// Полоса, за которую тянут край колонки.
 const RESIZE_HANDLE: f32 = 8.0;
 
@@ -48,6 +50,7 @@ pub enum BoardAction {
 ///
 /// `widths` хранит ширину колонок, изменённую пользователем: значение живёт
 /// между кадрами и переживает переключение доски в пределах сеанса.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     board: &Board,
@@ -56,10 +59,14 @@ pub fn show(
     organization: &str,
     selected: Option<&IssueKey>,
     widths: &mut HashMap<String, f32>,
+    height_hint: &mut f32,
 ) -> Option<BoardAction> {
     let mut action = None;
-    // Колонки не ниже видимой области: так фон доски выглядит цельным.
-    let min_height = ui.available_height();
+    // Колонки одинаковой высоты: фон самой длинной задаёт высоту всей доски.
+    // Высоту узнаём по прошлому кадру — за кадр это незаметно.
+    let viewport = ui.available_height();
+    let min_height = height_hint.max(viewport).max(240.0);
+    let mut tallest: f32 = 0.0;
 
     egui::ScrollArea::both()
         .auto_shrink([false, false])
@@ -88,7 +95,7 @@ pub fn show(
                         })
                         .collect();
 
-                    if let Some(next) = column_view(
+                    let (column_action, rendered) = column_view(
                         ui,
                         column,
                         &in_column,
@@ -97,9 +104,11 @@ pub fn show(
                         selected,
                         width,
                         min_height,
-                    ) {
+                    );
+                    if let Some(next) = column_action {
                         action = Some(next);
                     }
+                    tallest = tallest.max(rendered);
 
                     resize_handle(ui, column, width, widths, min_height);
 
@@ -107,6 +116,16 @@ pub fn show(
                 }
             });
         });
+
+    // Высоту самой длинной колонки применяем на следующем кадре. Без просьбы
+    // перерисовать этот кадр может не наступить: окно рисуется только на
+    // события мыши и клавиатуры.
+    let previous = *height_hint;
+    let measured = tallest.max(viewport);
+    if (measured - previous).abs() > 1.0 {
+        ui.ctx().request_repaint();
+    }
+    *height_hint = measured;
 
     drag_ghost(ui);
 
@@ -211,84 +230,84 @@ fn column_view(
     selected: Option<&IssueKey>,
     width: f32,
     min_height: f32,
-) -> Option<BoardAction> {
+) -> (Option<BoardAction>, f32) {
     let mut action = None;
     // Колонка может объединять несколько статусов: тогда у каждого своя зона
     // перетаскивания, и статус берётся от той зоны, куда отпустили карточку.
     let multiple = column.statuses.len() > 1;
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, min_height),
-        Layout::top_down(Align::Min),
-        |ui| {
-            Frame::NONE
-                .fill(COLUMN)
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(COLUMN_PADDING as i8))
-                .show(ui, |ui| {
-                    ui.set_width(width - 2.0 * COLUMN_PADDING);
-                    // Колонка растёт по содержимому: прокручивается вся доска.
-                    ui.set_min_height(min_height - 2.0 * COLUMN_PADDING);
+    // Высоту не задаём: колонка должна уметь вырасти по содержимому —
+    // иначе не измерить самую длинную.
+    let inner = ui.vertical(|ui| {
+        ui.set_width(width);
+        Frame::NONE
+            .fill(COLUMN)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(COLUMN_PADDING as i8))
+            .show(ui, |ui| {
+                ui.set_width(width - 2.0 * COLUMN_PADDING);
+                // Колонка растёт по содержимому: прокручивается вся доска.
+                ui.set_min_height(min_height - 2.0 * COLUMN_PADDING);
 
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
-                        ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(issues.len().to_string())
+                            .font(mono(11.0))
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(6.0);
+
+                for status in &column.statuses {
+                    let in_status: Vec<&Issue> = issues
+                        .iter()
+                        .copied()
+                        .filter(|issue| issue.status.key == status.key)
+                        .collect();
+
+                    if multiple {
                         ui.label(
-                            RichText::new(issues.len().to_string())
-                                .font(mono(11.0))
+                            RichText::new(&status.display)
+                                .font(regular(11.0))
                                 .color(MUTED),
                         );
-                    });
-                    ui.add_space(6.0);
-
-                    for status in &column.statuses {
-                        let in_status: Vec<&Issue> = issues
-                            .iter()
-                            .copied()
-                            .filter(|issue| issue.status.key == status.key)
-                            .collect();
-
-                        if multiple {
-                            ui.label(
-                                RichText::new(&status.display)
-                                    .font(regular(11.0))
-                                    .color(MUTED),
-                            );
-                        }
-
-                        let (clicked, dropped) =
-                            drop_zone(ui, &status.key, !in_status.is_empty(), |ui| {
-                                let mut clicked = None;
-                                for issue in &in_status {
-                                    let cover = issue.cover.as_ref().and_then(|cover| {
-                                        images.get(&cover.cache_key(organization))
-                                    });
-                                    let is_selected = selected.is_some_and(|key| key == &issue.key);
-                                    if card(ui, issue, cover, is_selected) {
-                                        clicked = Some(issue.key.clone());
-                                    }
-                                }
-                                clicked
-                            });
-
-                        if let Some(payload) = dropped {
-                            action = Some(BoardAction::Move {
-                                key: payload.key.clone(),
-                                status_key: status.key.clone(),
-                            });
-                        } else if let Some(key) = clicked {
-                            action = Some(BoardAction::Select(key));
-                        }
-
-                        if multiple {
-                            ui.add_space(6.0);
-                        }
                     }
-                });
-        },
-    );
 
-    action
+                    let (clicked, dropped) =
+                        drop_zone(ui, &status.key, !in_status.is_empty(), |ui| {
+                            let mut clicked = None;
+                            for issue in &in_status {
+                                let cover = issue
+                                    .cover
+                                    .as_ref()
+                                    .and_then(|cover| images.get(&cover.cache_key(organization)));
+                                let is_selected = selected.is_some_and(|key| key == &issue.key);
+                                if card(ui, issue, cover, is_selected) {
+                                    clicked = Some(issue.key.clone());
+                                }
+                            }
+                            clicked
+                        });
+
+                    if let Some(payload) = dropped {
+                        action = Some(BoardAction::Move {
+                            key: payload.key.clone(),
+                            status_key: status.key.clone(),
+                        });
+                    } else if let Some(key) = clicked {
+                        action = Some(BoardAction::Select(key));
+                    }
+
+                    if multiple {
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+    });
+
+    (action, inner.response.rect.height())
 }
 
 fn card(
@@ -312,13 +331,19 @@ fn card(
 
         if let Some(texture) = cover {
             let width = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, COVER_HEIGHT), Sense::hover());
-            ui.painter().image(
-                texture.id(),
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            let native = texture.resolution_vec2();
+
+            // Превью масштабируется по ширине, высота — по пропорциям картинки
+            // в разумных пределах; что не влезло по высоте, обрезается по
+            // центру. Так изображение не растягивается.
+            let natural = width * native.y / native.x;
+            let height = natural.clamp(COVER_HEIGHT_MIN, COVER_HEIGHT_MAX);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+
+            let spare_y = ((natural - height) / natural).max(0.0) / 2.0;
+            let uv = Rect::from_min_max(egui::pos2(0.0, spare_y), egui::pos2(1.0, 1.0 - spare_y));
+
+            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
         }
 
         Frame::NONE
@@ -370,10 +395,23 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
     ui.add_space(8.0);
 
     ui.horizontal(|ui| {
-        if issue.comments_count > 0 {
+        // Статус цветом и время в нём — как на карточке веб-клиента.
+        let color = status_color(issue.status_category.as_deref());
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.5, color);
+        ui.label(
+            RichText::new(&issue.status.display)
+                .font(regular(10.5))
+                .color(color),
+        );
+
+        if let Some(start) = issue.status_start {
+            let seconds = chrono::Utc::now()
+                .signed_duration_since(start)
+                .num_seconds();
             ui.label(
-                RichText::new(format!("{} комм.", issue.comments_count))
-                    .font(regular(11.0))
+                RichText::new(human_duration(seconds))
+                    .font(regular(10.5))
                     .color(MUTED),
             );
         }
@@ -381,6 +419,13 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(assignee) = &issue.assignee {
                 avatar(ui, assignee, 22.0);
+            }
+            if issue.comments_count > 0 {
+                ui.label(
+                    RichText::new(format!("{} комм.", issue.comments_count))
+                        .font(regular(11.0))
+                        .color(MUTED),
+                );
             }
         });
     });

@@ -27,6 +27,8 @@ pub struct FastTrackerApp {
     images: HashMap<String, egui::TextureHandle>,
     /// Ширина колонок, изменённая пользователем.
     widths: HashMap<String, f32>,
+    /// Высота самой длинной колонки: по ней выравниваются остальные.
+    board_height: f32,
     new_org_id: String,
     new_org_title: String,
 }
@@ -42,6 +44,7 @@ impl FastTrackerApp {
             worker: None,
             images: HashMap::new(),
             widths: HashMap::new(),
+            board_height: 0.0,
             new_org_id: String::new(),
             new_org_title: String::new(),
         };
@@ -196,17 +199,23 @@ impl FastTrackerApp {
                         self.apply(effects);
                     }
 
-                    let can_write = !self.model.config().write_queues.is_empty();
+                    let can_write = self.model.board_is_writable();
                     let new_issue =
                         egui::Button::new(RichText::new("+ Задача").font(regular(12.5)));
                     if ui
                         .add_enabled(can_write, new_issue)
-                        .on_disabled_hover_text(
-                            "Запись запрещена: в настройках нет ни одной очереди",
-                        )
+                        .on_disabled_hover_text("В этой доске запись не разрешена")
                         .clicked()
                     {
                         self.model.open_new_issue();
+                    }
+
+                    if !can_write {
+                        ui.label(
+                            RichText::new("только чтение")
+                                .font(regular(11.0))
+                                .color(MUTED),
+                        );
                     }
                 });
             });
@@ -391,6 +400,7 @@ impl FastTrackerApp {
             &organization,
             self.model.selected.as_ref(),
             &mut self.widths,
+            &mut self.board_height,
         );
 
         match action {

@@ -131,6 +131,12 @@ pub struct IssueDto {
     pub description: Option<String>,
     #[serde(default)]
     pub status: Option<EntityDto>,
+    /// Категория статуса: `new`, `inProgress`, `done`, `cancelled`.
+    #[serde(default)]
+    pub status_type: Option<EntityDto>,
+    /// Когда задача попала в текущий статус.
+    #[serde(default)]
+    pub status_start_time: Option<String>,
     #[serde(default)]
     pub priority: Option<EntityDto>,
     #[serde(default, rename = "type")]
