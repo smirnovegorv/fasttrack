@@ -204,6 +204,10 @@ dependencies = [
 [[package]]
 name = "ft-app"
 version = "0.1.0"
+dependencies = [
+ "ft-api",
+ "ft-core",
+]
 
 [[package]]
 name = "ft-core"

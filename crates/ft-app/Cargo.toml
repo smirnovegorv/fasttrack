@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+ft-core = { path = "../ft-core" }
+ft-api = { path = "../ft-api" }
+
 [[bin]]
 name = "fasttracker"
 path = "src/main.rs"
