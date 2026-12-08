@@ -1,0 +1,235 @@
+//! Задача Трекера и связанные с ней сущности.
+
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, FixedOffset};
+
+use crate::{DomainError, EntityRef, User, WEB_BASE};
+
+/// Ключ задачи вида `BACKEND-1302`.
+///
+/// Отдельный тип, чтобы ключ нельзя было перепутать с произвольной строкой:
+/// он проверяется при разборе ответа и при вводе от пользователя.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IssueKey(String);
+
+impl IssueKey {
+    /// Проверяет и создаёт ключ.
+    ///
+    /// Формат: очередь из букв, цифр и подчёркиваний, дефис, номер из цифр.
+    pub fn parse(value: &str) -> Result<Self, DomainError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(DomainError::EmptyIssueKey);
+        }
+
+        let malformed = || DomainError::MalformedIssueKey(value.to_owned());
+        let (queue, number) = value.split_once('-').ok_or_else(malformed)?;
+
+        let queue_ok =
+            !queue.is_empty() && queue.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let number_ok = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+
+        if queue_ok && number_ok {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(malformed())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IssueKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for IssueKey {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl AsRef<str> for IssueKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Задача в том виде, в каком её показывает интерфейс.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub key: IssueKey,
+    pub summary: String,
+    pub description: String,
+    pub status: EntityRef,
+    pub priority: Option<EntityRef>,
+    pub issue_type: Option<EntityRef>,
+    pub queue: Option<EntityRef>,
+    pub assignee: Option<User>,
+    pub created_at: Option<DateTime<FixedOffset>>,
+    pub updated_at: Option<DateTime<FixedOffset>>,
+    /// Доски, на которых показывается задача.
+    pub board_ids: Vec<u64>,
+    /// Количество комментариев: API отдаёт счётчик, а не тексты.
+    pub comments_count: u32,
+    pub favorite: bool,
+}
+
+impl Issue {
+    /// Ссылка на задачу в веб-версии — её удобно отправить коллеге.
+    pub fn web_url(&self) -> String {
+        format!("{WEB_BASE}/issue/{}", self.key)
+    }
+}
+
+/// Комментарий к задаче.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comment {
+    pub id: String,
+    pub text: String,
+    pub author: Option<User>,
+    pub created_at: Option<DateTime<FixedOffset>>,
+}
+
+/// Доступный переход между статусами.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    /// Идентификатор перехода, который передаётся в API при выполнении.
+    pub id: String,
+    pub display: String,
+    pub to_status_key: String,
+    pub to_status_display: String,
+}
+
+/// Направление связи между задачами.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkDirection {
+    Inward,
+    Outward,
+}
+
+impl LinkDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inward => "inward",
+            Self::Outward => "outward",
+        }
+    }
+}
+
+/// Связь задачи с другой задачей.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub id: String,
+    pub direction: LinkDirection,
+    /// Тип связи в терминах Трекера: `subtask`, `relates`, `depends` и т. п.
+    pub link_type: String,
+    pub target_key: IssueKey,
+    pub target_summary: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn parses_well_formed_key() {
+        let key = IssueKey::parse("BACKEND-1302").expect("ключ должен разбираться");
+        assert_eq!(key.as_str(), "BACKEND-1302");
+        assert_eq!(key.to_string(), "BACKEND-1302");
+    }
+
+    #[test]
+    fn trims_surrounding_spaces() {
+        assert_eq!(IssueKey::parse("  QA-7  ").unwrap().as_str(), "QA-7");
+    }
+
+    #[test]
+    fn accepts_underscore_and_digits_in_queue() {
+        assert!(IssueKey::parse("TEAM_2-15").is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_key() {
+        assert_eq!(IssueKey::parse("   "), Err(DomainError::EmptyIssueKey));
+    }
+
+    #[test]
+    fn rejects_key_without_dash() {
+        assert!(matches!(
+            IssueKey::parse("BACKEND1302"),
+            Err(DomainError::MalformedIssueKey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_numeric_number() {
+        assert!(matches!(
+            IssueKey::parse("BACKEND-12a"),
+            Err(DomainError::MalformedIssueKey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_number() {
+        assert!(matches!(
+            IssueKey::parse("BACKEND-"),
+            Err(DomainError::MalformedIssueKey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_queue() {
+        assert!(matches!(
+            IssueKey::parse("-12"),
+            Err(DomainError::MalformedIssueKey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_spaces_inside() {
+        assert!(matches!(
+            IssueKey::parse("BACK END-12"),
+            Err(DomainError::MalformedIssueKey(_))
+        ));
+    }
+
+    fn sample_issue() -> Issue {
+        let at = FixedOffset::east_opt(3 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 8, 12, 0, 0)
+            .unwrap();
+        Issue {
+            key: IssueKey::parse("BACKEND-1").unwrap(),
+            summary: "Проверка".into(),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыто"),
+            priority: None,
+            issue_type: None,
+            queue: None,
+            assignee: None,
+            created_at: Some(at),
+            updated_at: None,
+            board_ids: vec![63],
+            comments_count: 2,
+            favorite: false,
+        }
+    }
+
+    #[test]
+    fn builds_web_url() {
+        assert_eq!(
+            sample_issue().web_url(),
+            "https://tracker.yandex.ru/issue/BACKEND-1"
+        );
+    }
+}
