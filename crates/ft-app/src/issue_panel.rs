@@ -11,7 +11,7 @@ use ft_core::IssueKey;
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
-use crate::widgets::{avatar, human_size};
+use crate::widgets::{avatar, human_size, icon_button, Icon};
 
 #[derive(Debug)]
 pub enum PanelAction {
@@ -32,6 +32,10 @@ pub enum PanelAction {
     OpenIssue(IssueKey),
     /// Удалить связь.
     RemoveLink(String),
+    /// Открыть задачу в браузере.
+    OpenInBrowser,
+    /// Скопировать ссылку на задачу в буфер обмена.
+    CopyLink,
 }
 
 pub fn show(
@@ -61,6 +65,12 @@ pub fn show(
                     if ui.add(close).on_hover_text("Закрыть").clicked() {
                         action = Some(PanelAction::Close);
                     }
+                    if icon_button(ui, Icon::Copy, "Скопировать ссылку") {
+                        action = Some(PanelAction::CopyLink);
+                    }
+                    if icon_button(ui, Icon::ExternalLink, "Открыть в браузере") {
+                        action = Some(PanelAction::OpenInBrowser);
+                    }
                 });
             });
         });
@@ -85,7 +95,6 @@ pub fn show(
     let priority = issue.priority.clone();
     let queue = issue.queue.clone();
     let kind = issue.issue_type.clone();
-    let assignee = issue.assignee.clone();
     let editing = open.title_editing;
 
     ScrollArea::vertical()
@@ -107,23 +116,7 @@ pub fn show(
                         kind.as_ref(),
                     );
 
-                    if let Some(assignee) = &assignee {
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            avatar(ui, assignee, 22.0);
-                            ui.label(
-                                RichText::new(&assignee.display)
-                                    .font(regular(13.0))
-                                    .color(TEXT),
-                            );
-                        });
-                    }
-
-                    ui.add_space(10.0);
-                    if let Some(next) = fields_block(ui, open, dictionaries) {
-                        action = Some(next);
-                    }
-
+                    // Сначала текст задачи: он важнее полей под ним.
                     ui.add_space(16.0);
                     // У карточки с доски описания нет: показываем заглушку,
                     // пока не придёт полная задача.
@@ -134,6 +127,13 @@ pub fn show(
                     } else {
                         loading(ui, "Описание");
                     }
+
+                    // Свойства и их правка — ниже текста, как в веб-клиенте.
+                    ui.add_space(16.0);
+                    if let Some(next) = fields_block(ui, open, dictionaries) {
+                        action = Some(next);
+                    }
+
                     ui.add_space(16.0);
                     attachments(ui, open);
                     ui.add_space(16.0);

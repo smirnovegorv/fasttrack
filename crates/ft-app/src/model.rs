@@ -460,6 +460,12 @@ impl BoardModel {
         ]
     }
 
+    /// Ссылка на открытую задачу в веб-клиенте.
+    pub fn open_issue_url(&self) -> Option<String> {
+        let open = self.open.as_ref()?;
+        Some(format!("{}/issue/{}", ft_core::WEB_BASE, open.key))
+    }
+
     /// Открывает задачу: карточка с доски даёт мгновенный предпросмотр.
     pub fn open_issue(&mut self, key: IssueKey) -> Vec<Effect> {
         // Сообщение о прошлом действии больше не актуально.

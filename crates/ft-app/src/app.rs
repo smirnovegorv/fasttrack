@@ -277,6 +277,17 @@ impl FastTrackerApp {
                 let effects = self.model.remove_link(link_id);
                 self.apply(effects);
             }
+            Some(PanelAction::OpenInBrowser) => {
+                if let Some(url) = self.model.open_issue_url() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            Some(PanelAction::CopyLink) => {
+                if let Some(url) = self.model.open_issue_url() {
+                    ui.ctx().copy_text(url);
+                    self.model.notice = Some("Ссылка скопирована".to_owned());
+                }
+            }
             None => {}
         }
     }

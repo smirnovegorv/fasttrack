@@ -4,6 +4,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Sense, Vec2};
 
 use ft_core::User;
 
+use crate::theme::{ACCENT, BG, MUTED, PANEL};
+
 /// Устойчивый цвет по имени: один и тот же человек всегда одного цвета.
 fn color_for(name: &str) -> Color32 {
     const PALETTE: [Color32; 6] = [
@@ -50,6 +52,77 @@ pub fn priority_badge(key: &str) -> &'static str {
         "low" | "trivial" => "P4",
         _ => "P3",
     }
+}
+
+/// Значок на кнопке. Рисуем сами: подходящих символов в шрифтах может не быть.
+#[derive(Clone, Copy, Debug)]
+pub enum Icon {
+    /// Открыть в браузере: квадрат со стрелкой наружу.
+    ExternalLink,
+    /// Скопировать: два наложенных прямоугольника.
+    Copy,
+}
+
+/// Кнопка-значок размером со строку текста.
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let hovered = response.hovered();
+
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), BG);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let color = if hovered { ACCENT } else { MUTED };
+    let stroke = egui::Stroke::new(1.2, color);
+    let inner = rect.shrink(5.0);
+
+    match icon {
+        Icon::ExternalLink => {
+            // Рамка «окна» с вырезанным верхним правым углом и стрелка наружу.
+            let window =
+                egui::Rect::from_min_max(inner.min, egui::pos2(inner.max.x - 5.0, inner.max.y));
+            ui.painter().rect_stroke(
+                window,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            let tail = egui::pos2(inner.max.x, inner.min.y);
+            let head = egui::pos2(inner.min.x + 3.0, inner.max.y - 3.0);
+            ui.painter().line_segment([head, tail], stroke);
+            ui.painter()
+                .line_segment([tail, egui::pos2(tail.x - 4.0, tail.y)], stroke);
+            ui.painter()
+                .line_segment([tail, egui::pos2(tail.x, tail.y + 4.0)], stroke);
+        }
+        Icon::Copy => {
+            let back = egui::Rect::from_min_size(
+                egui::pos2(inner.min.x + 3.5, inner.min.y),
+                inner.size() - Vec2::splat(3.5),
+            );
+            ui.painter().rect_stroke(
+                back,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            let front = egui::Rect::from_min_size(inner.min, inner.size() - Vec2::splat(3.5));
+            ui.painter()
+                .rect_filled(front, egui::CornerRadius::same(2), PANEL);
+            ui.painter().rect_stroke(
+                front,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    response.on_hover_text(tooltip).clicked()
 }
 
 /// Размер файла по-человечески: «509 КБ», «2,2 МБ».
