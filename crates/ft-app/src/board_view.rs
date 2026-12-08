@@ -1,4 +1,4 @@
-//! Доска: колонки, карточки, обложки.
+//! Доска: колонки, карточки, обложки, перетаскивание.
 
 use std::collections::HashMap;
 
@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense,
     Stroke, Vec2,
 };
-use ft_core::{Board, Issue, IssueKey};
+use ft_core::{Board, BoardColumn, Issue, IssueKey};
 
 use crate::theme::*;
 use crate::widgets::{avatar, priority_badge, priority_color};
@@ -19,9 +19,16 @@ const COVER_HEIGHT: f32 = 96.0;
 /// Высота строки с названием колонки: нужна, чтобы посчитать высоту списка.
 const HEADER_HEIGHT: f32 = 30.0;
 
+/// Что тащат: только ключ задачи, остальное доска и так знает.
+#[derive(Clone, Debug)]
+struct CardDrag {
+    key: IssueKey,
+}
+
 #[derive(Debug)]
 pub enum BoardAction {
     Select(IssueKey),
+    Move { key: IssueKey, column_id: String },
 }
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
@@ -57,85 +64,100 @@ pub fn show(
                         })
                         .collect();
 
-                    if let Some(clicked) = column_view(
+                    if let Some(next) = column_view(
                         ui,
-                        column.name.as_str(),
+                        column,
                         &in_column,
                         covers,
                         organization,
                         selected,
                         height,
                     ) {
-                        action = Some(BoardAction::Select(clicked));
+                        action = Some(next);
                     }
                 }
             });
         });
 
+    drag_ghost(ui);
     action
 }
 
 #[allow(clippy::too_many_arguments)]
 fn column_view(
     ui: &mut egui::Ui,
-    name: &str,
+    column: &BoardColumn,
     issues: &[&Issue],
     covers: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
     height: f32,
-) -> Option<IssueKey> {
+) -> Option<BoardAction> {
     let height = height.max(240.0);
-    let mut clicked = None;
+    let mut action = None;
 
     ui.allocate_ui_with_layout(
         Vec2::new(COLUMN_WIDTH, height),
         Layout::top_down(Align::Min),
         |ui| {
-            Frame::NONE
+            let frame = Frame::NONE
                 .fill(COLUMN)
                 .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(COLUMN_PADDING as i8))
-                .show(ui, |ui| {
-                    ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
-                    ui.set_min_height(height - 2.0 * COLUMN_PADDING);
-                    // Ограничение по высоте обязательно: без него список
-                    // карточек растягивает колонку за пределы окна, и
-                    // прокрутка не появляется.
-                    ui.set_max_height(height - 2.0 * COLUMN_PADDING);
+                .inner_margin(Margin::same(COLUMN_PADDING as i8));
 
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).font(bold(14.0)).color(TEXT));
-                        ui.label(
-                            RichText::new(issues.len().to_string())
-                                .font(mono(11.0))
-                                .color(MUTED),
-                        );
-                    });
-                    ui.add_space(6.0);
+            let (response, dropped) = ui.dnd_drop_zone::<CardDrag, _>(frame, |ui| {
+                ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
+                ui.set_min_height(height - 2.0 * COLUMN_PADDING);
+                // Ограничение по высоте обязательно: без него список
+                // карточек растягивает колонку за пределы окна, и
+                // прокрутка не появляется.
+                ui.set_max_height(height - 2.0 * COLUMN_PADDING);
 
-                    let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("column", name))
-                        .max_height(body)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for issue in issues {
-                                let cover = issue
-                                    .cover
-                                    .as_ref()
-                                    .and_then(|cover| covers.get(&cover.cache_key(organization)));
-                                let is_selected = selected.is_some_and(|key| key == &issue.key);
-                                if card(ui, issue, cover, is_selected) {
-                                    clicked = Some(issue.key.clone());
-                                }
-                            }
-                        });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
+                    ui.label(
+                        RichText::new(issues.len().to_string())
+                            .font(mono(11.0))
+                            .color(MUTED),
+                    );
                 });
+                ui.add_space(6.0);
+
+                let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
+                let mut clicked = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt(("column", &column.id))
+                    .max_height(body)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for issue in issues {
+                            let cover = issue
+                                .cover
+                                .as_ref()
+                                .and_then(|cover| covers.get(&cover.cache_key(organization)));
+                            let is_selected = selected.is_some_and(|key| key == &issue.key);
+                            if card(ui, issue, cover, is_selected) {
+                                clicked = Some(issue.key.clone());
+                            }
+                        }
+                    });
+
+                clicked
+            });
+
+            if let Some(payload) = dropped {
+                action = Some(BoardAction::Move {
+                    key: payload.key.clone(),
+                    column_id: column.id.clone(),
+                });
+            } else if let Some(key) = response.inner {
+                action = Some(BoardAction::Select(key));
+            }
         },
     );
 
-    clicked
+    action
 }
 
 fn card(
@@ -171,10 +193,19 @@ fn card(
     });
 
     let id = ui.make_persistent_id(("card", issue.key.as_str()));
-    let response = ui.interact(inner.response.rect, id, Sense::click());
-    ui.add_space(CARD_GAP);
+    let response = ui.interact(inner.response.rect, id, Sense::click_and_drag());
 
-    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    // Отсюда начинается перетаскивание: колонка-приёмник увидит этот payload.
+    response.dnd_set_drag_payload(CardDrag {
+        key: issue.key.clone(),
+    });
+
+    if response.hovered() && !response.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+
+    ui.add_space(CARD_GAP);
+    response.clicked()
 }
 
 fn card_body(ui: &mut egui::Ui, issue: &Issue) {
@@ -222,4 +253,35 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
             }
         });
     });
+}
+
+/// Подсказка под курсором: какую задачу тащат.
+fn drag_ghost(ui: &egui::Ui) {
+    let Some(payload) = egui::DragAndDrop::payload::<CardDrag>(ui.ctx()) else {
+        return;
+    };
+    let Some(position) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("drag_ghost"),
+    ));
+    let rect = Rect::from_min_size(position + Vec2::new(14.0, 10.0), Vec2::new(200.0, 32.0));
+
+    painter.rect_filled(rect, CornerRadius::same(8), CARD);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, ACCENT),
+        egui::StrokeKind::Outside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        payload.key.as_str(),
+        mono(12.0),
+        TEXT,
+    );
 }

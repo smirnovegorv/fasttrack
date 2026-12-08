@@ -71,6 +71,11 @@ pub enum Command {
         key: IssueKey,
         summary: String,
     },
+    /// Перевести задачу в статус: так работает перетаскивание между колонками.
+    MoveIssue {
+        key: IssueKey,
+        to_status: String,
+    },
     LoadCover {
         key: String,
         url: String,
@@ -101,6 +106,15 @@ pub enum Event {
         comments: Vec<Comment>,
         attachments: Vec<Attachment>,
         cached: bool,
+    },
+    /// Переход выполнен.
+    IssueMoved {
+        key: IssueKey,
+    },
+    /// Переход не удался: карточку нужно вернуть на место.
+    MoveFailed {
+        key: IssueKey,
+        message: String,
     },
     Cover {
         key: String,
@@ -430,6 +444,55 @@ fn run(
                 }
             }
 
+            Command::MoveIssue { key, to_status } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let transitions = match client.transitions(&key) {
+                    Ok(transitions) => transitions,
+                    Err(error) => {
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::MoveFailed {
+                                key,
+                                message: describe(&error),
+                            },
+                        );
+                        continue;
+                    }
+                };
+
+                let Some(transition) = transitions
+                    .iter()
+                    .find(|transition| transition.to_status_key == to_status)
+                else {
+                    emit(
+                        &events,
+                        &ctx,
+                        Event::MoveFailed {
+                            key,
+                            message: format!("в этот статус перевести нельзя ({to_status})"),
+                        },
+                    );
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match execute_transition(&writer, &key, &transition.id) {
+                    Ok(()) => emit(&events, &ctx, Event::IssueMoved { key }),
+                    Err(error) => emit(
+                        &events,
+                        &ctx,
+                        Event::MoveFailed {
+                            key,
+                            message: describe(&error),
+                        },
+                    ),
+                }
+            }
+
             Command::LoadCover { key, url } => {
                 let Some(cache) = &cache else {
                     continue;
@@ -472,6 +535,36 @@ fn refresh_board(
         }
         Err(error) => eprintln!("обновление доски: {error}"),
     }
+}
+
+/// Выполняет переход, подставляя резолюцию, если Трекер её требует.
+///
+/// Требование зависит от настроек рабочего процесса очереди, поэтому вместо
+/// угадывания пробуем обычный переход, а на отказе с упоминанием резолюции
+/// повторяем с полем. Лишний запрос бывает только при закрытии задачи.
+fn execute_transition(
+    writer: &TrackerWriter<'_, UreqTransport>,
+    key: &IssueKey,
+    transition_id: &str,
+) -> Result<(), ft_api::ApiError> {
+    use ft_api::ApiError;
+
+    match writer.execute_transition(key, transition_id) {
+        Err(ApiError::Rejected {
+            status: 422,
+            message,
+        }) if mentions_resolution(&message) => writer.execute_transition_with(
+            key,
+            transition_id,
+            &serde_json::json!({ "resolution": "fixed" }),
+        ),
+        other => other,
+    }
+}
+
+fn mentions_resolution(message: &str) -> bool {
+    let lowered = message.to_lowercase();
+    lowered.contains("резолюц") || lowered.contains("resolution")
 }
 
 fn emit(events: &Sender<Event>, ctx: &egui::Context, event: Event) {

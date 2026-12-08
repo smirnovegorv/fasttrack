@@ -5,7 +5,7 @@
 //! настройки. Благодаря этому поведение доски проверяется тестами без окна
 //! и без сети.
 
-use ft_core::{Attachment, Board, Comment, Issue, IssueKey, User};
+use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, User};
 
 use crate::config::{Config, SavedOrganization};
 use crate::worker::{Command, Event};
@@ -87,6 +87,9 @@ pub struct BoardModel {
     pub query: String,
     /// Какие обложки уже запрошены: повторно не просим.
     requested_covers: std::collections::HashSet<String>,
+    /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
+    /// чтобы вернуть карточку на место при отказе.
+    pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
 }
 
 impl BoardModel {
@@ -102,6 +105,7 @@ impl BoardModel {
             open: None,
             query: String::new(),
             requested_covers: std::collections::HashSet::new(),
+            pending_moves: std::collections::HashMap::new(),
         }
     }
 
@@ -204,6 +208,18 @@ impl BoardModel {
                 Vec::new()
             }
             Event::Cover { .. } => Vec::new(),
+            Event::IssueMoved { key } => {
+                self.pending_moves.remove(&key);
+                Vec::new()
+            }
+            Event::MoveFailed { key, message } => {
+                // Возвращаем карточку туда, откуда её взяли.
+                if let Some(previous) = self.pending_moves.remove(&key) {
+                    self.set_status(&key, previous);
+                }
+                self.status = Status::Failed(message);
+                Vec::new()
+            }
             Event::Failed(message) => {
                 self.status = Status::Failed(message);
                 // Проверка изменений закончилась неудачей: индикатор больше
@@ -363,6 +379,77 @@ impl BoardModel {
         vec![Effect::Worker(Command::SetSummary { key, summary })]
     }
 
+    /// Перетаскивание карточки в колонку.
+    ///
+    /// Карточка переезжает сразу, не дожидаясь ответа сервера: иначе
+    /// перетаскивание ощущалось бы как зависание. Если сервер откажет,
+    /// [`Event::MoveFailed`] вернёт её на место.
+    pub fn move_issue_to_column(&mut self, key: &IssueKey, column_id: &str) -> Vec<Effect> {
+        let status = self
+            .issues
+            .iter()
+            .find(|issue| &issue.key == key)
+            .map(|issue| issue.status.key.clone());
+
+        let Some(current_status) = status else {
+            return Vec::new();
+        };
+
+        let Some(board) = &self.board else {
+            return Vec::new();
+        };
+
+        // `None` здесь означает и «задача уже в этой колонке», и «такой
+        // колонки нет» — в обоих случаях делать нечего.
+        let Some(target) = board
+            .target_status_for_column(column_id, &current_status)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+
+        // Права проверяем до запроса: писать можно только в разрешённые
+        // очереди, и об отказе лучше сказать сразу.
+        let queue = self
+            .issues
+            .iter()
+            .find(|issue| &issue.key == key)
+            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
+
+        if let Some(queue) = queue {
+            if !self
+                .config
+                .write_queues
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&queue))
+            {
+                self.status = Status::Failed(format!("запись в очередь {queue} не разрешена"));
+                return Vec::new();
+            }
+        }
+
+        self.pending_moves
+            .insert(key.clone(), EntityRef::new("", &current_status, ""));
+        self.set_status(key, target.clone());
+
+        vec![Effect::Worker(Command::MoveIssue {
+            key: key.clone(),
+            to_status: target.key,
+        })]
+    }
+
+    /// Меняет статус задачи и в списке, и в открытой панели.
+    fn set_status(&mut self, key: &IssueKey, status: EntityRef) {
+        if let Some(issue) = self.issues.iter_mut().find(|issue| &issue.key == key) {
+            issue.status = status.clone();
+        }
+        if let Some(open) = self.open.as_mut().filter(|open| &open.key == key) {
+            if let Some(issue) = open.issue.as_mut() {
+                issue.status = status;
+            }
+        }
+    }
+
     /// Просит обложки, которые ещё не запрашивали.
     fn cover_effects(&mut self) -> Vec<Effect> {
         let Some(organization) = self.config.selected.clone() else {
@@ -390,7 +477,7 @@ impl BoardModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::{Cover, EntityRef};
+    use ft_core::{BoardColumn, Cover, EntityRef};
 
     fn key(text: &str) -> IssueKey {
         IssueKey::parse(text).expect("ключ корректен")
@@ -728,5 +815,135 @@ mod tests {
             [Effect::Worker(Command::LoadBoard { query, .. })]
                 if query.as_str() == "Boards: 5 AND Assignee: me()"
         ));
+    }
+
+    fn column(id: &str, name: &str, status_key: &str, status_display: &str) -> BoardColumn {
+        BoardColumn {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            statuses: vec![EntityRef::new("1", status_key, status_display)],
+        }
+    }
+
+    /// Доска с двумя колонками и задачей в первой.
+    fn board_with_issue(write_queues: &[&str]) -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.write_queues = write_queues
+            .iter()
+            .map(|queue| (*queue).to_owned())
+            .collect();
+
+        let mut model = BoardModel::new(config);
+        let board = Board {
+            id: 5,
+            name: "Пять".to_owned(),
+            columns: vec![
+                column("10", "Открыто", "open", "Открыт"),
+                column("11", "В работе", "inProgress", "В работе"),
+            ],
+            use_ranking: false,
+        };
+        let mut task = issue("A-1");
+        task.queue = Some(EntityRef::new("1", "ARCHGAN", "Генератор"));
+        model.on_event(Event::Board {
+            board,
+            issues: vec![task],
+        });
+        model
+    }
+
+    #[test]
+    fn drag_moves_card_immediately() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        let effects = model.move_issue_to_column(&key("A-1"), "11");
+
+        assert_eq!(
+            model.issues[0].status.key, "inProgress",
+            "карточка переезжает, не дожидаясь сервера"
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::MoveIssue { to_status, .. })] if to_status == "inProgress"
+        ));
+    }
+
+    #[test]
+    fn drag_into_same_column_does_nothing() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        let effects = model.move_issue_to_column(&key("A-1"), "10");
+
+        assert!(effects.is_empty());
+        assert_eq!(model.issues[0].status.key, "open");
+    }
+
+    #[test]
+    fn drag_into_unknown_column_does_nothing() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        let effects = model.move_issue_to_column(&key("A-1"), "нет-такой");
+
+        assert!(effects.is_empty());
+        assert_eq!(model.issues[0].status.key, "open");
+    }
+
+    #[test]
+    fn drag_to_foreign_queue_is_refused_without_request() {
+        let mut model = board_with_issue(&["OTHER"]);
+        let effects = model.move_issue_to_column(&key("A-1"), "11");
+
+        assert!(effects.is_empty(), "запрос в чужую очередь не отправляется");
+        assert_eq!(model.issues[0].status.key, "open", "карточка не сдвинулась");
+        assert!(matches!(&model.status, Status::Failed(message) if message.contains("ARCHGAN")));
+    }
+
+    #[test]
+    fn failed_move_returns_card_to_previous_column() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        model.move_issue_to_column(&key("A-1"), "11");
+        assert_eq!(model.issues[0].status.key, "inProgress");
+
+        model.on_event(Event::MoveFailed {
+            key: key("A-1"),
+            message: "нет прав".to_owned(),
+        });
+
+        assert_eq!(
+            model.issues[0].status.key, "open",
+            "при отказе карточка возвращается"
+        );
+        assert_eq!(model.status, Status::Failed("нет прав".to_owned()));
+    }
+
+    #[test]
+    fn successful_move_keeps_new_column() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        model.move_issue_to_column(&key("A-1"), "11");
+
+        model.on_event(Event::IssueMoved { key: key("A-1") });
+
+        assert_eq!(model.issues[0].status.key, "inProgress");
+        assert!(
+            model.pending_moves.is_empty(),
+            "подтверждённое перемещение больше не ждёт ответа"
+        );
+    }
+
+    #[test]
+    fn drag_updates_open_panel_status() {
+        let mut model = board_with_issue(&["ARCHGAN"]);
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(model.issues[0].clone()),
+            cached: false,
+        });
+
+        model.move_issue_to_column(&key("A-1"), "11");
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.issue.as_ref().map(|issue| issue.status.key.as_str()),
+            Some("inProgress")
+        );
     }
 }

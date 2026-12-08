@@ -259,9 +259,16 @@ impl FastTrackerApp {
             height,
         );
 
-        if let Some(BoardAction::Select(key)) = action {
-            let effects = self.model.open_issue(key);
-            self.apply(effects);
+        match action {
+            Some(BoardAction::Select(key)) => {
+                let effects = self.model.open_issue(key);
+                self.apply(effects);
+            }
+            Some(BoardAction::Move { key, column_id }) => {
+                let effects = self.model.move_issue_to_column(&key, &column_id);
+                self.apply(effects);
+            }
+            None => {}
         }
     }
 
