@@ -28,6 +28,9 @@ pub fn show(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
                         .font(mono(12.0))
                         .color(ACCENT),
                 );
+                if open.validating {
+                    ui.label(RichText::new("обновляю…").font(regular(10.5)).color(MUTED));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close =
                         egui::Button::new(RichText::new("×").font(regular(18.0))).frame(false);

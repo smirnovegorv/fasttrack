@@ -2,6 +2,10 @@
 //!
 //! Общение одностороннее: интерфейс отправляет команды, поток возвращает
 //! события и просит перерисовать окно. Так UI-поток никогда не ждёт сеть.
+//!
+//! Открытие задачи устроено в два шага: сначала отдаётся то, что уже есть в
+//! кеше (текст появляется в тот же кадр), затем в фоне запрашивается свежая
+//! версия — задачу могут править другие люди.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +19,7 @@ use ft_core::{Attachment, Board, Comment, Issue, IssueKey};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
 
 use crate::config::SavedOrganization;
+use crate::issue_cache::{CachedIssue, IssueCache};
 
 /// Поля задачи для доски: только то, что показывается на карточке.
 const BOARD_FIELDS: [&str; 8] = [
@@ -31,6 +36,13 @@ const BOARD_FIELDS: [&str; 8] = [
 /// Сколько задач запрашиваем за раз.
 const PAGE_SIZE: u32 = 100;
 
+/// Сколько открытых задач держим в памяти.
+const CACHE_CAPACITY: usize = 64;
+
+/// Сколько задач предзагружаем заранее и по сколько одновременно.
+const PREFETCH_LIMIT: usize = 24;
+const PREFETCH_CONCURRENCY: usize = 3;
+
 #[derive(Debug)]
 pub enum Command {
     /// Переключить организацию: пересоздать клиент и кеш картинок.
@@ -41,9 +53,13 @@ pub enum Command {
         name: String,
         query: String,
     },
-    /// Открыть задачу: сначала основные поля, потом остальное.
+    /// Открыть задачу: кеш сразу, проверка изменений следом.
     LoadIssue {
         key: IssueKey,
+    },
+    /// Заранее подтянуть тексты задач, чтобы первый клик был мгновенным.
+    Prefetch {
+        keys: Vec<IssueKey>,
     },
     /// Сохранить заголовок задачи.
     SetSummary {
@@ -63,13 +79,17 @@ pub enum Event {
         board: Board,
         issues: Vec<Issue>,
     },
-    /// Задача открыта: показываем её сразу, не дожидаясь комментариев.
-    IssueOpened(Box<Issue>),
+    /// Задача открыта. `cached` — данные из памяти, свежие ещё едут.
+    IssueOpened {
+        issue: Box<Issue>,
+        cached: bool,
+    },
     /// Подъехали комментарии и вложения.
     IssueExtras {
         key: IssueKey,
         comments: Vec<Comment>,
         attachments: Vec<Attachment>,
+        cached: bool,
     },
     Cover {
         key: String,
@@ -145,6 +165,10 @@ fn run(
     let mut client: Option<Arc<TrackerClient<UreqTransport>>> = None;
     let mut cache: Option<ImageCache<TrackerFetcher>> = None;
 
+    // Кеш задач переживает смену доски, но не смену организации: ключи задач
+    // уникальны только внутри организации.
+    let mut issues = IssueCache::new(CACHE_CAPACITY);
+
     while let Ok(command) = commands.recv() {
         match command {
             Command::SwitchOrganization(organization) => {
@@ -159,6 +183,7 @@ fn run(
                     CacheConfig::default(),
                 ));
                 client = Some(new_client);
+                issues.clear();
             }
 
             Command::LoadBoards => {
@@ -213,19 +238,49 @@ fn run(
                     continue;
                 };
 
-                // Главное показываем сразу: один запрос вместо трёх
-                // последовательных — это разница между третью секунды и
-                // полутора.
-                match client.issue(&key) {
-                    Ok(issue) => emit(&events, &ctx, Event::IssueOpened(Box::new(issue))),
+                // Сначала то, что уже известно: текст важнее свежести на доли
+                // секунды.
+                if let Some(cached) = issues.get(&key) {
+                    emit(
+                        &events,
+                        &ctx,
+                        Event::IssueOpened {
+                            issue: Box::new(cached.issue.clone()),
+                            cached: true,
+                        },
+                    );
+                    if let Some((comments, attachments)) = &cached.extras {
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::IssueExtras {
+                                key: key.clone(),
+                                comments: comments.clone(),
+                                attachments: attachments.clone(),
+                                cached: true,
+                            },
+                        );
+                    }
+                }
+
+                // Затем проверяем, не изменил ли кто-то задачу.
+                let issue = match client.issue(&key) {
+                    Ok(issue) => issue,
                     Err(error) => {
                         emit(&events, &ctx, Event::Failed(describe(&error)));
                         continue;
                     }
-                }
+                };
+                emit(
+                    &events,
+                    &ctx,
+                    Event::IssueOpened {
+                        issue: Box::new(issue.clone()),
+                        cached: false,
+                    },
+                );
 
-                // Комментарии и вложения независимы, поэтому грузим их
-                // одновременно.
+                // Комментарии и вложения независимы: грузим одновременно.
                 let (comments, attachments) = std::thread::scope(|scope| {
                     let comments = scope.spawn(|| client.comments(&key));
                     let attachments = scope.spawn(|| client.attachments(&key));
@@ -234,16 +289,59 @@ fn run(
                         attachments.join().unwrap_or_else(|_| Ok(Vec::new())),
                     )
                 });
+                let comments = comments.unwrap_or_default();
+                let attachments = attachments.unwrap_or_default();
 
+                issues.put(
+                    key.clone(),
+                    CachedIssue::full(issue, comments.clone(), attachments.clone()),
+                );
                 emit(
                     &events,
                     &ctx,
                     Event::IssueExtras {
                         key,
-                        comments: comments.unwrap_or_default(),
-                        attachments: attachments.unwrap_or_default(),
+                        comments,
+                        attachments,
+                        cached: false,
                     },
                 );
+            }
+
+            Command::Prefetch { keys } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                // Кеш заполнен — предзагрузка только вытеснила бы нужное.
+                if issues.len() >= CACHE_CAPACITY {
+                    continue;
+                }
+
+                let pending: Vec<IssueKey> = keys
+                    .into_iter()
+                    .filter(|key| !issues.contains(key))
+                    .take(PREFETCH_LIMIT)
+                    .collect();
+
+                for chunk in pending.chunks(PREFETCH_CONCURRENCY) {
+                    let fetched: Vec<(IssueKey, Option<Issue>)> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|key| (key.clone(), scope.spawn(|| client.issue(key).ok())))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|(key, handle)| (key, handle.join().unwrap_or(None)))
+                            .collect()
+                    });
+
+                    for (key, issue) in fetched {
+                        if let Some(issue) = issue {
+                            issues.put(key, CachedIssue::text_only(issue));
+                        }
+                    }
+                }
             }
 
             Command::SetSummary { key, summary } => {
@@ -253,7 +351,28 @@ fn run(
 
                 let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
                 match writer.update_issue(&key, &IssuePatch::new().summary(summary)) {
-                    Ok(issue) => emit(&events, &ctx, Event::IssueOpened(Box::new(issue))),
+                    Ok(issue) => {
+                        // Кеш приводим к новому состоянию, чтобы следующий
+                        // клик не показал старый заголовок.
+                        let extras = issues.get(&key).and_then(|entry| entry.extras.clone());
+                        issues.put(
+                            key,
+                            match extras {
+                                Some((comments, attachments)) => {
+                                    CachedIssue::full(issue.clone(), comments, attachments)
+                                }
+                                None => CachedIssue::text_only(issue.clone()),
+                            },
+                        );
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::IssueOpened {
+                                issue: Box::new(issue),
+                                cached: false,
+                            },
+                        );
+                    }
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

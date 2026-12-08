@@ -34,6 +34,8 @@ pub struct OpenIssue {
     pub issue: Option<Issue>,
     /// Пришла ли полная задача: у карточки с доски нет описания.
     pub full: bool,
+    /// Идёт проверка изменений в фоне: задачу могли поправить другие.
+    pub validating: bool,
     pub comments: Option<Vec<Comment>>,
     pub attachments: Option<Vec<Attachment>>,
     pub title_editing: bool,
@@ -46,6 +48,7 @@ impl OpenIssue {
             key,
             issue: preview,
             full: false,
+            validating: true,
             comments: None,
             attachments: None,
             title_editing: false,
@@ -150,16 +153,21 @@ impl FastTrackerApp {
                     self.issues = issues;
                     self.status = Status::Ready;
                     self.request_covers();
+                    self.prefetch_issues();
                 }
-                Event::IssueOpened(issue) => self.apply_issue(*issue),
+                Event::IssueOpened { issue, cached } => self.apply_issue(*issue, cached),
                 Event::IssueExtras {
                     key,
                     comments,
                     attachments,
+                    cached,
                 } => {
                     if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
                         open.comments = Some(comments);
                         open.attachments = Some(attachments);
+                        if !cached {
+                            open.validating = false;
+                        }
                     }
                 }
                 Event::Cover { key, image } => {
@@ -170,21 +178,43 @@ impl FastTrackerApp {
                     );
                     self.covers.insert(key, texture);
                 }
-                Event::Failed(message) => self.status = Status::Failed(message),
+                Event::Failed(message) => {
+                    self.status = Status::Failed(message);
+                    // Проверка изменений закончилась неудачей: индикатор
+                    // «обновляю» больше не врёт.
+                    if let Some(open) = self.open.as_mut() {
+                        open.validating = false;
+                    }
+                }
             }
         }
     }
 
     /// Обновляет открытую задачу и её карточку на доске.
-    fn apply_issue(&mut self, issue: Issue) {
+    fn apply_issue(&mut self, issue: Issue, cached: bool) {
         let key = issue.key.clone();
 
         if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
             open.loaded(issue.clone());
+            open.validating = cached;
         }
 
         if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
             *card = issue;
+        }
+    }
+
+    /// Просит подтянуть тексты карточек заранее: тогда первый клик по ним
+    /// открывает описание сразу, без ожидания сети.
+    fn prefetch_issues(&mut self) {
+        let keys: Vec<IssueKey> = self.issues.iter().map(|issue| issue.key.clone()).collect();
+
+        if keys.is_empty() {
+            return;
+        }
+
+        if let Some(worker) = &self.worker {
+            worker.send(Command::Prefetch { keys });
         }
     }
 
