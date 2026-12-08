@@ -10,6 +10,7 @@ authors.workspace = true
 [dependencies]
 ft-core = { path = "../ft-core" }
 ft-api = { path = "../ft-api" }
+serde_json.workspace = true
 
 [[bin]]
 name = "fasttracker"

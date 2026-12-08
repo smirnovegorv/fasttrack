@@ -41,6 +41,16 @@ impl IssueKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Очередь, к которой относится задача: `ARCHGAN-12` → `ARCHGAN`.
+    ///
+    /// По очереди настраивается область разрешённой записи, поэтому разбор
+    /// ключа живёт рядом с его проверкой.
+    pub fn queue(&self) -> &str {
+        self.0
+            .split_once('-')
+            .map_or(self.0.as_str(), |(queue, _)| queue)
+    }
 }
 
 impl fmt::Display for IssueKey {
@@ -153,6 +163,18 @@ mod tests {
     #[test]
     fn trims_surrounding_spaces() {
         assert_eq!(IssueKey::parse("  QA-7  ").unwrap().as_str(), "QA-7");
+    }
+
+    #[test]
+    fn extracts_queue_from_key() {
+        let key = IssueKey::parse("ARCHGAN-42").expect("ключ корректен");
+        assert_eq!(key.queue(), "ARCHGAN");
+    }
+
+    #[test]
+    fn queue_keeps_underscores_and_digits() {
+        let key = IssueKey::parse("TEAM_2-15").expect("ключ корректен");
+        assert_eq!(key.queue(), "TEAM_2");
     }
 
     #[test]

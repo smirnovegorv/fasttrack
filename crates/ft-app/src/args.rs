@@ -2,12 +2,22 @@
 
 use ft_api::OrgKind;
 
-/// Параметры диагностического запуска: одна организация и одна доска.
+/// Параметры диагностического чтения доски.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmokeArgs {
     pub org: String,
     pub kind: OrgKind,
     pub board: u64,
+}
+
+/// Параметры проверки записи: организация и одна разрешённая очередь.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteTestArgs {
+    pub org: String,
+    pub kind: OrgKind,
+    pub queue: String,
+    /// Готовая задача: если задана, цикл выполняется на ней, а не на новой.
+    pub key: Option<String>,
 }
 
 impl SmokeArgs {
@@ -24,52 +34,84 @@ impl SmokeArgs {
     }
 }
 
+/// Раскладывает `--флаг значение` в пары.
+fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut result = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let flag = &args[index];
+        if !flag.starts_with("--") {
+            return Err(format!("ожидался флаг вида --имя, получено {flag}"));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("после {flag} нужно значение"))?;
+        result.push((flag.clone(), value.clone()));
+        index += 2;
+    }
+
+    Ok(result)
+}
+
+fn take(flags: &mut Vec<(String, String)>, name: &str) -> Option<String> {
+    let position = flags.iter().position(|(flag, _)| flag == name)?;
+    Some(flags.remove(position).1)
+}
+
+fn kind_of(flags: &mut Vec<(String, String)>, org: &str) -> Result<OrgKind, String> {
+    match take(flags, "--kind").as_deref() {
+        None => Ok(SmokeArgs::infer_kind(org)),
+        Some("360" | "yandex360") => Ok(OrgKind::Yandex360),
+        Some("cloud") => Ok(OrgKind::Cloud),
+        Some(other) => Err(format!("--kind понимает 360 или cloud, получено {other}")),
+    }
+}
+
+fn ensure_no_extra(flags: &[(String, String)]) -> Result<(), String> {
+    match flags.first() {
+        None => Ok(()),
+        Some((flag, _)) => Err(format!("неизвестный аргумент: {flag}")),
+    }
+}
+
 /// Разбирает аргументы команды `smoke`.
 ///
 /// Формат: `--org <id> [--kind 360|cloud] --board <id>`.
 pub fn parse_smoke(args: &[String]) -> Result<SmokeArgs, String> {
-    let mut org: Option<String> = None;
-    let mut kind: Option<OrgKind> = None;
-    let mut board: Option<u64> = None;
+    let mut flags = flags(args)?;
 
-    let mut index = 0;
-    while index < args.len() {
-        let flag = args[index].as_str();
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| format!("после {flag} нужно значение"))?;
-
-        match flag {
-            "--org" => org = Some(value.clone()),
-            "--board" => {
-                board = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("--board ожидает число, получено {value}"))?,
-                )
-            }
-            "--kind" => {
-                kind = Some(match value.as_str() {
-                    "360" | "yandex360" => OrgKind::Yandex360,
-                    "cloud" => OrgKind::Cloud,
-                    other => {
-                        return Err(format!("--kind понимает 360 или cloud, получено {other}"))
-                    }
-                })
-            }
-            other => return Err(format!("неизвестный аргумент: {other}")),
-        }
-
-        index += 2;
-    }
-
-    let org = org.ok_or("не указана организация: --org <идентификатор>")?;
-    let board = board.ok_or("не указана доска: --board <номер>")?;
+    let org = take(&mut flags, "--org").ok_or("не указана организация: --org <идентификатор>")?;
+    let board = take(&mut flags, "--board").ok_or("не указана доска: --board <номер>")?;
+    let kind = kind_of(&mut flags, &org)?;
+    ensure_no_extra(&flags)?;
 
     Ok(SmokeArgs {
-        kind: kind.unwrap_or_else(|| SmokeArgs::infer_kind(&org)),
+        kind,
         org,
-        board,
+        board: board
+            .parse()
+            .map_err(|_| format!("--board ожидает число, получено {board}"))?,
+    })
+}
+
+/// Разбирает аргументы команды `write-test`.
+///
+/// Формат: `--org <id> [--kind 360|cloud] --queue <ключ очереди>`.
+pub fn parse_write_test(args: &[String]) -> Result<WriteTestArgs, String> {
+    let mut flags = flags(args)?;
+
+    let org = take(&mut flags, "--org").ok_or("не указана организация: --org <идентификатор>")?;
+    let queue = take(&mut flags, "--queue").ok_or("не указана очередь: --queue <ключ>")?;
+    let key = take(&mut flags, "--key");
+    let kind = kind_of(&mut flags, &org)?;
+    ensure_no_extra(&flags)?;
+
+    Ok(WriteTestArgs {
+        org,
+        queue,
+        kind,
+        key,
     })
 }
 
@@ -82,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_required_flags() {
+    fn parses_smoke_flags() {
         let parsed =
             parse_smoke(&args(&["--org", "7730273", "--board", "5"])).expect("разбирается");
         assert_eq!(parsed.org, "7730273");
@@ -134,5 +176,39 @@ mod tests {
     #[test]
     fn rejects_flag_without_value() {
         assert!(parse_smoke(&args(&["--org"])).is_err());
+    }
+
+    #[test]
+    fn parses_write_test_flags() {
+        let parsed = parse_write_test(&args(&["--org", "7730273", "--queue", "ARCHGAN"]))
+            .expect("разбирается");
+        assert_eq!(parsed.queue, "ARCHGAN");
+        assert_eq!(parsed.kind, OrgKind::Yandex360);
+    }
+
+    #[test]
+    fn write_test_requires_queue() {
+        assert!(parse_write_test(&args(&["--org", "7730273"])).is_err());
+    }
+
+    #[test]
+    fn write_test_accepts_existing_issue() {
+        let parsed = parse_write_test(&args(&[
+            "--org",
+            "7730273",
+            "--queue",
+            "ARCHGAN",
+            "--key",
+            "ARCHGAN-7",
+        ]))
+        .expect("разбирается");
+        assert_eq!(parsed.key.as_deref(), Some("ARCHGAN-7"));
+    }
+
+    #[test]
+    fn write_test_rejects_extra_flags() {
+        assert!(
+            parse_write_test(&args(&["--org", "1", "--queue", "ARCHGAN", "--board", "5"])).is_err()
+        );
     }
 }

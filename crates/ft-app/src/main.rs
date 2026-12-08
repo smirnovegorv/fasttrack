@@ -1,17 +1,22 @@
 //! FastTracker — нативный клиент Яндекс Трекера.
 //!
-//! Пока это только служебный режим `smoke`: он читает настоящую доску и
-//! печатает сводку. Интерфейс появится на следующем шаге.
+//! Пока это служебные режимы: `smoke` читает доску, `write-test` проверяет
+//! запись в разрешённой очереди. Интерфейс появится на следующем шаге.
 
 mod args;
 mod smoke;
+mod write_test;
 
 const USAGE: &str = "\
 FastTracker
 
   fasttracker smoke --org <идентификатор> --board <номер> [--kind 360|cloud]
+      Читает доску и печатает задачи по колонкам.
 
-Проверяет доступ к доске и печатает задачи по колонкам. Только чтение.
+  fasttracker write-test --org <идентификатор> --queue <ключ очереди> [--kind 360|cloud]
+      Проверяет запись: создаёт задачу, меняет статус, комментирует, правит
+      поля и закрывает её. Пишет только в указанную очередь.
+
 Токен берётся из переменной окружения FASTTRACKER_TOKEN.";
 
 fn main() {
@@ -31,6 +36,7 @@ fn main() {
 fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match argv[0].as_str() {
         "smoke" => smoke::run(&args::parse_smoke(&argv[1..])?),
+        "write-test" => write_test::run(&args::parse_write_test(&argv[1..])?),
         other => Err(format!("неизвестная команда: {other}\n\n{USAGE}").into()),
     }
 }

@@ -1,9 +1,9 @@
 //! Операции, меняющие данные в Трекере.
 //!
 //! Отдельный тип с явным разрешением: путь записи нельзя получить случайно,
-//! просто вызвав метод у читающего клиента. Это защита рабочей доски от
-//! изменения во время разработки — работать с записью разрешено только на
-//! тестовой очереди или стенде.
+//! просто вызвав метод у читающего клиента. Разрешение можно сузить до
+//! списка очередей — тогда любая попытка писать в другую очередь отклоняется
+//! до отправки запроса.
 
 use std::fmt;
 
@@ -16,43 +16,110 @@ use crate::error::ApiError;
 use crate::transport::{HttpTransport, Method, RequestClass};
 use crate::TrackerClient;
 
+/// Границы разрешённой записи.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteScope {
+    queues: Vec<String>,
+}
+
+impl WriteScope {
+    pub fn queues(&self) -> &[String] {
+        &self.queues
+    }
+
+    fn allows(&self, queue: &str) -> bool {
+        self.queues.iter().any(|allowed| allowed == queue)
+    }
+}
+
 /// Разрешение менять данные.
 ///
-/// Создаётся только явным вызовом [`WriteAccess::allow`]. Вызывать его стоит
-/// осознанно: в рабочем Трекере разработка идёт в режиме чтения.
-#[derive(Debug, Clone, Copy)]
-pub struct WriteAccess(());
+/// Создаётся только явным вызовом. Со списком очередей запись ограничивается
+/// ими: так рабочая очередь защищена от случайного изменения из отладочного
+/// кода.
+#[derive(Clone, Debug)]
+pub struct WriteAccess {
+    scope: Option<WriteScope>,
+}
 
 impl WriteAccess {
-    /// Выдать разрешение на изменение данных.
+    /// Разрешение без ограничений по очередям.
+    ///
+    /// Использовать осознанно: в рабочем Трекере разработка идёт в режиме
+    /// чтения, а запись разрешается точечно.
     pub fn allow() -> Self {
-        Self(())
+        Self { scope: None }
+    }
+
+    /// Разрешение только для перечисленных очередей.
+    pub fn for_queues<I, S>(queues: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            scope: Some(WriteScope {
+                queues: queues.into_iter().map(Into::into).collect(),
+            }),
+        }
+    }
+
+    /// Можно ли менять данные в этой очереди.
+    pub fn allows_queue(&self, queue: &str) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope.allows(queue))
+    }
+
+    pub fn scope(&self) -> Option<&WriteScope> {
+        self.scope.as_ref()
     }
 }
 
 /// Клиент операций записи.
 ///
 /// Создаётся из читающего клиента и разрешения:
-/// `TrackerWriter::new(client, WriteAccess::allow())`.
+/// `TrackerWriter::new(client, WriteAccess::for_queues(["ARCHGAN"]))`.
 pub struct TrackerWriter<T: HttpTransport> {
     client: TrackerClient<T>,
-    _access: WriteAccess,
+    access: WriteAccess,
 }
 
 impl<T: HttpTransport> fmt::Debug for TrackerWriter<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackerWriter")
             .field("client", &self.client)
+            .field("access", &self.access)
             .finish_non_exhaustive()
     }
 }
 
 impl<T: HttpTransport> TrackerWriter<T> {
     pub fn new(client: TrackerClient<T>, access: WriteAccess) -> Self {
-        Self {
-            client,
-            _access: access,
-        }
+        Self { client, access }
+    }
+
+    pub fn access(&self) -> &WriteAccess {
+        &self.access
+    }
+
+    /// Читающий клиент с теми же учётными данными: нужен, чтобы после записи
+    /// получить актуальное состояние задачи.
+    pub fn client(&self) -> &TrackerClient<T> {
+        &self.client
+    }
+
+    /// Создать задачу и вернуть её такой, какой её отдал Трекер.
+    pub fn create_issue(&self, draft: &NewIssue) -> Result<Issue, ApiError> {
+        self.ensure_allowed(draft.queue())?;
+
+        let body = self.client.send(
+            Method::Post,
+            "/issues",
+            &[],
+            Some(draft.to_value()),
+            RequestClass::General,
+        )?;
+        let dto: dto::IssueDto = self.client.decode(&body)?;
+        convert::issue(dto)
     }
 
     /// Выполнить переход между статусами.
@@ -60,6 +127,8 @@ impl<T: HttpTransport> TrackerWriter<T> {
     /// Идентификатор перехода берётся из [`TrackerClient::transitions`]:
     /// у каждой задачи он свой.
     pub fn execute_transition(&self, key: &IssueKey, transition_id: &str) -> Result<(), ApiError> {
+        self.ensure_allowed(key.queue())?;
+
         self.client.send(
             Method::Post,
             &format!("/issues/{key}/transitions/{transition_id}/_execute"),
@@ -70,8 +139,32 @@ impl<T: HttpTransport> TrackerWriter<T> {
         Ok(())
     }
 
+    /// Выполнить переход, который требует заполнить поля.
+    ///
+    /// У некоторых переходов есть экран: например, закрытие задачи требует
+    /// резолюцию. Поля передаются в теле запроса как есть.
+    pub fn execute_transition_with(
+        &self,
+        key: &IssueKey,
+        transition_id: &str,
+        fields: &Value,
+    ) -> Result<(), ApiError> {
+        self.ensure_allowed(key.queue())?;
+
+        self.client.send(
+            Method::Post,
+            &format!("/issues/{key}/transitions/{transition_id}/_execute"),
+            &[],
+            Some(fields.clone()),
+            RequestClass::General,
+        )?;
+        Ok(())
+    }
+
     /// Добавить комментарий и вернуть его в том виде, в каком его отдал Трекер.
     pub fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, ApiError> {
+        self.ensure_allowed(key.queue())?;
+
         let body = self.client.send(
             Method::Post,
             &format!("/issues/{key}/comments"),
@@ -86,6 +179,8 @@ impl<T: HttpTransport> TrackerWriter<T> {
     /// Изменить поля задачи. Пустой набор изменений не отправляется:
     /// вместо этого возвращается текущее состояние задачи.
     pub fn update_issue(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, ApiError> {
+        self.ensure_allowed(key.queue())?;
+
         if patch.is_empty() {
             return self.client.issue(key);
         }
@@ -99,6 +194,57 @@ impl<T: HttpTransport> TrackerWriter<T> {
         )?;
         let dto: dto::IssueDto = self.client.decode(&body)?;
         convert::issue(dto)
+    }
+
+    fn ensure_allowed(&self, queue: &str) -> Result<(), ApiError> {
+        if self.access.allows_queue(queue) {
+            Ok(())
+        } else {
+            Err(ApiError::WriteDenied {
+                queue: queue.to_owned(),
+            })
+        }
+    }
+}
+
+/// Данные новой задачи.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewIssue {
+    queue: String,
+    summary: String,
+    description: Option<String>,
+}
+
+impl NewIssue {
+    pub fn new(queue: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            queue: queue.into(),
+            summary: summary.into(),
+            description: None,
+        }
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("queue".into(), Value::String(self.queue.clone()));
+        object.insert("summary".into(), Value::String(self.summary.clone()));
+        if let Some(description) = &self.description {
+            object.insert("description".into(), Value::String(description.clone()));
+        }
+        Value::Object(object)
     }
 }
 
@@ -148,6 +294,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrestricted_access_allows_any_queue() {
+        let access = WriteAccess::allow();
+        assert!(access.allows_queue("ARCHGAN"));
+        assert!(access.allows_queue("BACKEND"));
+        assert!(access.scope().is_none());
+    }
+
+    #[test]
+    fn scoped_access_allows_only_listed_queues() {
+        let access = WriteAccess::for_queues(["ARCHGAN"]);
+        assert!(access.allows_queue("ARCHGAN"));
+        assert!(!access.allows_queue("BACKEND"));
+        assert_eq!(
+            access.scope().map(WriteScope::queues),
+            Some(&["ARCHGAN".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn scope_is_case_sensitive() {
+        assert!(!WriteAccess::for_queues(["ARCHGAN"]).allows_queue("archgan"));
+    }
+
+    #[test]
     fn empty_patch_sends_nothing() {
         assert!(IssuePatch::new().is_empty());
         assert_eq!(IssuePatch::new().to_value(), json!({}));
@@ -168,5 +338,20 @@ mod tests {
             .to_value();
         assert_eq!(value["summary"], "Заголовок");
         assert_eq!(value["description"], "Описание");
+    }
+
+    #[test]
+    fn new_issue_serializes_required_fields() {
+        let draft = NewIssue::new("ARCHGAN", "Проверка клиента");
+        assert_eq!(
+            draft.to_value(),
+            json!({ "queue": "ARCHGAN", "summary": "Проверка клиента" })
+        );
+    }
+
+    #[test]
+    fn new_issue_with_description() {
+        let draft = NewIssue::new("ARCHGAN", "Проверка").description("Подробности");
+        assert_eq!(draft.to_value()["description"], "Подробности");
     }
 }

@@ -5,10 +5,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use ft_api::write::{IssuePatch, TrackerWriter, WriteAccess};
+use ft_api::write::{IssuePatch, NewIssue, TrackerWriter, WriteAccess};
 use ft_api::{
-    Credentials, HttpRequest, HttpResponse, HttpTransport, Organization, Token, TrackerClient,
-    TransportError,
+    ApiError, Credentials, HttpRequest, HttpResponse, HttpTransport, Organization, Token,
+    TrackerClient, TransportError,
 };
 use ft_core::IssueKey;
 
@@ -141,4 +141,104 @@ fn empty_patch_reads_issue_instead_of_writing() {
     let requests = probe.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method.as_str(), "GET", "пустой патч не пишет");
+}
+
+#[test]
+fn create_issue_posts_queue_and_summary() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    writer
+        .create_issue(&NewIssue::new("ARCHGAN", "Проверка клиента").description("Описание"))
+        .expect("задача создана");
+
+    let request = probe.requests().pop().expect("запрос был");
+    assert_eq!(request.method.as_str(), "POST");
+    assert!(request.url.ends_with("/issues"));
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(body["queue"], "ARCHGAN");
+    assert_eq!(body["summary"], "Проверка клиента");
+    assert_eq!(body["description"], "Описание");
+}
+
+#[test]
+fn create_issue_is_denied_for_other_queue_without_request() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    let error = writer
+        .create_issue(&NewIssue::new("BACKEND", "Нельзя"))
+        .expect_err("должен быть отказ");
+
+    assert!(matches!(error, ApiError::WriteDenied { ref queue } if queue == "BACKEND"));
+    assert!(
+        probe.requests().is_empty(),
+        "при отказе запрос уходить не должен"
+    );
+}
+
+#[test]
+fn transition_is_denied_for_other_queue() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    let foreign = IssueKey::parse("BACKEND-1").expect("ключ корректен");
+    let error = writer
+        .execute_transition(&foreign, "closedMeta")
+        .expect_err("должен быть отказ");
+
+    assert!(matches!(error, ApiError::WriteDenied { .. }));
+    assert!(probe.requests().is_empty());
+}
+
+#[test]
+fn comment_is_denied_for_other_queue() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    let foreign = IssueKey::parse("RP-1").expect("ключ корректен");
+    let error = writer
+        .add_comment(&foreign, "текст")
+        .expect_err("должен быть отказ");
+
+    assert!(matches!(error, ApiError::WriteDenied { .. }));
+    assert!(probe.requests().is_empty());
+}
+
+#[test]
+fn own_queue_is_allowed() {
+    let transport = FakeTransport::new("issue.json");
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
+    writer
+        .execute_transition(&own, "closedMeta")
+        .expect("своя очередь разрешена");
+}
+
+#[test]
+fn transition_with_screen_sends_fields() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let writer = TrackerWriter::new(client(transport), WriteAccess::for_queues(["ARCHGAN"]));
+
+    let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
+    writer
+        .execute_transition_with(
+            &own,
+            "closedMeta",
+            &serde_json::json!({ "resolution": "fixed" }),
+        )
+        .expect("переход выполнен");
+
+    let request = probe.requests().pop().expect("запрос был");
+    assert!(request.url.ends_with("/transitions/closedMeta/_execute"));
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(body["resolution"], "fixed");
 }
