@@ -97,3 +97,26 @@
 Список организаций пользователя Трекер не отдаёт: `/v3/myself` возвращает
 только текущую. Для перечисления нужен Directory API с отдельным правом
 `directory:read`.
+
+## Вход через OAuth
+
+Схема повторяет официальный CLI Трекера:
+
+1. Приложение генерирует `code_verifier` и `code_challenge` (SHA-256, base64url).
+2. Открывает браузер на `https://oauth.yandex.ru/authorize` с параметрами
+   `response_type=code`, `redirect_uri=http://127.0.0.1:<порт>/callback`,
+   `state` и `code_challenge_method=S256`.
+3. Пользователь подтверждает доступ, браузер возвращается на локальный адрес.
+4. Приложение сверяет `state` и меняет код на токен:
+   `POST https://oauth.yandex.ru/token` с `grant_type=authorization_code`,
+   `client_id`, `code` и `code_verifier`.
+
+Секрет клиента не нужен — вместо него PKCE. Порты 21332, 24816, 28934
+фиксированные, чтобы их можно было прописать в настройках OAuth-приложения.
+
+Резервный путь — страница с готовым токеном:
+`https://oauth.yandex.ru/authorize?response_type=token&client_id=...&redirect_uri=https://oauth.yandex.ru/verification_code`.
+Пользователь копирует токен и вставляет в приложение.
+
+Для входа нужно своё OAuth-приложение с правом `tracker:read` (для записи —
+`tracker:write`) и адресом возврата `http://127.0.0.1/callback`.
