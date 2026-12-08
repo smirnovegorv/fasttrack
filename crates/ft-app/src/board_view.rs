@@ -1,4 +1,8 @@
-//! Доска: колонки, карточки, обложки, перетаскивание.
+//! Доска: колонки, карточки, обложки, перетаскивание и растягивание колонок.
+//!
+//! Доска — одно полотно: и вертикальная, и горизонтальная прокрутка двигают
+//! всё сразу, а не отдельные колонки. Поэтому колонки не имеют собственной
+//! прокрутки и растут по высоте содержимого.
 
 use std::collections::HashMap;
 
@@ -11,13 +15,17 @@ use ft_core::{Board, BoardColumn, Issue, IssueKey};
 use crate::theme::*;
 use crate::widgets::{avatar, priority_badge, priority_color};
 
-const COLUMN_WIDTH: f32 = 300.0;
+/// Ширина колонки по умолчанию и пределы растягивания.
+pub const COLUMN_WIDTH_DEFAULT: f32 = 300.0;
+pub const COLUMN_WIDTH_MIN: f32 = 220.0;
+pub const COLUMN_WIDTH_MAX: f32 = 640.0;
+
 const COLUMN_GAP: f32 = 12.0;
 const COLUMN_PADDING: f32 = 10.0;
 const CARD_GAP: f32 = 8.0;
 const COVER_HEIGHT: f32 = 96.0;
-/// Высота строки с названием колонки: нужна, чтобы посчитать высоту списка.
-const HEADER_HEIGHT: f32 = 30.0;
+/// Полоса, за которую тянут край колонки.
+const RESIZE_HANDLE: f32 = 8.0;
 
 /// Что тащат: только ключ задачи, остальное доска и так знает.
 #[derive(Clone, Debug)]
@@ -33,10 +41,8 @@ pub enum BoardAction {
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
 ///
-/// Высота передаётся снаружи: внутри горизонтальной прокрутки
-/// `available_height` не ограничена, и колонка без явной высоты растягивается
-/// вместо того, чтобы прокручиваться.
-#[allow(clippy::too_many_arguments)]
+/// `widths` хранит ширину колонок, изменённую пользователем: значение живёт
+/// между кадрами и переживает переключение доски в пределах сеанса.
 pub fn show(
     ui: &mut egui::Ui,
     board: &Board,
@@ -44,16 +50,26 @@ pub fn show(
     images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
-    height: f32,
+    widths: &mut HashMap<String, f32>,
 ) -> Option<BoardAction> {
     let mut action = None;
+    // Колонки не ниже видимой области: так фон доски выглядит цельным.
+    let min_height = ui.available_height();
 
-    egui::ScrollArea::horizontal()
+    egui::ScrollArea::both()
         .auto_shrink([false, false])
+        // Иначе перетаскивание карточки или края колонки прокручивает доску.
+        .drag_to_scroll(false)
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                ui.spacing_mut().item_spacing.x = 0.0;
+
                 for column in &board.columns {
+                    let width = widths
+                        .get(&column.id)
+                        .copied()
+                        .unwrap_or(COLUMN_WIDTH_DEFAULT);
+
                     let in_column: Vec<&Issue> = issues
                         .iter()
                         .filter(|issue| {
@@ -71,16 +87,96 @@ pub fn show(
                         images,
                         organization,
                         selected,
-                        height,
+                        width,
+                        min_height,
                     ) {
                         action = Some(next);
                     }
+
+                    resize_handle(ui, column, width, widths, min_height);
+
+                    ui.add_space(COLUMN_GAP);
                 }
             });
         });
 
     drag_ghost(ui);
     action
+}
+
+/// Зона приёма карточек для одного статуса.
+///
+/// `dnd_drop_zone` из egui здесь не подходит: он закрашивает область фоном
+/// виджета, и пустые колонки выглядят как белые прямоугольники. Поэтому зону
+/// делаем сами — подсветка появляется только пока тащат карточку.
+fn drop_zone(
+    ui: &mut egui::Ui,
+    status_key: &str,
+    filled: bool,
+    contents: impl FnOnce(&mut egui::Ui) -> Option<IssueKey>,
+) -> (Option<IssueKey>, Option<std::sync::Arc<CardDrag>>) {
+    let inner = ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        if !filled {
+            // Пустая зона должна оставаться видимой целью перетаскивания.
+            ui.set_min_height(28.0);
+        }
+        contents(ui)
+    });
+
+    let rect = inner.response.rect;
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("drop_zone", status_key)),
+        Sense::hover(),
+    );
+
+    let dragging = egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx());
+    if dragging && response.contains_pointer() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    (inner.inner, response.dnd_release_payload::<CardDrag>())
+}
+fn resize_handle(
+    ui: &mut egui::Ui,
+    column: &BoardColumn,
+    width: f32,
+    widths: &mut HashMap<String, f32>,
+    height: f32,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(RESIZE_HANDLE, height.max(240.0)), Sense::drag());
+
+    let hot = response.hovered() || response.dragged();
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+
+    if response.dragged() {
+        let entry = widths.entry(column.id.clone()).or_insert(width);
+        let next = clamp_width(*entry + response.drag_delta().x);
+        *entry = next;
+    }
+
+    if hot {
+        let line = Rect::from_min_max(
+            egui::pos2(rect.center().x - 1.0, rect.top() + 8.0),
+            egui::pos2(rect.center().x + 1.0, rect.bottom() - 8.0),
+        );
+        ui.painter()
+            .rect_filled(line, CornerRadius::same(1), ACCENT);
+    }
+}
+
+/// Держит ширину колонки в разумных пределах.
+pub fn clamp_width(width: f32) -> f32 {
+    width.clamp(COLUMN_WIDTH_MIN, COLUMN_WIDTH_MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,16 +187,16 @@ fn column_view(
     images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
-    height: f32,
+    width: f32,
+    min_height: f32,
 ) -> Option<BoardAction> {
-    let height = height.max(240.0);
     let mut action = None;
     // Колонка может объединять несколько статусов: тогда у каждого своя зона
     // перетаскивания, и статус берётся от той зоны, куда отпустили карточку.
     let multiple = column.statuses.len() > 1;
 
     ui.allocate_ui_with_layout(
-        Vec2::new(COLUMN_WIDTH, height),
+        Vec2::new(width, min_height),
         Layout::top_down(Align::Min),
         |ui| {
             Frame::NONE
@@ -108,15 +204,13 @@ fn column_view(
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::same(COLUMN_PADDING as i8))
                 .show(ui, |ui| {
-                    ui.set_width(COLUMN_WIDTH - 2.0 * COLUMN_PADDING);
-                    ui.set_min_height(height - 2.0 * COLUMN_PADDING);
-                    // Ограничение по высоте обязательно: без него список
-                    // карточек растягивает колонку за пределы окна, и
-                    // прокрутка не появляется.
-                    ui.set_max_height(height - 2.0 * COLUMN_PADDING);
+                    ui.set_width(width - 2.0 * COLUMN_PADDING);
+                    // Колонка растёт по содержимому: прокручивается вся доска.
+                    ui.set_min_height(min_height - 2.0 * COLUMN_PADDING);
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(issues.len().to_string())
                                 .font(mono(11.0))
@@ -125,70 +219,49 @@ fn column_view(
                     });
                     ui.add_space(6.0);
 
-                    let body = (height - 2.0 * COLUMN_PADDING - HEADER_HEIGHT).max(120.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("column", &column.id))
-                        .max_height(body)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for status in &column.statuses {
-                                let in_status: Vec<&Issue> = issues
-                                    .iter()
-                                    .copied()
-                                    .filter(|issue| issue.status.key == status.key)
-                                    .collect();
+                    for status in &column.statuses {
+                        let in_status: Vec<&Issue> = issues
+                            .iter()
+                            .copied()
+                            .filter(|issue| issue.status.key == status.key)
+                            .collect();
 
-                                if multiple {
-                                    ui.label(
-                                        RichText::new(&status.display)
-                                            .font(regular(11.0))
-                                            .color(MUTED),
-                                    );
-                                }
+                        if multiple {
+                            ui.label(
+                                RichText::new(&status.display)
+                                    .font(regular(11.0))
+                                    .color(MUTED),
+                            );
+                        }
 
-                                let zone = Frame::NONE
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::same(2));
-
-                                let (response, dropped) =
-                                    ui.dnd_drop_zone::<CardDrag, _>(zone, |ui| {
-                                        // Пустая зона должна оставаться
-                                        // видимой целью для перетаскивания.
-                                        ui.set_min_height(if in_status.is_empty() {
-                                            28.0
-                                        } else {
-                                            0.0
-                                        });
-                                        ui.set_width(ui.available_width());
-
-                                        let mut clicked = None;
-                                        for issue in &in_status {
-                                            let cover = issue.cover.as_ref().and_then(|cover| {
-                                                images.get(&cover.cache_key(organization))
-                                            });
-                                            let is_selected =
-                                                selected.is_some_and(|key| key == &issue.key);
-                                            if card(ui, issue, cover, is_selected) {
-                                                clicked = Some(issue.key.clone());
-                                            }
-                                        }
-                                        clicked
+                        let (clicked, dropped) =
+                            drop_zone(ui, &status.key, !in_status.is_empty(), |ui| {
+                                let mut clicked = None;
+                                for issue in &in_status {
+                                    let cover = issue.cover.as_ref().and_then(|cover| {
+                                        images.get(&cover.cache_key(organization))
                                     });
-
-                                if let Some(payload) = dropped {
-                                    action = Some(BoardAction::Move {
-                                        key: payload.key.clone(),
-                                        status_key: status.key.clone(),
-                                    });
-                                } else if let Some(key) = response.inner {
-                                    action = Some(BoardAction::Select(key));
+                                    let is_selected = selected.is_some_and(|key| key == &issue.key);
+                                    if card(ui, issue, cover, is_selected) {
+                                        clicked = Some(issue.key.clone());
+                                    }
                                 }
+                                clicked
+                            });
 
-                                if multiple {
-                                    ui.add_space(6.0);
-                                }
-                            }
-                        });
+                        if let Some(payload) = dropped {
+                            action = Some(BoardAction::Move {
+                                key: payload.key.clone(),
+                                status_key: status.key.clone(),
+                            });
+                        } else if let Some(key) = clicked {
+                            action = Some(BoardAction::Select(key));
+                        }
+
+                        if multiple {
+                            ui.add_space(6.0);
+                        }
+                    }
                 });
         },
     );
@@ -212,6 +285,9 @@ fn card(
         .inner_margin(Margin::same(0));
 
     let inner = frame.show(ui, |ui| {
+        // Карточка занимает всю ширину колонки, текст переносится по ней.
+        ui.set_width(ui.available_width());
+
         if let Some(texture) = cover {
             let width = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, COVER_HEIGHT), Sense::hover());
@@ -320,4 +396,16 @@ fn drag_ghost(ui: &egui::Ui) {
         mono(12.0),
         TEXT,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_is_clamped_to_readable_range() {
+        assert_eq!(clamp_width(100.0), COLUMN_WIDTH_MIN);
+        assert_eq!(clamp_width(400.0), 400.0);
+        assert_eq!(clamp_width(2000.0), COLUMN_WIDTH_MAX);
+    }
 }

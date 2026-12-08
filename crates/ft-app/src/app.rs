@@ -25,6 +25,8 @@ pub struct FastTrackerApp {
     /// Текстуры обложек: принадлежат отрисовке, поэтому живут здесь, а не в
     /// модели.
     images: HashMap<String, egui::TextureHandle>,
+    /// Ширина колонок, изменённая пользователем.
+    widths: HashMap<String, f32>,
     new_org_id: String,
     new_org_title: String,
 }
@@ -39,6 +41,7 @@ impl FastTrackerApp {
             config_path,
             worker: None,
             images: HashMap::new(),
+            widths: HashMap::new(),
             new_org_id: String::new(),
             new_org_title: String::new(),
         };
@@ -251,7 +254,6 @@ impl FastTrackerApp {
         };
 
         let organization = self.model.organization().unwrap_or_default().to_owned();
-        let height = ui.available_height();
         let action = board_view::show(
             ui,
             &board,
@@ -259,7 +261,7 @@ impl FastTrackerApp {
             &self.images,
             &organization,
             self.model.selected.as_ref(),
-            height,
+            &mut self.widths,
         );
 
         match action {
