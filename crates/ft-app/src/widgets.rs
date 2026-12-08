@@ -4,7 +4,184 @@ use eframe::egui::{self, Align2, Color32, FontId, Sense, Vec2};
 
 use ft_core::User;
 
-use crate::theme::{ACCENT, BG, MUTED, PANEL};
+use crate::theme::{
+    ACCENT, ACCENT_HOVER, BG, BORDER, DANGER, DANGER_BG, GHOST, MUTED, PANEL, TEXT,
+};
+
+/// Заголовок приложения на экране входа.
+pub fn brand(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), ACCENT);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "FT",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new("FastTracker")
+                    .font(egui::FontId::proportional(20.0))
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.label(
+                egui::RichText::new("Клиент Яндекс Трекера")
+                    .font(egui::FontId::proportional(12.0))
+                    .color(MUTED),
+            );
+        });
+    });
+}
+
+/// Основное действие: залитая кнопка во всю ширину.
+///
+/// Недоступная кнопка становится серой: полупрозрачный синий с белым текстом
+/// читается плохо и не показывает, что нажимать пока нельзя.
+pub fn primary_button(ui: &mut egui::Ui, text: &str) -> bool {
+    let width = ui.available_width();
+    let enabled = ui.is_enabled();
+    let (fill, hover, color) = if enabled {
+        (ACCENT, ACCENT_HOVER, Color32::WHITE)
+    } else {
+        (GHOST, GHOST, MUTED)
+    };
+
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        for (state, background) in [
+            (&mut widgets.inactive, fill),
+            (&mut widgets.hovered, hover),
+            (&mut widgets.active, hover),
+        ] {
+            state.weak_bg_fill = background;
+            state.bg_stroke = egui::Stroke::NONE;
+            state.corner_radius = egui::CornerRadius::same(8);
+        }
+
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .font(egui::FontId::proportional(14.0))
+                    .color(color),
+            )
+            .min_size(Vec2::new(width, 40.0)),
+        )
+        .clicked()
+    })
+    .inner
+}
+
+/// Второстепенное действие: светлая кнопка с рамкой.
+pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
+    let width = ui.available_width();
+    let button = egui::Button::new(
+        egui::RichText::new(text)
+            .font(egui::FontId::proportional(13.0))
+            .color(TEXT),
+    )
+    .fill(GHOST)
+    .stroke(egui::Stroke::new(1.0, BORDER))
+    .corner_radius(egui::CornerRadius::same(8))
+    .min_size(Vec2::new(width, 34.0));
+
+    ui.add(button).clicked()
+}
+
+/// Подпись над полем ввода.
+pub fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(egui::FontId::proportional(12.0))
+            .color(MUTED),
+    );
+}
+
+/// Поле ввода во всю ширину карточки.
+pub fn field(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .desired_width(ui.available_width())
+            .password(password)
+            .hint_text(hint)
+            .font(egui::FontId::proportional(13.0))
+            .margin(egui::Margin::symmetric(10, 8)),
+    )
+}
+
+/// Разделитель с подписью посередине: «──── или ────».
+pub fn divider(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    let height = 18.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let line = egui::Stroke::new(1.0, BORDER);
+    let center = rect.center();
+
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.5), MUTED);
+    let width = galley.size().x + 16.0;
+
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), center.y),
+            egui::pos2(center.x - width / 2.0, center.y),
+        ],
+        line,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(center.x + width / 2.0, center.y),
+            egui::pos2(rect.right(), center.y),
+        ],
+        line,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            center.x - galley.size().x / 2.0,
+            center.y - galley.size().y / 2.0,
+        ),
+        galley,
+        MUTED,
+    );
+    ui.add_space(6.0);
+}
+
+/// Плашка с сообщением: ошибка или пояснение.
+pub fn notice(ui: &mut egui::Ui, text: &str, danger: bool) {
+    let (fill, color) = if danger {
+        (DANGER_BG, DANGER)
+    } else {
+        (GHOST, MUTED)
+    };
+
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(text)
+                    .font(egui::FontId::proportional(12.0))
+                    .color(color),
+            );
+        });
+}
+
+/// Мелкая подпись внизу карточки.
+pub fn footnote(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(egui::FontId::proportional(11.0))
+            .color(MUTED),
+    );
+}
 
 /// Устойчивый цвет по имени: один и тот же человек всегда одного цвета.
 fn color_for(name: &str) -> Color32 {
