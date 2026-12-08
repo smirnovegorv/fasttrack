@@ -22,6 +22,13 @@ pub const TOKEN_ENV: &str = "FASTTRACKER_TOKEN";
 /// Переменная окружения с идентификатором OAuth-приложения.
 pub const OAUTH_CLIENT_ENV: &str = "FASTTRACKER_OAUTH_CLIENT_ID";
 
+/// Переменная окружения с адресом возврата браузера.
+pub const OAUTH_REDIRECT_ENV: &str = "FASTTRACKER_OAUTH_REDIRECT";
+
+/// Адрес возврата по умолчанию: его же показывает экран входа, чтобы можно
+/// было сверить с настройками OAuth-приложения.
+pub const DEFAULT_REDIRECT: &str = "http://127.0.0.1:21332/callback";
+
 /// Организация, которую пользователь добавил вручную.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedOrganization {
@@ -69,10 +76,13 @@ pub struct Config {
     pub write_queues: Vec<String>,
     /// Идентификатор OAuth-приложения Яндекса для входа через браузер.
     ///
-    /// Выдаётся при регистрации приложения на `oauth.yandex.ru`; адрес
-    /// возврата — `http://127.0.0.1:21332/callback`.
+    /// Выдаётся при регистрации приложения на `oauth.yandex.ru`.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// Адрес возврата браузера: должен совпадать с тем, что указан при
+    /// регистрации OAuth-приложения.
+    #[serde(default)]
+    pub oauth_redirect: Option<String>,
 }
 
 impl Config {
@@ -85,6 +95,23 @@ impl Config {
 
         from_env.or_else(|| {
             self.oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    /// Адрес возврата: переменная окружения важнее настроек, иначе — адрес
+    /// по умолчанию с первым из портов CLI Трекера.
+    pub fn oauth_redirect(&self) -> Option<String> {
+        let value = std::env::var(OAUTH_REDIRECT_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
+        value.or_else(|| {
+            self.oauth_redirect
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())

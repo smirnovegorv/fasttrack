@@ -104,7 +104,7 @@ fn browser_login_exchanges_code_for_token() {
     // Порт 0 — любой свободный.
     let access = auth::login_via_browser(
         &client,
-        &[0],
+        Some("http://127.0.0.1:0/callback"),
         Duration::from_secs(5),
         &cancelled,
         answer_as_browser,
@@ -124,7 +124,7 @@ fn login_url_carries_pkce_and_state() {
     let captured = Arc::clone(&seen);
     let _ = auth::login_via_browser(
         &client,
-        &[0],
+        Some("http://127.0.0.1:0/callback"),
         Duration::from_millis(300),
         &cancelled,
         move |url| {
@@ -158,8 +158,14 @@ fn cancelled_login_stops_waiting() {
     });
 
     let started = std::time::Instant::now();
-    let error = auth::login_via_browser(&client, &[0], Duration::from_secs(30), &cancelled, |_| {})
-        .expect_err("вход отменён");
+    let error = auth::login_via_browser(
+        &client,
+        Some("http://127.0.0.1:0/callback"),
+        Duration::from_secs(30),
+        &cancelled,
+        |_| {},
+    )
+    .expect_err("вход отменён");
 
     assert!(
         matches!(error, auth::AuthError::Cancelled),
@@ -178,7 +184,7 @@ fn denied_login_reports_reason() {
 
     let error = auth::login_via_browser(
         &client,
-        &[0],
+        Some("http://127.0.0.1:0/callback"),
         Duration::from_secs(5),
         &cancelled,
         |url| {

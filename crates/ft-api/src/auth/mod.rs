@@ -68,12 +68,15 @@ pub fn random_state() -> String {
 /// освободить порт.
 pub fn login_via_browser<T: crate::transport::HttpTransport>(
     client: &OauthClient<T>,
-    ports: &[u16],
+    redirect: Option<&str>,
     timeout: std::time::Duration,
     cancelled: &std::sync::atomic::AtomicBool,
     open: impl FnOnce(&str),
 ) -> Result<AccessToken, AuthError> {
-    let server = LoopbackServer::bind(ports)?;
+    let server = match redirect {
+        Some(redirect) => LoopbackServer::bind_to(redirect)?,
+        None => LoopbackServer::bind(&DEFAULT_PORTS)?,
+    };
     let redirect_uri = server.redirect_uri().to_owned();
     let pkce = PkceCode::generate();
     let state = random_state();

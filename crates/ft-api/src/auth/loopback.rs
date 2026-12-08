@@ -46,16 +46,16 @@ pub enum Verdict {
 }
 
 /// Разбирает первую строку HTTP-запроса.
+///
+/// Путь принимается любой: адрес возврата задаётся при регистрации
+/// OAuth-приложения и может быть не `/callback`.
 pub fn parse_callback(request_line: &str) -> Result<Callback, AuthError> {
     let target = request_line
         .split_whitespace()
         .nth(1)
         .ok_or_else(|| AuthError::BadCallback(request_line.to_owned()))?;
 
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if path != CALLBACK_PATH {
-        return Err(AuthError::BadCallback(format!("неожиданный путь: {path}")));
-    }
+    let (_path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let mut code = None;
     let mut state = None;
@@ -137,6 +137,42 @@ impl LoopbackServer {
         } else {
             last_error
         }))
+    }
+
+    /// Занять порт из готового адреса возврата.
+    ///
+    /// Адрес задаётся при регистрации OAuth-приложения, поэтому приложение
+    /// подстраивается под него: из адреса берутся порт и путь.
+    pub fn bind_to(redirect_uri: &str) -> Result<Self, AuthError> {
+        let parsed = url::Url::parse(redirect_uri)
+            .map_err(|error| AuthError::Bind(format!("адрес возврата не разобран: {error}")))?;
+
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| AuthError::Bind("в адресе возврата нет порта".to_owned()))?;
+
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|error| AuthError::Bind(format!("порт {port}: {error}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| AuthError::Bind(error.to_string()))?;
+
+        // Порт 0 означает «любой свободный»: тогда в адресе возврата нужно
+        // указать настоящий, иначе браузер не вернётся.
+        let actual = listener
+            .local_addr()
+            .map_err(|error| AuthError::Bind(error.to_string()))?
+            .port();
+        let redirect_uri = if actual == port {
+            redirect_uri.to_owned()
+        } else {
+            redirect_uri.replacen(&format!(":{port}"), &format!(":{actual}"), 1)
+        };
+
+        Ok(Self {
+            listener,
+            redirect_uri,
+        })
     }
 
     /// Адрес, который нужно передать в OAuth-приложение.
@@ -271,10 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unexpected_path() {
-        let error =
-            parse_callback("GET /another?code=abc HTTP/1.1").expect_err("должна быть ошибка");
-        assert!(matches!(error, AuthError::BadCallback(_)));
+    fn accepts_any_callback_path() {
+        // Путь задаётся при регистрации OAuth-приложения и бывает разным.
+        let callback =
+            parse_callback("GET /oauth/done?code=abc&state=xyz HTTP/1.1").expect("ответ принят");
+        assert_eq!(
+            callback,
+            Callback::Code {
+                code: "abc".to_owned(),
+                state: Some("xyz".to_owned())
+            }
+        );
     }
 
     #[test]

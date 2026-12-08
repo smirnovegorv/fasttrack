@@ -639,6 +639,26 @@ impl FastTrackerApp {
 
         let typed = self.client_id_draft.trim().to_owned();
         let ready = saved_client.is_some() || !typed.is_empty();
+
+        // Адрес возврата виден целиком: его сверяют с настройками приложения.
+        let redirect = self
+            .model
+            .config()
+            .oauth_redirect()
+            .unwrap_or_else(|| config::DEFAULT_REDIRECT.to_owned());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Адрес возврата:")
+                    .font(regular(11.5))
+                    .color(MUTED),
+            );
+            ui.label(RichText::new(&redirect).font(mono(11.5)).color(TEXT));
+            if ui.small_button("Скопировать").clicked() {
+                ui.ctx().copy_text(redirect.clone());
+            }
+        });
+        ui.add_space(10.0);
+
         if ui
             .add_enabled(ready, egui::Button::new("Войти через Яндекс"))
             .clicked()
@@ -649,7 +669,14 @@ impl FastTrackerApp {
                 self.persist();
             }
             self.login_error = None;
-            self.login = Some(LoginFlow::start(client_id));
+            // Адрес открывает egui: он передаёт его системе целиком, не
+            // разбирая `&` как разделитель команд, — через `cmd start`
+            // параметры запроса терялись.
+            let context = ui.ctx().clone();
+            let redirect = self.model.config().oauth_redirect();
+            self.login = Some(LoginFlow::start(client_id, redirect, move |url: &str| {
+                context.open_url(egui::OpenUrl::new_tab(url.to_owned()));
+            }));
         }
 
         ui.add_space(20.0);

@@ -23,23 +23,25 @@ pub struct LoginFlow {
 }
 
 impl LoginFlow {
-    /// Начинает вход и сразу возвращает управление. Браузер откроется сам.
-    pub fn start(client_id: String) -> Self {
+    /// Начинает вход и сразу возвращает управление.
+    ///
+    /// `open` открывает адрес страницы согласия: приложение передаёт сюда
+    /// системный браузер, тест — пустую заглушку.
+    pub fn start(
+        client_id: String,
+        redirect: Option<String>,
+        open: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
 
         std::thread::spawn(move || {
             let client = OauthClient::new(UreqTransport::new(), OauthConfig::yandex(client_id));
-            let outcome = auth::login_via_browser(
-                &client,
-                &auth::DEFAULT_PORTS,
-                LOGIN_TIMEOUT,
-                &flag,
-                open_browser,
-            )
-            .map(|access| access.token)
-            .map_err(|error| error.to_string());
+            let outcome =
+                auth::login_via_browser(&client, redirect.as_deref(), LOGIN_TIMEOUT, &flag, open)
+                    .map(|access| access.token)
+                    .map_err(|error| error.to_string());
 
             let _ = sender.send(outcome);
         });
@@ -61,30 +63,13 @@ impl LoginFlow {
     }
 }
 
-/// Открывает адрес в браузере по умолчанию.
-fn open_browser(url: &str) {
-    #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
-
-    #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg(url).spawn();
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
-
-    // Если браузер не открылся, вход всё равно ждёт: адрес показывается в окне.
-    let _ = spawned;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn cancel_stops_the_flow() {
-        let flow = LoginFlow::start("test-client".to_owned());
+        let flow = LoginFlow::start("test-client".to_owned(), None, |_| {});
         flow.cancel();
 
         // Отмена не должна ждать таймаут: поток замечает флаг за доли секунды.
