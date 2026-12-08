@@ -267,6 +267,14 @@ impl FastTrackerApp {
                 let effects = self.model.set_deadline(&text);
                 self.apply(effects);
             }
+            Some(PanelAction::OpenIssue(key)) => {
+                let effects = self.model.open_issue(key);
+                self.apply(effects);
+            }
+            Some(PanelAction::RemoveLink(link_id)) => {
+                let effects = self.model.remove_link(link_id);
+                self.apply(effects);
+            }
             None => {}
         }
     }
@@ -400,6 +408,17 @@ impl FastTrackerApp {
                         (None, Status::Failed(message)) => format!("Ошибка: {message}"),
                     };
                     ui.label(RichText::new(text).font(regular(11.5)).color(MUTED));
+
+                    if self.model.has_more
+                        && ui
+                            .add(egui::Button::new(
+                                RichText::new("Показать ещё").font(regular(11.5)),
+                            ))
+                            .clicked()
+                    {
+                        let effects = self.model.load_more();
+                        self.apply(effects);
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let writes = match self.model.config().write_queues.as_slice() {

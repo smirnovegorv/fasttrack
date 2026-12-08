@@ -16,7 +16,7 @@ use ft_api::{
     Credentials, IssuePatch, IssueQuery, NewIssue, Token, TrackerClient, TrackerWriter,
     UreqTransport, WriteAccess,
 };
-use ft_core::{Attachment, Board, Comment, Issue, IssueKey};
+use ft_core::{Attachment, Board, Comment, Issue, IssueKey, Link};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
 
 use crate::config::SavedOrganization;
@@ -57,6 +57,15 @@ pub enum Command {
         board_id: u64,
         name: String,
         query: String,
+    },
+    /// Догрузить следующую страницу задач доски.
+    LoadMore {
+        page: u32,
+    },
+    /// Удалить связь задачи.
+    RemoveLink {
+        key: IssueKey,
+        link_id: String,
     },
     /// Открыть задачу: кеш сразу, проверка изменений следом.
     LoadIssue {
@@ -113,6 +122,18 @@ pub enum Event {
     Board {
         board: Board,
         issues: Vec<Issue>,
+        /// Есть ли ещё задачи за пределами загруженной страницы.
+        has_more: bool,
+    },
+    /// Догруженная страница задач.
+    BoardPage {
+        issues: Vec<Issue>,
+        has_more: bool,
+    },
+    /// Связи задачи с другими задачами.
+    Links {
+        key: IssueKey,
+        links: Vec<Link>,
     },
     /// Доска обновилась сама: меняются только задачи, колонки остаются.
     BoardRefreshed {
@@ -230,8 +251,8 @@ fn run(
     // уникальны только внутри организации.
     let mut issues = IssueCache::new(CACHE_CAPACITY);
 
-    // Последняя показанная доска: по ней идёт фоновое обновление.
-    let mut last_board: Option<(u64, String, String)> = None;
+    // Последняя показанная доска: по ней идёт догрузка и фоновое обновление.
+    let mut last_board: Option<BoardSpec> = None;
 
     loop {
         let command = match commands.recv_timeout(REFRESH_INTERVAL) {
@@ -298,7 +319,11 @@ fn run(
                     continue;
                 };
 
-                last_board = Some((board_id, name.clone(), query.clone()));
+                last_board = Some(BoardSpec {
+                    id: board_id,
+                    query: query.clone(),
+                    pages: 1,
+                });
 
                 let search = IssueQuery::new(query)
                     .per_page(PAGE_SIZE)
@@ -323,7 +348,17 @@ fn run(
                         // Запрос можно написать как угодно, но доска не должна
                         // показывать задачи, которых на ней нет.
                         let issues = board.keep_members(issues);
-                        emit(&events, &ctx, Event::Board { board, issues });
+                        // Полная страница означает, что дальше может быть ещё.
+                        let has_more = issues.len() as u32 == PAGE_SIZE;
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::Board {
+                                board,
+                                issues,
+                                has_more,
+                            },
+                        );
                     }
                     (Some(Err(error)), _) | (_, Some(Err(error))) => {
                         emit(&events, &ctx, Event::Failed(describe(&error)));
@@ -383,13 +418,15 @@ fn run(
                     },
                 );
 
-                // Комментарии и вложения независимы: грузим одновременно.
-                let (comments, attachments) = std::thread::scope(|scope| {
+                // Комментарии, вложения и связи независимы: грузим одновременно.
+                let (comments, attachments, links) = std::thread::scope(|scope| {
                     let comments = scope.spawn(|| client.comments(&key));
                     let attachments = scope.spawn(|| client.attachments(&key));
+                    let links = scope.spawn(|| client.links(&key));
                     (
                         comments.join().unwrap_or_else(|_| Ok(Vec::new())),
                         attachments.join().unwrap_or_else(|_| Ok(Vec::new())),
+                        links.join().unwrap_or_else(|_| Ok(Vec::new())),
                     )
                 });
                 let comments = comments.unwrap_or_default();
@@ -398,6 +435,14 @@ fn run(
                 issues.put(
                     key.clone(),
                     CachedIssue::full(issue, comments.clone(), attachments.clone()),
+                );
+                emit(
+                    &events,
+                    &ctx,
+                    Event::Links {
+                        key: key.clone(),
+                        links: links.unwrap_or_default(),
+                    },
                 );
                 emit(
                     &events,
@@ -510,6 +555,52 @@ fn run(
                         remember_issue(&mut issues, &issue);
                         emit(&events, &ctx, Event::IssueCreated(Box::new(issue)));
                     }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::LoadMore { page } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+                let Some(spec) = last_board.clone() else {
+                    continue;
+                };
+
+                let search = IssueQuery::new(spec.query.clone())
+                    .per_page(PAGE_SIZE)
+                    .page(page)
+                    .fields(BOARD_FIELDS)
+                    .expand(["sfDecoration"]);
+
+                match client.search(&search) {
+                    Ok(issues) => {
+                        let issues: Vec<Issue> = issues
+                            .into_iter()
+                            .filter(|issue| issue.is_on_board(spec.id))
+                            .collect();
+                        let has_more = issues.len() as u32 == PAGE_SIZE;
+
+                        if let Some(current) = last_board.as_mut() {
+                            current.pages = current.pages.max(page);
+                        }
+                        emit(&events, &ctx, Event::BoardPage { issues, has_more });
+                    }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::RemoveLink { key, link_id } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match writer.remove_link(&key, &link_id) {
+                    Ok(()) => match client.links(&key) {
+                        Ok(links) => emit(&events, &ctx, Event::Links { key, links }),
+                        Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                    },
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }
@@ -641,32 +732,52 @@ fn run(
     }
 }
 
+/// Что загружено на доске: по этим данным идёт догрузка и обновление.
+#[derive(Clone, Debug)]
+struct BoardSpec {
+    id: u64,
+    query: String,
+    /// Сколько страниц уже загружено.
+    pages: u32,
+}
+
 /// Фоновое обновление доски: перезапрашиваются только задачи, колонки уже
-/// загружены и меняются редко.
+/// загружены и меняются редко. Обновляем все загруженные страницы, иначе
+/// дальние карточки остались бы со старыми данными.
 ///
 /// Ошибки намеренно не показываются: фоновое обновление не должно перебивать
 /// сообщение о том, что пользователь сделал сам.
 fn refresh_board(
     client: &TrackerClient<UreqTransport>,
-    (board_id, _, query): &(u64, String, String),
+    spec: &BoardSpec,
     events: &Sender<Event>,
     ctx: &egui::Context,
 ) {
-    let search = IssueQuery::new(query.clone())
-        .per_page(PAGE_SIZE)
-        .fields(BOARD_FIELDS)
-        .expand(["sfDecoration"]);
+    let mut collected = Vec::new();
 
-    match client.search(&search) {
-        Ok(issues) => {
-            let issues = issues
-                .into_iter()
-                .filter(|issue| issue.is_on_board(*board_id))
-                .collect();
-            emit(events, ctx, Event::BoardRefreshed { issues });
+    for page in 1..=spec.pages {
+        let search = IssueQuery::new(spec.query.clone())
+            .per_page(PAGE_SIZE)
+            .page(page)
+            .fields(BOARD_FIELDS)
+            .expand(["sfDecoration"]);
+
+        match client.search(&search) {
+            Ok(issues) => {
+                collected.extend(
+                    issues
+                        .into_iter()
+                        .filter(|issue| issue.is_on_board(spec.id)),
+                );
+            }
+            Err(error) => {
+                eprintln!("обновление доски: {error}");
+                return;
+            }
         }
-        Err(error) => eprintln!("обновление доски: {error}"),
     }
+
+    emit(events, ctx, Event::BoardRefreshed { issues: collected });
 }
 
 /// Выполняет переход, подставляя резолюцию, если Трекер её требует.

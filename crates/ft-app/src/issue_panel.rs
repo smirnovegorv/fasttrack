@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, TextEdit,
 };
+use ft_core::IssueKey;
 
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
@@ -27,6 +28,10 @@ pub enum PanelAction {
     SetIssueType(String),
     /// Пустая строка снимает срок.
     SetDeadline(String),
+    /// Открыть связанную задачу.
+    OpenIssue(IssueKey),
+    /// Удалить связь.
+    RemoveLink(String),
 }
 
 pub fn show(
@@ -131,6 +136,10 @@ pub fn show(
                     }
                     ui.add_space(16.0);
                     attachments(ui, open);
+                    ui.add_space(16.0);
+                    if let Some(next) = links_section(ui, open) {
+                        action = Some(next);
+                    }
                     ui.add_space(16.0);
                     if let Some(next) = comments(ui, open) {
                         action = Some(next);
@@ -525,6 +534,79 @@ fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
             action = Some(PanelAction::SubmitComment);
         }
     });
+
+    action
+}
+
+/// Связи задачи: тип, вторая задача, удаление.
+fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
+    let Some(links) = open.links.clone() else {
+        loading(ui, "Связи");
+        return None;
+    };
+
+    if links.is_empty() {
+        return None;
+    }
+
+    let mut action = None;
+
+    ui.label(
+        RichText::new(format!("Связи · {}", links.len()))
+            .font(bold(13.0))
+            .color(MUTED),
+    );
+    ui.add_space(6.0);
+
+    for link in links {
+        Frame::NONE
+            .fill(PANEL)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, BORDER))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&link.label).font(regular(11.5)).color(MUTED));
+
+                    let target = ui.add(
+                        egui::Label::new(
+                            RichText::new(link.target_key.as_str())
+                                .font(mono(11.5))
+                                .color(ACCENT),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if target.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if target.clicked() {
+                        action = Some(PanelAction::OpenIssue(link.target_key.clone()));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").font(regular(14.0)))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Удалить связь")
+                            .clicked()
+                        {
+                            action = Some(PanelAction::RemoveLink(link.id.clone()));
+                        }
+                    });
+                });
+
+                if !link.target_summary.is_empty() {
+                    ui.label(
+                        RichText::new(&link.target_summary)
+                            .font(regular(12.0))
+                            .color(TEXT),
+                    );
+                }
+            });
+        ui.add_space(6.0);
+    }
 
     action
 }

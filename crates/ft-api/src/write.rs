@@ -164,6 +164,20 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
         Ok(())
     }
 
+    /// Удалить связь задачи с другой задачей.
+    pub fn remove_link(&self, key: &IssueKey, link_id: &str) -> Result<(), ApiError> {
+        self.ensure_allowed(key.queue())?;
+
+        self.client.send(
+            Method::Delete,
+            &format!("/issues/{key}/links/{link_id}"),
+            &[],
+            None,
+            RequestClass::General,
+        )?;
+        Ok(())
+    }
+
     /// Добавить комментарий и вернуть его в том виде, в каком его отдал Трекер.
     pub fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, ApiError> {
         self.ensure_allowed(key.queue())?;

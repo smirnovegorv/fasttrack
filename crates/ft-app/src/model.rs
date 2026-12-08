@@ -6,7 +6,7 @@
 //! и без сети.
 
 use ft_api::IssuePatch;
-use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, User};
+use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
 
 use crate::config::{Config, SavedOrganization};
 use crate::worker::{Command, Event};
@@ -41,6 +41,8 @@ pub struct OpenIssue {
     pub validating: bool,
     pub comments: Option<Vec<Comment>>,
     pub attachments: Option<Vec<Attachment>>,
+    /// Связи с другими задачами.
+    pub links: Option<Vec<Link>>,
     pub title_editing: bool,
     pub title_draft: String,
     pub description_editing: bool,
@@ -69,6 +71,7 @@ impl OpenIssue {
             validating: true,
             comments: None,
             attachments: None,
+            links: None,
             title_editing: false,
             title_draft: String::new(),
             description_editing: false,
@@ -121,6 +124,10 @@ pub struct BoardModel {
     pub selected: Option<IssueKey>,
     pub open: Option<OpenIssue>,
     pub query: String,
+    /// Номер последней загруженной страницы задач доски.
+    pub page: u32,
+    /// Есть ли ещё задачи за пределами загруженных страниц.
+    pub has_more: bool,
     /// Форма создания задачи.
     pub form: NewIssueForm,
     /// Справочники для полей задачи.
@@ -146,6 +153,8 @@ impl BoardModel {
             selected: None,
             open: None,
             query: String::new(),
+            page: 0,
+            has_more: false,
             form: NewIssueForm::default(),
             dictionaries: Dictionaries::default(),
             notice: None,
@@ -210,11 +219,17 @@ impl BoardModel {
                 self.boards = boards;
                 self.pick_board()
             }
-            Event::Board { board, issues } => {
+            Event::Board {
+                board,
+                issues,
+                has_more,
+            } => {
                 let changed = self.board.as_ref().map(|known| known.id) != Some(board.id);
                 self.board = Some(board);
                 self.issues = issues;
                 self.status = Status::Ready;
+                self.page = 1;
+                self.has_more = has_more;
 
                 // При переходе на другую доску открытая задача к ней не
                 // относится. При перезагрузке той же доски панель остаётся.
@@ -228,6 +243,24 @@ impl BoardModel {
                     keys: self.issues.iter().map(|issue| issue.key.clone()).collect(),
                 }));
                 effects
+            }
+            Event::BoardPage { issues, has_more } => {
+                // Догруженные задачи добавляем в конец, повторы пропускаем:
+                // за время загрузки доска могла обновиться.
+                for issue in issues {
+                    if !self.issues.iter().any(|known| known.key == issue.key) {
+                        self.issues.push(issue);
+                    }
+                }
+                self.page += 1;
+                self.has_more = has_more;
+                self.cover_effects()
+            }
+            Event::Links { key, links } => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    open.links = Some(links);
+                }
+                Vec::new()
             }
             Event::BoardRefreshed { issues } => {
                 // Колонки, открытая задача и прокрутка не трогаются.
@@ -667,6 +700,40 @@ impl BoardModel {
         vec![Effect::Worker(Command::SetDescription { key, description })]
     }
 
+    /// Догружает следующую страницу задач доски.
+    pub fn load_more(&mut self) -> Vec<Effect> {
+        if !self.has_more {
+            return Vec::new();
+        }
+
+        self.status = Status::Loading;
+        vec![Effect::Worker(Command::LoadMore {
+            page: self.page + 1,
+        })]
+    }
+
+    /// Удаляет связь задачи с другой задачей.
+    pub fn remove_link(&mut self, link_id: String) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        let key = open.key.clone();
+        let queue = open
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
+
+        if let Some(queue) = &queue {
+            if !self.allows_queue(queue) {
+                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
+                return Vec::new();
+            }
+        }
+
+        vec![Effect::Worker(Command::RemoveLink { key, link_id })]
+    }
+
     /// Ставит исполнителя или снимает его.
     pub fn set_assignee(&mut self, login: Option<String>) -> Vec<Effect> {
         let patch = match login {
@@ -864,6 +931,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: Vec::new(),
+            has_more: false,
         });
 
         let effects = model.on_event(Event::Boards(vec![board(5, "Генератор")]));
@@ -889,6 +957,7 @@ mod tests {
         let effects = model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-2"), with_cover],
+            has_more: false,
         });
 
         let covers = effects
@@ -904,6 +973,7 @@ mod tests {
         let again = model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-2")],
+            has_more: false,
         });
         assert!(!again
             .iter()
@@ -916,6 +986,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1"), issue("A-2")],
+            has_more: false,
         });
         model.open_issue(key("A-2"));
         model.on_event(Event::IssueOpened {
@@ -941,12 +1012,14 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
 
         model.on_event(Event::Board {
             board: board(8, "Восемь"),
             issues: Vec::new(),
+            has_more: false,
         });
 
         assert!(model.open.is_none());
@@ -959,6 +1032,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
 
         let effects = model.open_issue(key("A-1"));
@@ -983,6 +1057,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
 
@@ -1002,6 +1077,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
 
@@ -1026,6 +1102,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
 
@@ -1045,6 +1122,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
@@ -1064,6 +1142,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
 
@@ -1094,6 +1173,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
@@ -1131,6 +1211,7 @@ mod tests {
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: Vec::new(),
+            has_more: false,
         });
         model.query = "Boards: 5 AND Assignee: me()".to_owned();
 
@@ -1176,6 +1257,7 @@ mod tests {
         model.on_event(Event::Board {
             board,
             issues: vec![task],
+            has_more: false,
         });
         model
     }
@@ -1300,6 +1382,7 @@ mod tests {
                 use_ranking: false,
             },
             issues: vec![task],
+            has_more: false,
         });
 
         // Вторая зона той же колонки — другой статус.
@@ -1367,6 +1450,7 @@ mod write_tests {
         model.on_event(Event::Board {
             board: board(),
             issues: vec![issue("A-1")],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
@@ -1601,6 +1685,7 @@ mod field_tests {
                 use_ranking: false,
             },
             issues: vec![issue()],
+            has_more: false,
         });
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
@@ -1701,5 +1786,180 @@ mod field_tests {
         assert!(model.dictionaries.loaded);
         assert_eq!(model.dictionaries.users.len(), 1);
         assert_eq!(model.dictionaries.priorities.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use ft_core::{EntityRef, Link, LinkDirection};
+
+    fn key(text: &str) -> IssueKey {
+        IssueKey::parse(text).expect("ключ корректен")
+    }
+
+    fn issue(text: &str) -> Issue {
+        Issue {
+            key: key(text),
+            summary: format!("Задача {text}"),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: Some(EntityRef::new("1", "ARCHGAN", "Генератор")),
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            cover: None,
+        }
+    }
+
+    fn board() -> Board {
+        Board {
+            id: 5,
+            name: "Пять".to_owned(),
+            columns: Vec::new(),
+            use_ranking: false,
+        }
+    }
+
+    fn ready() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.write_queues = vec!["ARCHGAN".to_owned()];
+
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: board(),
+            issues: vec![issue("A-1")],
+            has_more: true,
+        });
+        model
+    }
+
+    #[test]
+    fn first_page_knows_there_is_more() {
+        let model = ready();
+        assert_eq!(model.page, 1);
+        assert!(model.has_more);
+    }
+
+    #[test]
+    fn load_more_asks_for_next_page() {
+        let mut model = ready();
+        let effects = model.load_more();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::LoadMore { page: 2 })]
+        ));
+    }
+
+    #[test]
+    fn loaded_page_is_appended_without_duplicates() {
+        let mut model = ready();
+        model.on_event(Event::BoardPage {
+            issues: vec![issue("A-1"), issue("A-2")],
+            has_more: false,
+        });
+
+        assert_eq!(model.issues.len(), 2, "повтор не добавился");
+        assert_eq!(model.page, 2);
+        assert!(!model.has_more);
+    }
+
+    #[test]
+    fn last_page_stops_the_button() {
+        let mut model = ready();
+        model.on_event(Event::BoardPage {
+            issues: vec![issue("A-2")],
+            has_more: false,
+        });
+
+        assert!(model.load_more().is_empty(), "догружать больше нечего");
+    }
+
+    #[test]
+    fn refresh_after_paging_keeps_all_issues() {
+        let mut model = ready();
+        model.on_event(Event::BoardPage {
+            issues: vec![issue("A-2")],
+            has_more: false,
+        });
+
+        model.on_event(Event::BoardRefreshed {
+            issues: vec![issue("A-1"), issue("A-2")],
+        });
+
+        assert_eq!(model.issues.len(), 2);
+    }
+
+    #[test]
+    fn links_fill_the_panel() {
+        let mut model = ready();
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+
+        model.on_event(Event::Links {
+            key: key("A-1"),
+            links: vec![Link {
+                id: "7".to_owned(),
+                direction: LinkDirection::Outward,
+                link_type: "relates".to_owned(),
+                label: "Связана с".to_owned(),
+                target_key: key("A-2"),
+                target_summary: "Вторая задача".to_owned(),
+            }],
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(open.links.as_ref().map(Vec::len), Some(1));
+        assert_eq!(open.links.as_ref().expect("связи")[0].label, "Связана с");
+    }
+
+    #[test]
+    fn removing_link_emits_command() {
+        let mut model = ready();
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+
+        let effects = model.remove_link("7".to_owned());
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::RemoveLink { link_id, .. })] if link_id == "7"
+        ));
+    }
+
+    #[test]
+    fn link_removal_requires_permission() {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: board(),
+            issues: vec![issue("A-1")],
+            has_more: false,
+        });
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+
+        assert!(model.remove_link("7".to_owned()).is_empty());
+        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
     }
 }
