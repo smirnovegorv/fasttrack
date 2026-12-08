@@ -8,8 +8,9 @@
 //! версия — задачу могут править другие люди.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ft_api::{
     Credentials, IssuePatch, IssueQuery, Token, TrackerClient, TrackerWriter, UreqTransport,
@@ -43,6 +44,10 @@ const CACHE_CAPACITY: usize = 64;
 const PREFETCH_LIMIT: usize = 24;
 const PREFETCH_CONCURRENCY: usize = 3;
 
+/// Как часто доска обновляется сама: чужие правки должны появляться без
+/// ручного нажатия «Показать».
+const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 pub enum Command {
     /// Переключить организацию: пересоздать клиент и кеш картинок.
@@ -74,9 +79,15 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    /// Кто мы: нужно для подписи в шапке.
+    Myself(Box<ft_core::User>),
     Boards(Vec<Board>),
     Board {
         board: Board,
+        issues: Vec<Issue>,
+    },
+    /// Доска обновилась сама: меняются только задачи, колонки остаются.
+    BoardRefreshed {
         issues: Vec<Issue>,
     },
     /// Задача открыта. `cached` — данные из памяти, свежие ещё едут.
@@ -169,7 +180,21 @@ fn run(
     // уникальны только внутри организации.
     let mut issues = IssueCache::new(CACHE_CAPACITY);
 
-    while let Ok(command) = commands.recv() {
+    // Последняя показанная доска: по ней идёт фоновое обновление.
+    let mut last_board: Option<(u64, String, String)> = None;
+
+    loop {
+        let command = match commands.recv_timeout(REFRESH_INTERVAL) {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => {
+                if let (Some(client), Some(board)) = (&client, &last_board) {
+                    refresh_board(client, board, &events, &ctx);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
         match command {
             Command::SwitchOrganization(organization) => {
                 let credentials = Credentials::new(token.clone(), organization.organization());
@@ -190,9 +215,27 @@ fn run(
                 let Some(client) = &client else {
                     continue;
                 };
-                match client.boards() {
-                    Ok(boards) => emit(&events, &ctx, Event::Boards(boards)),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+
+                // Список досок и сведения о себе независимы — запрашиваем
+                // одновременно, чтобы первый экран появлялся быстрее.
+                let (boards, myself) = std::thread::scope(|scope| {
+                    let boards = scope.spawn(|| client.boards());
+                    let myself = scope.spawn(|| client.myself());
+                    (boards.join().ok(), myself.join().ok())
+                });
+
+                if let Some(Ok(user)) = myself {
+                    emit(&events, &ctx, Event::Myself(Box::new(user)));
+                }
+
+                match boards {
+                    Some(Ok(boards)) => emit(&events, &ctx, Event::Boards(boards)),
+                    Some(Err(error)) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                    None => emit(
+                        &events,
+                        &ctx,
+                        Event::Failed("запрос досок прерван".to_owned()),
+                    ),
                 }
             }
 
@@ -205,19 +248,22 @@ fn run(
                     continue;
                 };
 
-                let result = (|| {
-                    let columns = client.board_columns(board_id)?;
-                    let issues = client.search(
-                        &IssueQuery::new(query)
-                            .per_page(PAGE_SIZE)
-                            .fields(BOARD_FIELDS)
-                            .expand(["sfDecoration"]),
-                    )?;
-                    Ok::<_, ft_api::ApiError>((columns, issues))
-                })();
+                last_board = Some((board_id, name.clone(), query.clone()));
 
-                match result {
-                    Ok((columns, issues)) => {
+                let search = IssueQuery::new(query)
+                    .per_page(PAGE_SIZE)
+                    .fields(BOARD_FIELDS)
+                    .expand(["sfDecoration"]);
+
+                // Колонки и задачи друг от друга не зависят — грузим разом.
+                let (columns, found) = std::thread::scope(|scope| {
+                    let columns = scope.spawn(|| client.board_columns(board_id));
+                    let found = scope.spawn(|| client.search(&search));
+                    (columns.join().ok(), found.join().ok())
+                });
+
+                match (columns, found) {
+                    (Some(Ok(columns)), Some(Ok(issues))) => {
                         let board = Board {
                             id: board_id,
                             name,
@@ -229,7 +275,14 @@ fn run(
                         let issues = board.keep_members(issues);
                         emit(&events, &ctx, Event::Board { board, issues });
                     }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                    (Some(Err(error)), _) | (_, Some(Err(error))) => {
+                        emit(&events, &ctx, Event::Failed(describe(&error)));
+                    }
+                    _ => emit(
+                        &events,
+                        &ctx,
+                        Event::Failed("запрос доски прерван".to_owned()),
+                    ),
                 }
             }
 
@@ -390,6 +443,34 @@ fn run(
                 }
             }
         }
+    }
+}
+
+/// Фоновое обновление доски: перезапрашиваются только задачи, колонки уже
+/// загружены и меняются редко.
+///
+/// Ошибки намеренно не показываются: фоновое обновление не должно перебивать
+/// сообщение о том, что пользователь сделал сам.
+fn refresh_board(
+    client: &TrackerClient<UreqTransport>,
+    (board_id, _, query): &(u64, String, String),
+    events: &Sender<Event>,
+    ctx: &egui::Context,
+) {
+    let search = IssueQuery::new(query.clone())
+        .per_page(PAGE_SIZE)
+        .fields(BOARD_FIELDS)
+        .expand(["sfDecoration"]);
+
+    match client.search(&search) {
+        Ok(issues) => {
+            let issues = issues
+                .into_iter()
+                .filter(|issue| issue.is_on_board(*board_id))
+                .collect();
+            emit(events, ctx, Event::BoardRefreshed { issues });
+        }
+        Err(error) => eprintln!("обновление доски: {error}"),
     }
 }
 

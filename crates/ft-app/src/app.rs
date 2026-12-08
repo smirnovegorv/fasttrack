@@ -128,6 +128,19 @@ impl FastTrackerApp {
             ctx.clone(),
         );
         worker.send(Command::SwitchOrganization(organization));
+
+        // Если доска известна из настроек, открываем её сразу: список досок
+        // придёт параллельно и только уточнит название.
+        if let (Some(board_id), Some(name)) = (self.config.board, self.config.board_name.clone()) {
+            self.query = board_query(board_id);
+            self.status = Status::Loading;
+            worker.send(Command::LoadBoard {
+                board_id,
+                name,
+                query: self.query.clone(),
+            });
+        }
+
         worker.send(Command::LoadBoards);
 
         self.worker = Some(worker);
@@ -144,6 +157,7 @@ impl FastTrackerApp {
 
         for event in events {
             match event {
+                Event::Myself(user) => self.myself = Some(*user),
                 Event::Boards(boards) => {
                     self.boards = boards;
                     self.pick_board();
@@ -154,6 +168,12 @@ impl FastTrackerApp {
                     self.status = Status::Ready;
                     self.request_covers();
                     self.prefetch_issues();
+                }
+                Event::BoardRefreshed { issues } => {
+                    // Колонки и открытая задача остаются на месте: меняется
+                    // только список карточек.
+                    self.issues = issues;
+                    self.request_covers();
                 }
                 Event::IssueOpened { issue, cached } => self.apply_issue(*issue, cached),
                 Event::IssueExtras {
@@ -224,15 +244,32 @@ impl FastTrackerApp {
             .and_then(|id| self.boards.iter().find(|board| board.id == id).cloned())
             .or_else(|| self.boards.first().cloned());
 
-        match board {
-            Some(board) => {
-                self.config.board = Some(board.id);
-                self.save_config();
-                self.query = board_query(board.id);
-                self.load_board(board.id, board.name);
+        let Some(board) = board else {
+            self.status = Status::Failed("В организации нет досок".to_owned());
+            return;
+        };
+
+        // Доска уже загружена (стартовали сразу с сохранённой) — уточняем
+        // название и не тратим на неё второй запрос.
+        if self
+            .board
+            .as_ref()
+            .is_some_and(|current| current.id == board.id)
+        {
+            if let Some(current) = self.board.as_mut() {
+                current.name.clone_from(&board.name);
             }
-            None => self.status = Status::Failed("В организации нет досок".to_owned()),
+            self.config.board = Some(board.id);
+            self.config.board_name = Some(board.name);
+            self.save_config();
+            return;
         }
+
+        self.config.board = Some(board.id);
+        self.config.board_name = Some(board.name.clone());
+        self.save_config();
+        self.query = board_query(board.id);
+        self.load_board(board.id, board.name);
     }
 
     fn load_board(&mut self, board_id: u64, name: String) {
@@ -369,6 +406,7 @@ impl FastTrackerApp {
                         });
                     if let Some((id, name)) = board_pick {
                         self.config.board = Some(id);
+                        self.config.board_name = Some(name.clone());
                         self.save_config();
                         self.query = board_query(id);
                         self.load_board(id, name);

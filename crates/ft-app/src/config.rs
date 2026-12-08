@@ -51,6 +51,10 @@ pub struct Config {
     /// Номер выбранной доски.
     #[serde(default)]
     pub board: Option<u64>,
+    /// Название выбранной доски: нужно, чтобы открыть её сразу при запуске,
+    /// не дожидаясь списка досок.
+    #[serde(default)]
+    pub board_name: Option<String>,
     /// Очереди, в которых приложению разрешено менять данные.
     ///
     /// Пустой список означает «только чтение»: так безопасен первый запуск
@@ -157,6 +161,7 @@ mod tests {
         ));
         config.select("7730273");
         config.board = Some(5);
+        config.board_name = Some("Генератор Архитектурных Концепций".to_owned());
         config.save(&path).expect("сохранено");
 
         let loaded = Config::load(&path);
