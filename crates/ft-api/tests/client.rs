@@ -290,6 +290,53 @@ fn links_carry_human_readable_label() {
     assert_eq!(links[0].label, "Подзадача");
 }
 
+#[test]
+fn attachments_come_with_thumbnails_for_images() {
+    let attachments = cloud_client(FakeTransport::ok("attachments.json"))
+        .attachments(&issue_key())
+        .expect("ответ разбирается");
+
+    assert_eq!(attachments.len(), 3);
+
+    let image = attachments
+        .iter()
+        .find(|item| item.name == "image.png")
+        .expect("есть картинка");
+    assert!(image.is_image());
+    assert_eq!(image.dimensions(), Some((747, 492)));
+    assert!(image.preview_url().contains("/thumbnails/1638"));
+
+    let archive = attachments
+        .iter()
+        .find(|item| item.mime_type == "application/zip")
+        .expect("есть архив");
+    assert!(!archive.is_image());
+    assert!(archive.thumbnail_url.is_none());
+    assert!(archive.preview_url().contains("/attachments/"));
+}
+
+#[test]
+fn download_sends_auth_and_returns_bytes() {
+    let transport = FakeTransport::raw(200, "PNGDATA");
+    let probe = transport.clone();
+    let bytes = cloud_client(transport)
+        .download("https://api.tracker.yandex.net/v3/issues/TEAM-42/thumbnails/1638")
+        .expect("файл скачан");
+
+    assert_eq!(bytes, b"PNGDATA");
+
+    let request = probe.last_request();
+    assert_eq!(request.method.as_str(), "GET");
+    assert!(request.url.ends_with("/thumbnails/1638"));
+    assert!(request
+        .headers
+        .contains(&("Authorization".into(), "OAuth secret-token".into())));
+    assert!(request
+        .headers
+        .contains(&("X-Cloud-Org-ID".into(), "bpf0000000000000000".into())));
+    assert!(request.headers.contains(&("Accept".into(), "*/*".into())));
+}
+
 // --- ошибки -----------------------------------------------------------------
 
 #[test]

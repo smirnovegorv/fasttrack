@@ -3,7 +3,7 @@
 //! Клиент ничего не знает про сеть напрямую: запросы идут через
 //! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
 
-use ft_core::{Board, BoardColumn, Comment, Issue, IssueKey, Link, Transition, User};
+use ft_core::{Attachment, Board, BoardColumn, Comment, Issue, IssueKey, Link, Transition, User};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
@@ -107,6 +107,53 @@ impl<T: HttpTransport> TrackerClient<T> {
         Ok(dtos.into_iter().filter_map(convert::link).collect())
     }
 
+    /// Вложения задачи: и файлы, и картинки.
+    ///
+    /// Для картинок Трекер отдаёт ещё и адрес миниатюры — она в разы легче
+    /// оригинала, поэтому в списках и карточках нужна именно она.
+    pub fn attachments(&self, key: &IssueKey) -> Result<Vec<Attachment>, ApiError> {
+        let dtos: Vec<dto::AttachmentDto> = self.get(&format!("/issues/{key}/attachments"), &[])?;
+        Ok(dtos.into_iter().filter_map(convert::attachment).collect())
+    }
+
+    /// Скачивает файл по адресу, который вернул Трекер.
+    ///
+    /// Адреса вложений и миниатюр абсолютные, поэтому метод принимает их
+    /// целиком, а не путь внутри API.
+    pub fn download(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let mut headers = self.auth_headers();
+        for header in &mut headers {
+            if header.0 == "Accept" {
+                header.1 = "*/*".to_owned();
+            }
+        }
+
+        let response = self.transport.execute(HttpRequest {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers,
+            body: None,
+            class: RequestClass::General,
+        })?;
+
+        self.check_status(response)
+    }
+
+    /// Заголовки, которые нужны любому запросу к Трекеру.
+    fn auth_headers(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "Authorization".to_owned(),
+                format!("OAuth {}", self.credentials.token.expose()),
+            ),
+            (
+                self.credentials.organization.header_name().to_owned(),
+                self.credentials.organization.id.clone(),
+            ),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ]
+    }
+
     fn get<R: DeserializeOwned>(
         &self,
         path: &str,
@@ -126,17 +173,7 @@ impl<T: HttpTransport> TrackerClient<T> {
     ) -> Result<Vec<u8>, ApiError> {
         let url = self.build_url(path, query)?;
 
-        let mut headers = vec![
-            (
-                "Authorization".to_owned(),
-                format!("OAuth {}", self.credentials.token.expose()),
-            ),
-            (
-                self.credentials.organization.header_name().to_owned(),
-                self.credentials.organization.id.clone(),
-            ),
-            ("Accept".to_owned(), "application/json".to_owned()),
-        ];
+        let mut headers = self.auth_headers();
 
         let body = match body {
             Some(value) => {

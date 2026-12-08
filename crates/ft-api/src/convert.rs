@@ -5,12 +5,13 @@
 //! только этот модуль.
 
 use ft_core::{
-    Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkDirection, Transition, User,
+    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkDirection,
+    Transition, User,
 };
 
 use crate::dto::{
-    self, BoardColumnDto, BoardDto, CommentDto, EntityDto, IssueDto, LinkDto, TransitionDto,
-    UserDto,
+    self, AttachmentDto, BoardColumnDto, BoardDto, CommentDto, EntityDto, IssueDto, LinkDto,
+    TransitionDto, UserDto,
 };
 use crate::error::ApiError;
 
@@ -112,6 +113,32 @@ pub fn transition(dto: TransitionDto) -> Transition {
     }
 }
 
+/// Вложение задачи.
+///
+/// Возвращает `None`, если Трекер не дал адрес файла: без него вложение
+/// бесполезно, а показывать пустую строку в интерфейсе нельзя.
+pub fn attachment(dto: AttachmentDto) -> Option<Attachment> {
+    let content_url = dto.content?;
+
+    let (width, height) = dto
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.size.as_deref())
+        .and_then(dto::parse_dimensions)
+        .map_or((None, None), |(width, height)| (Some(width), Some(height)));
+
+    Some(Attachment {
+        id: dto.id.into_string(),
+        name: dto.name,
+        mime_type: dto.mimetype,
+        size: dto.size,
+        content_url,
+        thumbnail_url: dto.thumbnail,
+        width,
+        height,
+    })
+}
+
 /// Связь с другой задачей.
 ///
 /// Возвращает `None`, если ключ связанной задачи не разбирается: одна битая
@@ -178,6 +205,44 @@ mod tests {
             serde_json::from_str(r#"{"id":1,"direction":"inward","object":{"key":"nope"}}"#)
                 .unwrap();
         assert!(link(dto).is_none());
+    }
+
+    #[test]
+    fn attachment_maps_dimensions_and_thumbnail() {
+        let dto: AttachmentDto = serde_json::from_str(
+            r#"{"id":"1638","name":"image.png","mimetype":"image/png","size":509423,
+                "content":"https://example/attachments/1638/image.png",
+                "thumbnail":"https://example/thumbnails/1638",
+                "metadata":{"size":"747x492"}}"#,
+        )
+        .unwrap();
+        let attachment = attachment(dto).expect("вложение разбирается");
+
+        assert_eq!(attachment.id, "1638");
+        assert_eq!(attachment.mime_type, "image/png");
+        assert!(attachment.is_image());
+        assert_eq!(attachment.dimensions(), Some((747, 492)));
+        assert!(attachment.preview_url().contains("/thumbnails/"));
+    }
+
+    #[test]
+    fn attachment_without_content_is_skipped() {
+        let dto: AttachmentDto =
+            serde_json::from_str(r#"{"id":"1","name":"file.zip","mimetype":"application/zip"}"#)
+                .unwrap();
+        assert!(attachment(dto).is_none());
+    }
+
+    #[test]
+    fn attachment_without_metadata_has_no_dimensions() {
+        let dto: AttachmentDto = serde_json::from_str(
+            r#"{"id":"1","name":"file.bin","mimetype":"application/octet-stream",
+                "content":"https://example/file"}"#,
+        )
+        .unwrap();
+        let attachment = attachment(dto).expect("вложение разбирается");
+        assert_eq!(attachment.dimensions(), None);
+        assert_eq!(attachment.preview_url(), "https://example/file");
     }
 
     #[test]

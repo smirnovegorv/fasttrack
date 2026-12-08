@@ -1,0 +1,54 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1638",
+    "id": "1638",
+    "name": "image.png",
+    "mimetype": "image/png",
+    "size": 509423,
+    "content": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1638/image.png",
+    "thumbnail": "https://api.tracker.yandex.net/v3/issues/RP-1/thumbnails/1638",
+    "metadata": {
+      "size": "747x492"
+    },
+    "createdBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+      "id": "8000000000000001",
+      "display": "Иван Петров"
+    },
+    "createdAt": "2026-09-02T12:00:00.000+0000"
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1639",
+    "id": "1639",
+    "name": "project.rtproj",
+    "mimetype": "application/zip",
+    "size": 683181,
+    "content": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1639/project.rtproj",
+    "thumbnail": null,
+    "metadata": null,
+    "createdBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+      "id": "8000000000000001",
+      "display": "Иван Петров"
+    },
+    "createdAt": "2026-09-02T12:01:00.000+0000"
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1640",
+    "id": "1640",
+    "name": "image.png",
+    "mimetype": "image/png",
+    "size": 2231462,
+    "content": "https://api.tracker.yandex.net/v3/issues/RP-1/attachments/1640/image.png",
+    "thumbnail": "https://api.tracker.yandex.net/v3/issues/RP-1/thumbnails/1640",
+    "metadata": {
+      "size": "1522x985"
+    },
+    "createdBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000001",
+      "id": "8000000000000001",
+      "display": "Иван Петров"
+    },
+    "createdAt": "2026-09-02T12:02:00.000+0000"
+  }
+]

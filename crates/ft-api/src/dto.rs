@@ -209,6 +209,36 @@ pub struct LinkDto {
     pub object: Option<EntityDto>,
 }
 
+/// Метаданные файла: Трекер отдаёт размеры картинки строкой «747x492».
+#[derive(Clone, Debug, Deserialize)]
+pub struct AttachmentMetadataDto {
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AttachmentDto {
+    pub id: IdValue,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mimetype: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<AttachmentMetadataDto>,
+}
+
+/// Разбирает «747x492» в пару чисел.
+pub fn parse_dimensions(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.split_once('x')?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
 /// Ответ с ошибкой: Трекер кладёт текст в массив `errorMessages`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +346,20 @@ mod tests {
             serde_json::from_str(r#"{"uid":8000000000000001,"display":"Иван"}"#).unwrap();
         assert_eq!(nested.user_id(), "8000000000000002");
         assert_eq!(myself.user_id(), "8000000000000001");
+    }
+
+    #[test]
+    fn parses_attachment_dimensions() {
+        assert_eq!(parse_dimensions("747x492"), Some((747, 492)));
+        assert_eq!(parse_dimensions("1522x985"), Some((1522, 985)));
+        assert_eq!(parse_dimensions(" 10x20 "), Some((10, 20)));
+    }
+
+    #[test]
+    fn rejects_malformed_dimensions() {
+        assert_eq!(parse_dimensions("747"), None);
+        assert_eq!(parse_dimensions("a x b"), None);
+        assert_eq!(parse_dimensions("747x"), None);
     }
 
     #[test]
