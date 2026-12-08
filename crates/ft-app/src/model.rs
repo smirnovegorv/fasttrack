@@ -5,6 +5,7 @@
 //! настройки. Благодаря этому поведение доски проверяется тестами без окна
 //! и без сети.
 
+use ft_api::IssuePatch;
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, User};
 
 use crate::config::{Config, SavedOrganization};
@@ -45,6 +46,8 @@ pub struct OpenIssue {
     pub description_editing: bool,
     pub description_draft: String,
     pub comment_draft: String,
+    /// Поле срока: дата вводится текстом.
+    pub deadline_draft: String,
 }
 
 impl std::fmt::Debug for OpenIssue {
@@ -71,10 +74,18 @@ impl OpenIssue {
             description_editing: false,
             description_draft: String::new(),
             comment_draft: String::new(),
+            deadline_draft: String::new(),
         }
     }
 
     fn loaded(&mut self, issue: Issue) {
+        // Срок показываем в поле, но не затираем то, что уже ввели.
+        if self.deadline_draft.is_empty() {
+            self.deadline_draft = issue
+                .deadline
+                .map(|date| date.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+        }
         self.issue = Some(issue);
         self.full = true;
     }
@@ -87,6 +98,16 @@ pub struct NewIssueForm {
     pub queue: String,
     pub summary: String,
     pub description: String,
+}
+
+/// Справочники для полей задачи.
+#[derive(Clone, Debug, Default)]
+pub struct Dictionaries {
+    pub users: Vec<User>,
+    pub priorities: Vec<EntityRef>,
+    pub issue_types: Vec<EntityRef>,
+    /// Загружены ли справочники: до этого списки в панели пустые.
+    pub loaded: bool,
 }
 
 /// Состояние окна целиком.
@@ -102,6 +123,8 @@ pub struct BoardModel {
     pub query: String,
     /// Форма создания задачи.
     pub form: NewIssueForm,
+    /// Справочники для полей задачи.
+    pub dictionaries: Dictionaries,
     /// Сообщение о результате действия: «задача создана» и подобное.
     pub notice: Option<String>,
     /// Какие обложки уже запрошены: повторно не просим.
@@ -124,6 +147,7 @@ impl BoardModel {
             open: None,
             query: String::new(),
             form: NewIssueForm::default(),
+            dictionaries: Dictionaries::default(),
             notice: None,
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
@@ -159,6 +183,7 @@ impl BoardModel {
         }
 
         effects.push(Effect::Worker(Command::LoadBoards));
+        effects.push(Effect::Worker(Command::LoadDictionaries));
         effects
     }
 
@@ -275,6 +300,19 @@ impl BoardModel {
                 self.status = Status::Failed(message);
                 Vec::new()
             }
+            Event::Dictionaries {
+                users,
+                priorities,
+                issue_types,
+            } => {
+                self.dictionaries = Dictionaries {
+                    users,
+                    priorities,
+                    issue_types,
+                    loaded: true,
+                };
+                Vec::new()
+            }
             Event::Failed(message) => {
                 self.status = Status::Failed(message);
                 // Проверка изменений закончилась неудачей: индикатор больше
@@ -384,6 +422,7 @@ impl BoardModel {
         vec![
             Effect::Worker(Command::SwitchOrganization(organization)),
             Effect::Worker(Command::LoadBoards),
+            Effect::Worker(Command::LoadDictionaries),
             Effect::Persist,
         ]
     }
@@ -628,6 +667,67 @@ impl BoardModel {
         vec![Effect::Worker(Command::SetDescription { key, description })]
     }
 
+    /// Ставит исполнителя или снимает его.
+    pub fn set_assignee(&mut self, login: Option<String>) -> Vec<Effect> {
+        let patch = match login {
+            Some(login) => IssuePatch::new().assignee(login),
+            None => IssuePatch::new().clear_assignee(),
+        };
+        self.patch_open(patch)
+    }
+
+    pub fn set_priority(&mut self, key: String) -> Vec<Effect> {
+        self.patch_open(IssuePatch::new().priority(key))
+    }
+
+    pub fn set_issue_type(&mut self, key: String) -> Vec<Effect> {
+        self.patch_open(IssuePatch::new().issue_type(key))
+    }
+
+    /// Ставит срок или снимает его.
+    ///
+    /// Пустая строка снимает срок; иначе нужна дата `ГГГГ-ММ-ДД` — на
+    /// произвольный текст Трекер ответит ошибкой, лучше сказать сразу.
+    pub fn set_deadline(&mut self, text: &str) -> Vec<Effect> {
+        let text = text.trim();
+
+        if text.is_empty() {
+            return self.patch_open(IssuePatch::new().clear_deadline());
+        }
+
+        match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+            Ok(date) => {
+                self.patch_open(IssuePatch::new().deadline(date.format("%Y-%m-%d").to_string()))
+            }
+            Err(_) => {
+                self.notice = Some("Срок нужен в виде ГГГГ-ММ-ДД".to_owned());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Отправляет правку полей открытой задачи.
+    fn patch_open(&mut self, patch: IssuePatch) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        let key = open.key.clone();
+        let queue = open
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
+
+        if let Some(queue) = &queue {
+            if !self.allows_queue(queue) {
+                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
+                return Vec::new();
+            }
+        }
+
+        vec![Effect::Worker(Command::PatchIssue { key, patch })]
+    }
+
     /// Разрешена ли запись в очередь.
     fn allows_queue(&self, queue: &str) -> bool {
         self.config
@@ -731,6 +831,7 @@ mod tests {
             board_ids: vec![5],
             comments_count: 0,
             favorite: false,
+            deadline: None,
             cover: None,
         }
     }
@@ -981,6 +1082,7 @@ mod tests {
             [
                 Effect::Worker(Command::SwitchOrganization(_)),
                 Effect::Worker(Command::LoadBoards),
+                Effect::Worker(Command::LoadDictionaries),
                 Effect::Persist
             ]
         ));
@@ -1240,6 +1342,7 @@ mod write_tests {
             board_ids: vec![5],
             comments_count: 0,
             favorite: false,
+            deadline: None,
             cover: None,
         }
     }
@@ -1450,5 +1553,153 @@ mod write_tests {
 
         assert!(model.submit_comment().is_empty());
         assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+    use ft_api::FieldValue;
+    use ft_core::EntityRef;
+
+    fn key(text: &str) -> IssueKey {
+        IssueKey::parse(text).expect("ключ корректен")
+    }
+
+    fn issue() -> Issue {
+        Issue {
+            key: key("A-1"),
+            summary: "Задача".to_owned(),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: Some(EntityRef::new("2", "task", "Задача")),
+            priority: Some(EntityRef::new("3", "normal", "Средний")),
+            queue: Some(EntityRef::new("1", "ARCHGAN", "Генератор")),
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            cover: None,
+        }
+    }
+
+    fn ready(write_queues: Vec<String>) -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.write_queues = write_queues;
+
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: Vec::new(),
+                use_ranking: false,
+            },
+            issues: vec![issue()],
+        });
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue()),
+            cached: false,
+        });
+        model
+    }
+
+    fn patch_of(effects: &[Effect]) -> &IssuePatch {
+        match effects {
+            [Effect::Worker(Command::PatchIssue { patch, .. })] => patch,
+            other => panic!("ожидалась правка полей, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn assignee_is_set_by_login() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let effects = model.set_assignee(Some("larvatus".to_owned()));
+
+        assert_eq!(
+            patch_of(&effects).assignee,
+            Some(FieldValue::Set("larvatus".to_owned()))
+        );
+    }
+
+    #[test]
+    fn assignee_can_be_cleared() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let effects = model.set_assignee(None);
+
+        assert_eq!(patch_of(&effects).assignee, Some(FieldValue::Clear));
+    }
+
+    #[test]
+    fn priority_and_type_are_set_by_key() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+
+        let priority = model.set_priority("critical".to_owned());
+        assert_eq!(patch_of(&priority).priority.as_deref(), Some("critical"));
+
+        let kind = model.set_issue_type("bug".to_owned());
+        assert_eq!(patch_of(&kind).issue_type.as_deref(), Some("bug"));
+    }
+
+    #[test]
+    fn deadline_is_accepted_in_iso_format() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let effects = model.set_deadline(" 2026-12-31 ");
+
+        assert_eq!(
+            patch_of(&effects).deadline,
+            Some(FieldValue::Set("2026-12-31".to_owned()))
+        );
+    }
+
+    #[test]
+    fn deadline_with_wrong_format_is_refused_before_request() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let effects = model.set_deadline("31.12.2026");
+
+        assert!(effects.is_empty(), "запрос не отправляется");
+        assert!(matches!(&model.notice, Some(text) if text.contains("ГГГГ-ММ-ДД")));
+    }
+
+    #[test]
+    fn empty_deadline_clears_the_field() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let effects = model.set_deadline("   ");
+
+        assert_eq!(patch_of(&effects).deadline, Some(FieldValue::Clear));
+    }
+
+    #[test]
+    fn fields_are_not_changed_without_permission() {
+        let mut model = ready(Vec::new());
+        let effects = model.set_priority("critical".to_owned());
+
+        assert!(effects.is_empty());
+        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
+    }
+
+    #[test]
+    fn dictionaries_fill_from_event() {
+        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        model.on_event(Event::Dictionaries {
+            users: vec![User {
+                id: "1".to_owned(),
+                login: Some("larvatus".to_owned()),
+                display: "Alexander Savichev".to_owned(),
+                email: None,
+            }],
+            priorities: vec![EntityRef::new("3", "normal", "Средний")],
+            issue_types: vec![EntityRef::new("2", "task", "Задача")],
+        });
+
+        assert!(model.dictionaries.loaded);
+        assert_eq!(model.dictionaries.users.len(), 1);
+        assert_eq!(model.dictionaries.priorities.len(), 1);
     }
 }

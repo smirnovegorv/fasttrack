@@ -91,6 +91,8 @@ pub struct Issue {
     /// Количество комментариев: API отдаёт счётчик, а не тексты.
     pub comments_count: u32,
     pub favorite: bool,
+    /// Срок выполнения, если задан.
+    pub deadline: Option<chrono::NaiveDate>,
     /// Обложка карточки на доске, если её выбрали.
     pub cover: Option<Cover>,
 }
@@ -256,6 +258,7 @@ mod tests {
             board_ids: vec![63],
             comments_count: 2,
             favorite: false,
+            deadline: None,
             cover: None,
         }
     }

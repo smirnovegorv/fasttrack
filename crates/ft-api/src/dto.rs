@@ -136,6 +136,9 @@ pub struct IssueDto {
     pub comment_without_external_message_count: u32,
     #[serde(default)]
     pub favorite: bool,
+    /// Срок: дата в формате `ГГГГ-ММ-ДД`.
+    #[serde(default)]
+    pub deadline: Option<String>,
     /// Оформление карточки: обложка на доске.
     #[serde(default)]
     pub sf_decoration: Option<DecorationDto>,

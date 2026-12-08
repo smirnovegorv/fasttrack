@@ -255,10 +255,36 @@ impl NewIssue {
 ///
 /// `None` значит «не менять»: так в запрос не попадают поля, которые
 /// пользователь не трогал, и Трекер не считает их изменёнными.
+/// Значение поля, которое можно не только задать, но и очистить.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldValue<T> {
+    Set(T),
+    /// Снять значение: в запросе это `null`.
+    Clear,
+}
+
+impl FieldValue<String> {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Set(value) => Value::String(value.clone()),
+            Self::Clear => Value::Null,
+        }
+    }
+}
+
+/// Какие поля задачи нужно изменить.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IssuePatch {
     pub summary: Option<String>,
     pub description: Option<String>,
+    /// Исполнитель: логин сотрудника.
+    pub assignee: Option<FieldValue<String>>,
+    /// Приоритет: ключ из справочника организации.
+    pub priority: Option<String>,
+    /// Тип задачи: ключ из справочника организации.
+    pub issue_type: Option<String>,
+    /// Срок в формате `ГГГГ-ММ-ДД`.
+    pub deadline: Option<FieldValue<String>>,
 }
 
 impl IssuePatch {
@@ -276,8 +302,45 @@ impl IssuePatch {
         self
     }
 
+    pub fn assignee(mut self, login: impl Into<String>) -> Self {
+        self.assignee = Some(FieldValue::Set(login.into()));
+        self
+    }
+
+    /// Снять исполнителя с задачи.
+    pub fn clear_assignee(mut self) -> Self {
+        self.assignee = Some(FieldValue::Clear);
+        self
+    }
+
+    pub fn priority(mut self, key: impl Into<String>) -> Self {
+        self.priority = Some(key.into());
+        self
+    }
+
+    pub fn issue_type(mut self, key: impl Into<String>) -> Self {
+        self.issue_type = Some(key.into());
+        self
+    }
+
+    pub fn deadline(mut self, date: impl Into<String>) -> Self {
+        self.deadline = Some(FieldValue::Set(date.into()));
+        self
+    }
+
+    /// Снять срок с задачи.
+    pub fn clear_deadline(mut self) -> Self {
+        self.deadline = Some(FieldValue::Clear);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.summary.is_none() && self.description.is_none()
+        self.summary.is_none()
+            && self.description.is_none()
+            && self.assignee.is_none()
+            && self.priority.is_none()
+            && self.issue_type.is_none()
+            && self.deadline.is_none()
     }
 
     pub fn to_value(&self) -> Value {
@@ -287,6 +350,18 @@ impl IssuePatch {
         }
         if let Some(description) = &self.description {
             object.insert("description".into(), Value::String(description.clone()));
+        }
+        if let Some(assignee) = &self.assignee {
+            object.insert("assignee".into(), assignee.to_json());
+        }
+        if let Some(priority) = &self.priority {
+            object.insert("priority".into(), Value::String(priority.clone()));
+        }
+        if let Some(issue_type) = &self.issue_type {
+            object.insert("type".into(), Value::String(issue_type.clone()));
+        }
+        if let Some(deadline) = &self.deadline {
+            object.insert("deadline".into(), deadline.to_json());
         }
         Value::Object(object)
     }

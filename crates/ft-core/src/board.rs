@@ -168,6 +168,7 @@ mod tests {
             board_ids: vec![63],
             comments_count: 0,
             favorite: false,
+            deadline: None,
             cover: None,
         }
     }

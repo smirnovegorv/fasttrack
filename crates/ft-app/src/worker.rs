@@ -82,6 +82,13 @@ pub enum Command {
         summary: String,
         description: String,
     },
+    /// Изменить поля задачи: исполнитель, приоритет, тип, срок.
+    PatchIssue {
+        key: IssueKey,
+        patch: IssuePatch,
+    },
+    /// Загрузить справочники: сотрудники, приоритеты, типы задач.
+    LoadDictionaries,
     /// Добавить комментарий.
     AddComment {
         key: IssueKey,
@@ -133,6 +140,12 @@ pub enum Event {
     CommentAdded {
         key: IssueKey,
         comment: Comment,
+    },
+    /// Справочники для полей задачи.
+    Dictionaries {
+        users: Vec<ft_core::User>,
+        priorities: Vec<ft_core::EntityRef>,
+        issue_types: Vec<ft_core::EntityRef>,
     },
     /// Переход не удался: карточку нужно вернуть на место.
     MoveFailed {
@@ -499,6 +512,56 @@ fn run(
                     }
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
+            }
+
+            Command::PatchIssue { key, patch } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                match writer.update_issue(&key, &patch) {
+                    Ok(issue) => {
+                        remember_issue(&mut issues, &issue);
+                        emit(
+                            &events,
+                            &ctx,
+                            Event::IssueOpened {
+                                issue: Box::new(issue),
+                                cached: false,
+                            },
+                        );
+                    }
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::LoadDictionaries => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                // Три независимых справочника — запрашиваем одновременно.
+                let (users, priorities, issue_types) = std::thread::scope(|scope| {
+                    let users = scope.spawn(|| client.users());
+                    let priorities = scope.spawn(|| client.priorities());
+                    let types = scope.spawn(|| client.issue_types());
+                    (
+                        users.join().ok().and_then(Result::ok),
+                        priorities.join().ok().and_then(Result::ok),
+                        types.join().ok().and_then(Result::ok),
+                    )
+                });
+
+                emit(
+                    &events,
+                    &ctx,
+                    Event::Dictionaries {
+                        users: users.unwrap_or_default(),
+                        priorities: priorities.unwrap_or_default(),
+                        issue_types: issue_types.unwrap_or_default(),
+                    },
+                );
             }
 
             Command::AddComment { key, text } => {

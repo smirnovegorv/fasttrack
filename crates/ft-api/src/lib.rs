@@ -28,4 +28,4 @@ pub use transport::{
     HttpRequest, HttpResponse, HttpTransport, Method, RateLimiter, RequestClass, TransportError,
 };
 pub use ureq_transport::UreqTransport;
-pub use write::{IssuePatch, NewIssue, TrackerWriter, WriteAccess, WriteScope};
+pub use write::{FieldValue, IssuePatch, NewIssue, TrackerWriter, WriteAccess, WriteScope};

@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::description::{self, DescriptionContext};
-use crate::model::OpenIssue;
+use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
 use crate::widgets::{avatar, human_size};
 
@@ -22,12 +22,18 @@ pub enum PanelAction {
     CancelEditDescription,
     SaveDescription,
     SubmitComment,
+    SetAssignee(Option<String>),
+    SetPriority(String),
+    SetIssueType(String),
+    /// Пустая строка снимает срок.
+    SetDeadline(String),
 }
 
 pub fn show(
     ui: &mut egui::Ui,
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
+    dictionaries: &Dictionaries,
 ) -> Option<PanelAction> {
     let mut action = None;
 
@@ -108,6 +114,11 @@ pub fn show(
                         });
                     }
 
+                    ui.add_space(10.0);
+                    if let Some(next) = fields_block(ui, open, dictionaries) {
+                        action = Some(next);
+                    }
+
                     ui.add_space(16.0);
                     // У карточки с доски описания нет: показываем заглушку,
                     // пока не придёт полная задача.
@@ -128,6 +139,127 @@ pub fn show(
         });
 
     let _ = editing;
+    action
+}
+
+/// Поля задачи, которые можно менять: исполнитель, приоритет, тип, срок.
+fn fields_block(
+    ui: &mut egui::Ui,
+    open: &mut OpenIssue,
+    dictionaries: &Dictionaries,
+) -> Option<PanelAction> {
+    let Some(issue) = &open.issue else {
+        return None;
+    };
+
+    if !dictionaries.loaded {
+        loading(ui, "Справочники полей");
+        return None;
+    }
+
+    let assignee_login = issue
+        .assignee
+        .as_ref()
+        .and_then(|user| user.login.clone())
+        .unwrap_or_default();
+    let assignee_display = issue
+        .assignee
+        .as_ref()
+        .map_or_else(|| "не назначен".to_owned(), |user| user.display.clone());
+    let priority_key = issue.priority.as_ref().map(|value| value.key.clone());
+    let priority_display = issue
+        .priority
+        .as_ref()
+        .map_or_else(|| "не задан".to_owned(), |value| value.display.clone());
+    let type_key = issue.issue_type.as_ref().map(|value| value.key.clone());
+    let type_display = issue
+        .issue_type
+        .as_ref()
+        .map_or_else(|| "не задан".to_owned(), |value| value.display.clone());
+    let has_deadline = issue.deadline.is_some();
+
+    let mut action = None;
+
+    egui::Grid::new("issue_fields")
+        .num_columns(2)
+        .spacing(egui::Vec2::new(12.0, 6.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Исполнитель")
+                    .font(regular(12.0))
+                    .color(MUTED),
+            );
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("assignee_combo")
+                    .selected_text(RichText::new(&assignee_display).font(regular(12.5)))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for user in &dictionaries.users {
+                            let Some(login) = user.login.clone() else {
+                                continue;
+                            };
+                            if ui
+                                .selectable_label(login == assignee_login, &user.display)
+                                .clicked()
+                            {
+                                action = Some(PanelAction::SetAssignee(Some(login)));
+                            }
+                        }
+                    });
+                if !assignee_login.is_empty() && ui.small_button("снять").clicked() {
+                    action = Some(PanelAction::SetAssignee(None));
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
+            egui::ComboBox::from_id_salt("priority_combo")
+                .selected_text(RichText::new(&priority_display).font(regular(12.5)))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for priority in &dictionaries.priorities {
+                        let selected = priority_key.as_deref() == Some(priority.key.as_str());
+                        if ui.selectable_label(selected, &priority.display).clicked() {
+                            action = Some(PanelAction::SetPriority(priority.key.clone()));
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
+            egui::ComboBox::from_id_salt("type_combo")
+                .selected_text(RichText::new(&type_display).font(regular(12.5)))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for kind in &dictionaries.issue_types {
+                        let selected = type_key.as_deref() == Some(kind.key.as_str());
+                        if ui.selectable_label(selected, &kind.display).clicked() {
+                            action = Some(PanelAction::SetIssueType(kind.key.clone()));
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut open.deadline_draft)
+                        .desired_width(120.0)
+                        .hint_text("ГГГГ-ММ-ДД"),
+                );
+                if ui.small_button("Применить").clicked() {
+                    action = Some(PanelAction::SetDeadline(open.deadline_draft.clone()));
+                }
+                if has_deadline && ui.small_button("снять").clicked() {
+                    open.deadline_draft.clear();
+                    action = Some(PanelAction::SetDeadline(String::new()));
+                }
+            });
+            ui.end_row();
+        });
+
+    let _ = open;
+
     action
 }
 

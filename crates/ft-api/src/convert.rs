@@ -74,8 +74,14 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
         board_ids,
         comments_count,
         favorite: dto.favorite,
+        deadline: dto.deadline.as_deref().and_then(parse_date),
         cover,
     })
+}
+
+/// Разбирает дату срока: Трекер отдаёт её как `ГГГГ-ММ-ДД`.
+fn parse_date(text: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()
 }
 
 pub fn board(dto: BoardDto) -> Board {

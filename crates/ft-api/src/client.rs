@@ -3,7 +3,9 @@
 //! Клиент ничего не знает про сеть напрямую: запросы идут через
 //! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
 
-use ft_core::{Attachment, Board, BoardColumn, Comment, Issue, IssueKey, Link, Transition, User};
+use ft_core::{
+    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, Transition, User,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
@@ -107,6 +109,27 @@ impl<T: HttpTransport> TrackerClient<T> {
     pub fn transitions(&self, key: &IssueKey) -> Result<Vec<Transition>, ApiError> {
         let dtos: Vec<dto::TransitionDto> = self.get(&format!("/issues/{key}/transitions"), &[])?;
         Ok(dtos.into_iter().map(convert::transition).collect())
+    }
+
+    /// Справочник приоритетов организации.
+    pub fn priorities(&self) -> Result<Vec<EntityRef>, ApiError> {
+        let dtos: Vec<dto::EntityDto> = self.get("/priorities", &page_query())?;
+        Ok(dtos.iter().map(convert::entity).collect())
+    }
+
+    /// Справочник типов задач организации.
+    ///
+    /// Список общий для организации: какие из типов допустимы в конкретной
+    /// очереди, API не сообщает — это выясняется отказом при сохранении.
+    pub fn issue_types(&self) -> Result<Vec<EntityRef>, ApiError> {
+        let dtos: Vec<dto::EntityDto> = self.get("/issuetypes", &page_query())?;
+        Ok(dtos.iter().map(convert::entity).collect())
+    }
+
+    /// Сотрудники организации: из них выбирается исполнитель.
+    pub fn users(&self) -> Result<Vec<User>, ApiError> {
+        let dtos: Vec<dto::UserDto> = self.get("/users", &page_query())?;
+        Ok(dtos.iter().map(convert::user).collect())
     }
 
     pub fn links(&self, key: &IssueKey) -> Result<Vec<Link>, ApiError> {

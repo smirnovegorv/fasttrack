@@ -1181,6 +1181,7 @@ dependencies = [
 name = "ft-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs",
  "eframe",
  "ft-api",

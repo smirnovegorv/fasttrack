@@ -226,10 +226,11 @@ impl FastTrackerApp {
             .show_separator_line(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
+                let dictionaries = &model.dictionaries;
                 model
                     .open
                     .as_mut()
-                    .and_then(|open| issue_panel::show(ui, open, images))
+                    .and_then(|open| issue_panel::show(ui, open, images, dictionaries))
             });
 
         match response.inner {
@@ -248,6 +249,22 @@ impl FastTrackerApp {
             }
             Some(PanelAction::SubmitComment) => {
                 let effects = self.model.submit_comment();
+                self.apply(effects);
+            }
+            Some(PanelAction::SetAssignee(login)) => {
+                let effects = self.model.set_assignee(login);
+                self.apply(effects);
+            }
+            Some(PanelAction::SetPriority(key)) => {
+                let effects = self.model.set_priority(key);
+                self.apply(effects);
+            }
+            Some(PanelAction::SetIssueType(key)) => {
+                let effects = self.model.set_issue_type(key);
+                self.apply(effects);
+            }
+            Some(PanelAction::SetDeadline(text)) => {
+                let effects = self.model.set_deadline(&text);
                 self.apply(effects);
             }
             None => {}
