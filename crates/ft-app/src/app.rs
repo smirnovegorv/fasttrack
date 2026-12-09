@@ -55,6 +55,12 @@ pub struct FastTrackerApp {
     link_search_at: Option<std::time::Instant>,
     /// Строка, по которой уже искали в диалоге связи.
     link_search_sent: String,
+    /// Когда последний раз проверяли изменения в своих задачах.
+    last_watch_at: Option<std::time::Instant>,
+    /// Сколько уведомлений было в прошлом кадре: трей не дёргаем зря.
+    last_unread: usize,
+    /// Пользователь нажал «Выйти»: ждём подтверждения.
+    logout_confirm: bool,
     /// Раскрыта ли форма ручного ввода токена.
     token_form_open: bool,
     /// Значок в трее: пока он есть, закрытие окна сворачивает приложение.
@@ -87,6 +93,9 @@ impl FastTrackerApp {
             search_sent: String::new(),
             link_search_at: None,
             link_search_sent: String::new(),
+            last_watch_at: None,
+            last_unread: 0,
+            logout_confirm: false,
             token_form_open: false,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
@@ -221,14 +230,31 @@ impl FastTrackerApp {
                             avatar(ui, user, 26.0);
                             ui.label(RichText::new(&user.display).font(regular(12.5)).color(TEXT));
                         }
+                        // Уведомления: что изменилось в моих задачах.
+                        let unread = self.model.unread_notifications();
+                        let label = if unread == 0 {
+                            "Уведомления".to_owned()
+                        } else {
+                            format!("Уведомления · {unread}")
+                        };
+                        let bell = egui::Button::new(
+                            RichText::new(label)
+                                .font(regular(11.5))
+                                .color(if unread == 0 { TEXT } else { ACCENT }),
+                        );
+                        if ui.add(bell).clicked() {
+                            self.model.notifications_open = true;
+                            self.model.read_notifications();
+                        }
+
                         // Выход нужен, чтобы сменить учётную запись или
-                        // исправить неверный токен.
+                        // исправить неверный токен; спрашиваем подтверждение.
                         if ui
                             .button(RichText::new("Выйти").font(regular(11.5)))
                             .on_hover_text("Забыть токен и вернуться к экрану входа")
                             .clicked()
                         {
-                            self.logout(ui.ctx());
+                            self.logout_confirm = true;
                         }
                     });
                 });
@@ -703,6 +729,151 @@ impl FastTrackerApp {
         self.search_sent = text.clone();
         let effects = self.model.search(&text);
         self.apply(effects);
+    }
+
+    /// Раз в минуту проверяет, что изменилось в задачах, где я участвую.
+    ///
+    /// Проверка идёт и при свёрнутом окне: поток работает, пока живёт
+    /// приложение.
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        if self.worker.is_none() {
+            return;
+        }
+
+        let due = self
+            .last_watch_at
+            .is_none_or(|checked| checked.elapsed() >= std::time::Duration::from_secs(60));
+        if due {
+            self.last_watch_at = Some(std::time::Instant::now());
+            let effects = self.model.check_watch();
+            self.apply(effects);
+        }
+
+        let unread = self.model.unread_notifications();
+        if unread != self.last_unread {
+            self.last_unread = unread;
+            if let Some(tray) = &mut self.tray {
+                tray.show_unread(unread);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Подтверждение выхода: токен забывается, вход придётся пройти заново.
+    fn logout_window(&mut self, ctx: &egui::Context) {
+        if !self.logout_confirm {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+
+        egui::Window::new("Выйти из учётной записи?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(
+                    RichText::new(
+                        "Токен будет забыт, доски закроются. Чтобы вернуться, \
+                         придётся войти заново.",
+                    )
+                    .font(regular(12.5))
+                    .color(TEXT),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let leave = egui::Button::new(
+                        RichText::new("Выйти")
+                            .font(regular(12.5))
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(DANGER);
+                    if ui.add(leave).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            self.logout_confirm = false;
+            self.logout(ctx);
+        } else if cancelled || !keep_open {
+            self.logout_confirm = false;
+        }
+    }
+
+    /// Список уведомлений: что изменилось в моих задачах.
+    fn notifications_window(&mut self, ctx: &egui::Context) {
+        if !self.model.notifications_open {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut close_clicked = false;
+        let mut open_issue = None;
+
+        egui::Window::new("Уведомления")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+
+                if self.model.notifications.is_empty() {
+                    ui.label(
+                        RichText::new("Пока ничего нового")
+                            .font(regular(12.5))
+                            .color(MUTED),
+                    );
+                }
+
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (index, item) in self.model.notifications.iter().enumerate() {
+                            let title = format!("{} · {}", item.key, item.title);
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("{}\n{}", item.text, title))
+                                        .font(regular(12.0)),
+                                )
+                                .wrap()
+                                .fill(if item.unread {
+                                    GHOST
+                                } else {
+                                    PANEL
+                                }),
+                            );
+                            if response.clicked() {
+                                open_issue = Some(index);
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                ui.add_space(6.0);
+                if ui.button("Закрыть").clicked() {
+                    close_clicked = true;
+                }
+            });
+
+        if let Some(index) = open_issue {
+            let effects = self.model.open_notification(index);
+            self.apply(effects);
+        }
+
+        if !keep_open || close_clicked {
+            self.model.notifications_open = false;
+            self.model.read_notifications();
+        }
     }
 
     /// Ищет задачу для связи после паузы в наборе.
@@ -1295,11 +1466,14 @@ impl eframe::App for FastTrackerApp {
         self.poll_events(ui.ctx());
         self.poll_search(ui.ctx());
         self.poll_link_search(ui.ctx());
+        self.poll_watch(ui.ctx());
         self.top_bar(ui);
         self.details_panel(ui);
         self.bottom_bar(ui);
         self.new_issue_window(ui.ctx());
         self.link_window(ui.ctx());
+        self.notifications_window(ui.ctx());
+        self.logout_window(ui.ctx());
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))

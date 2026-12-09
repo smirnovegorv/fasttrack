@@ -21,6 +21,7 @@ const TOOLTIP: &str = "FastTracker";
 /// а системный API может найти значок на панели (`Shell_NotifyIconGetRect`).
 const TRAY_GUID: u128 = 0xd4f5_c1a2_3b4c_4d5e_8f90_a1b2_c3d4_e5f6;
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray.png");
+const TRAY_ALERT_ICON: &[u8] = include_bytes!("../assets/tray_alert.png");
 const APP_ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Что пользователь просит через трей.
@@ -42,7 +43,9 @@ static REQUESTS: Mutex<Vec<TrayAction>> = Mutex::new(Vec::new());
 ///
 /// Пока структура жива, значок существует: удаляется вместе с ней.
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
+    /// Показан ли значок с точкой: переставляем только при изменении.
+    alert: bool,
 }
 
 impl std::fmt::Debug for Tray {
@@ -101,7 +104,27 @@ impl Tray {
         // Меню переезжает в значок: он же отвечает за его показ.
         let _ = (open, quit);
 
-        Ok(Self { _icon: icon })
+        Ok(Self { icon, alert: false })
+    }
+
+    /// Показывает непрочитанные уведомления: значок с точкой и счётчик
+    /// в подсказке. Меняем только при изменении, чтобы не дёргать систему.
+    pub fn show_unread(&mut self, unread: usize) {
+        let alert = unread > 0;
+        if alert != self.alert {
+            self.alert = alert;
+            let bytes = if alert { TRAY_ALERT_ICON } else { TRAY_ICON };
+            if let Ok(icon) = icon_from_png(bytes) {
+                let _ = self.icon.set_icon(Some(icon));
+            }
+        }
+
+        let tooltip = if unread == 0 {
+            TOOLTIP.to_owned()
+        } else {
+            format!("{TOOLTIP} · новых: {unread}")
+        };
+        let _ = self.icon.set_tooltip(Some(tooltip));
     }
 
     /// Забирает накопленные просьбы.

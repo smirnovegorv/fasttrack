@@ -25,6 +25,19 @@ use crate::issue_cache::{CachedIssue, IssueCache};
 /// Сколько результатов поиска запрашиваем: больше всё равно не покажем.
 const SEARCH_PAGE_SIZE: u32 = 50;
 
+/// Сколько изменившихся задач забираем за одну проверку.
+const WATCH_PAGE_SIZE: u32 = 50;
+
+/// Поля изменённой задачи: только то, что нужно для сравнения.
+const WATCH_FIELDS: [&str; 6] = [
+    "key",
+    "summary",
+    "status",
+    "assignee",
+    "updatedAt",
+    "commentWithExternalMessageCount",
+];
+
 /// Сколько задач показываем в выборе второй задачи связи.
 const LINK_SEARCH_PAGE_SIZE: u32 = 20;
 
@@ -182,6 +195,10 @@ pub enum Command {
     SearchIssues {
         text: String,
     },
+    /// Проверить изменения в задачах, где я исполнитель или наблюдатель.
+    CheckWatch {
+        since: String,
+    },
     /// Перевести задачу в статус: так работает перетаскивание между колонками.
     MoveIssue {
         key: IssueKey,
@@ -222,6 +239,10 @@ pub enum Event {
     },
     /// Найденные задачи для выбора второй задачи связи.
     IssueSearch {
+        issues: Vec<Issue>,
+    },
+    /// Изменения в моих задачах с указанного момента.
+    WatchUpdate {
         issues: Vec<Issue>,
     },
     /// Результаты поиска по доске.
@@ -900,6 +921,23 @@ fn run(
 
                 match client.search(&search) {
                     Ok(issues) => emit(&events, &ctx, Event::IssueSearch { issues }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::CheckWatch { since } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let query =
+                    format!("(Assignee: me() OR Followers: me()) AND Updated: >\"{since}\"");
+                let search = IssueQuery::new(query)
+                    .per_page(WATCH_PAGE_SIZE)
+                    .fields(WATCH_FIELDS);
+
+                match client.search(&search) {
+                    Ok(issues) => emit(&events, &ctx, Event::WatchUpdate { issues }),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

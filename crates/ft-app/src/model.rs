@@ -120,6 +120,17 @@ pub struct NewIssueForm {
     pub deadline: String,
 }
 
+/// Уведомление: что изменилось в задаче, где я участвую.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub key: IssueKey,
+    /// Заголовок задачи на момент события.
+    pub title: String,
+    /// Что именно случилось: «Новый комментарий», «Статус: … → …».
+    pub text: String,
+    pub unread: bool,
+}
+
 /// Какая вкладка открыта в диалоге связи.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LinkTab {
@@ -171,6 +182,23 @@ pub struct Dictionaries {
     pub issue_types: Vec<EntityRef>,
     /// Загружены ли справочники: до этого списки в панели пустые.
     pub loaded: bool,
+}
+
+/// Уведомление о задаче с указанным текстом.
+fn notification(issue: &Issue, text: &str) -> Notification {
+    Notification {
+        key: issue.key.clone(),
+        title: issue.summary.clone(),
+        text: text.to_owned(),
+        unread: true,
+    }
+}
+
+/// Момент в формате языка запросов Трекера: `ГГГГ-ММ-ДД ЧЧ:ММ:СС`.
+///
+/// ISO-время с часовым поясом Трекер не принимает: на него приходит 422.
+fn watch_moment(moment: chrono::DateTime<chrono::Local>) -> String {
+    moment.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Насколько хорошо задача отвечает на запрос: 0 — заголовок, 1 — текст,
@@ -227,6 +255,10 @@ pub struct BoardModel {
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
     /// Диалог добавления связи.
     pub link_dialog: LinkDialog,
+    /// Что изменилось в моих задачах: новые сверху.
+    pub notifications: Vec<Notification>,
+    /// Открыт ли список уведомлений.
+    pub notifications_open: bool,
 }
 
 impl BoardModel {
@@ -251,6 +283,8 @@ impl BoardModel {
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
             link_dialog: LinkDialog::default(),
+            notifications: Vec::new(),
+            notifications_open: false,
         }
     }
 
@@ -388,6 +422,8 @@ impl BoardModel {
                 self.notice = Some("Комментарий изменён".to_owned());
                 Vec::new()
             }
+
+            Event::WatchUpdate { issues } => self.apply_watch(issues),
 
             Event::IssueSearch { issues } => {
                 if self.link_dialog.visible {
@@ -905,6 +941,120 @@ impl BoardModel {
             comment_id,
             text,
         })]
+    }
+
+    /// Сколько уведомлений ещё не прочитано.
+    pub fn unread_notifications(&self) -> usize {
+        self.notifications.iter().filter(|item| item.unread).count()
+    }
+
+    /// Просит проверить изменения в задачах, где я исполнитель или наблюдатель.
+    pub fn check_watch(&mut self) -> Vec<Effect> {
+        let since = self
+            .config
+            .last_watch
+            .clone()
+            .unwrap_or_else(|| watch_moment(chrono::Local::now() - chrono::Duration::hours(1)));
+        vec![Effect::Worker(Command::CheckWatch { since })]
+    }
+
+    /// Сравнивает пришедшие задачи со снимком и делает уведомления.
+    ///
+    /// Первая проверка только запоминает состояние: иначе при первом запуске
+    /// посыпались бы уведомления обо всех старых изменениях.
+    pub fn apply_watch(&mut self, issues: Vec<Issue>) -> Vec<Effect> {
+        use crate::config::WatchedIssue;
+
+        let first_run = self.config.last_watch.is_none();
+        let previous: std::collections::HashMap<String, WatchedIssue> = self
+            .config
+            .watch
+            .iter()
+            .cloned()
+            .map(|item| (item.key.clone(), item))
+            .collect();
+        let me = self.myself.as_ref().map(|user| user.id.clone());
+
+        let mut fresh = Vec::new();
+        let mut snapshot = Vec::new();
+
+        for issue in &issues {
+            let key = issue.key.as_str().to_owned();
+            let assignee = issue.assignee.as_ref().map(|user| user.id.clone());
+            let assignee_name = issue
+                .assignee
+                .as_ref()
+                .map_or_else(|| "не назначен".to_owned(), |user| user.display.clone());
+            let comments = issue.comments_count;
+
+            if !first_run {
+                match previous.get(&key) {
+                    None => {
+                        if assignee.is_some() && assignee == me {
+                            fresh.push(notification(issue, "Вам назначили задачу"));
+                        }
+                    }
+                    Some(old) => {
+                        if old.status != issue.status.key {
+                            fresh.push(notification(
+                                issue,
+                                &format!(
+                                    "Статус: {} → {}",
+                                    old.status_display, issue.status.display
+                                ),
+                            ));
+                        }
+                        if comments > old.comments {
+                            fresh.push(notification(issue, "Новый комментарий"));
+                        }
+                        if old.assignee != assignee {
+                            fresh.push(notification(
+                                issue,
+                                &format!("Исполнитель: {assignee_name}"),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            snapshot.push(WatchedIssue {
+                key,
+                status: issue.status.key.clone(),
+                status_display: issue.status.display.clone(),
+                assignee,
+                comments,
+            });
+        }
+
+        // Новые сверху, старые не копим бесконечно.
+        fresh.append(&mut self.notifications);
+        fresh.truncate(50);
+        self.notifications = fresh;
+
+        self.config.watch = snapshot;
+        self.config.last_watch = Some(watch_moment(
+            chrono::Local::now() - chrono::Duration::minutes(10),
+        ));
+
+        vec![Effect::Persist]
+    }
+
+    /// Помечает уведомления прочитанными.
+    pub fn read_notifications(&mut self) {
+        for item in &mut self.notifications {
+            item.unread = false;
+        }
+    }
+
+    /// Открывает задачу из уведомления и убирает отметку «новое».
+    pub fn open_notification(&mut self, index: usize) -> Vec<Effect> {
+        let Some(item) = self.notifications.get_mut(index) else {
+            return Vec::new();
+        };
+        item.unread = false;
+        let key = item.key.clone();
+        self.notifications_open = false;
+        self.open_issue(key)
     }
 
     /// Открывает диалог добавления связи.
@@ -2705,5 +2855,151 @@ mod panel_tests {
         let open = model.open.as_ref().expect("задача открыта");
         assert_eq!(open.links.as_ref().expect("связи есть").len(), 1);
         assert!(!model.link_dialog.visible, "диалог закрылся");
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn key(value: &str) -> IssueKey {
+        IssueKey::parse(value).expect("ключ корректен")
+    }
+
+    fn issue(value: &str, status: (&str, &str), comments: u32, assignee: Option<&str>) -> Issue {
+        Issue {
+            key: key(value),
+            summary: format!("Задача {value}"),
+            description: String::new(),
+            status: EntityRef::new("1", status.0, status.1),
+            issue_type: None,
+            priority: None,
+            queue: None,
+            assignee: assignee.map(|id| User::new(id, format!("Сотрудник {id}"))),
+            created_at: None,
+            updated_at: None,
+            board_ids: Vec::new(),
+            comments_count: comments,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            cover: None,
+        }
+    }
+
+    fn model() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        let mut model = BoardModel::new(config);
+        model.myself = Some(User::new("me", "Я"));
+        model
+    }
+
+    #[test]
+    fn first_check_only_remembers_state() {
+        let mut model = model();
+
+        let effects = model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        assert!(model.notifications.is_empty(), "первый раз не шумим");
+        assert_eq!(model.config.watch.len(), 1);
+        assert!(model.config.last_watch.is_some());
+        assert!(matches!(effects.as_slice(), [Effect::Persist]));
+    }
+
+    #[test]
+    fn new_comment_and_status_change_are_reported() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        model.apply_watch(vec![issue(
+            "A-1",
+            ("inProgress", "В работе"),
+            2,
+            Some("me"),
+        )]);
+
+        let texts: Vec<&str> = model
+            .notifications
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert!(
+            texts.contains(&"Новый комментарий"),
+            "комментарий: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"Статус: Открыт → В работе"),
+            "статус: {texts:?}"
+        );
+        assert_eq!(model.unread_notifications(), 2);
+    }
+
+    #[test]
+    fn assignment_is_reported_once() {
+        let mut model = model();
+
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("other"))]);
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        let texts: Vec<&str> = model
+            .notifications
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.starts_with("Исполнитель:")),
+            "смена исполнителя: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn new_issue_assigned_to_me_is_reported() {
+        let mut model = model();
+        model.apply_watch(Vec::new());
+
+        model.apply_watch(vec![issue("A-2", ("open", "Открыт"), 0, Some("me"))]);
+
+        assert_eq!(
+            model.notifications.first().map(|item| item.text.as_str()),
+            Some("Вам назначили задачу")
+        );
+    }
+
+    #[test]
+    fn nothing_changed_gives_no_notifications() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 1, Some("me"))]);
+
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 1, Some("me"))]);
+
+        assert!(model.notifications.is_empty());
+    }
+
+    #[test]
+    fn read_clears_the_counter() {
+        let mut model = model();
+        model.apply_watch(Vec::new());
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+        assert_eq!(model.unread_notifications(), 1);
+
+        model.read_notifications();
+
+        assert_eq!(model.unread_notifications(), 0);
+        assert_eq!(model.notifications.len(), 1, "сами уведомления остаются");
+    }
+
+    #[test]
+    fn checking_uses_the_saved_moment() {
+        let mut model = model();
+        model.config.last_watch = Some("2026-12-09 10:00:00".to_owned());
+
+        let effects = model.check_watch();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::CheckWatch { since })] if since == "2026-12-09 10:00:00"
+        ));
     }
 }

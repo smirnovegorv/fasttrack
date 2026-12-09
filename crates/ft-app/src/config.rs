@@ -29,6 +29,21 @@ pub const OAUTH_REDIRECT_ENV: &str = "FASTTRACKER_OAUTH_REDIRECT";
 /// было сверить с настройками OAuth-приложения.
 pub const DEFAULT_REDIRECT: &str = "http://127.0.0.1:21332/callback";
 
+/// Состояние задачи в прошлую проверку: по нему видно, что изменилось.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedIssue {
+    pub key: String,
+    #[serde(default)]
+    pub status: String,
+    /// Название статуса для текста уведомления.
+    #[serde(default)]
+    pub status_display: String,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub comments: u32,
+}
+
 /// Организация, которую пользователь добавил вручную.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedOrganization {
@@ -68,6 +83,12 @@ pub struct Config {
     /// не дожидаясь списка досок.
     #[serde(default)]
     pub board_name: Option<String>,
+    /// Когда последний раз проверяли изменения в своих задачах.
+    #[serde(default)]
+    pub last_watch: Option<String>,
+    /// Задачи, за которыми следим: снимок на момент прошлой проверки.
+    #[serde(default)]
+    pub watch: Vec<WatchedIssue>,
     /// Идентификатор OAuth-приложения Яндекса для входа через браузер.
     ///
     /// Выдаётся при регистрации приложения на `oauth.yandex.ru`.
