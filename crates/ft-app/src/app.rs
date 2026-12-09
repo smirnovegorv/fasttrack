@@ -298,6 +298,36 @@ impl FastTrackerApp {
                     {
                         self.model.open_new_issue();
                     }
+
+                    // Сортировка доски: критерий и направление.
+                    let sort = self.model.sort;
+                    ui.menu_button(
+                        RichText::new(format!("Сортировка: {}", sort.title())).font(regular(12.0)),
+                        |ui| {
+                            for key in [
+                                crate::model::SortKey::Created,
+                                crate::model::SortKey::Updated,
+                                crate::model::SortKey::Priority,
+                            ] {
+                                let picked = sort.key == key;
+                                if ui.selectable_label(picked, key.title()).clicked() {
+                                    self.model.set_sort(key);
+                                    ui.close();
+                                }
+                            }
+
+                            ui.separator();
+                            let direction = if sort.descending {
+                                "по возрастанию"
+                            } else {
+                                "по убыванию"
+                            };
+                            if ui.button(direction).clicked() {
+                                self.model.toggle_sort_direction();
+                                ui.close();
+                            }
+                        },
+                    );
                 });
             });
     }
@@ -329,11 +359,11 @@ impl FastTrackerApp {
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let dictionaries = &model.dictionaries;
+                let active = model.active_users();
                 let me = model.myself.clone();
-                model
-                    .open
-                    .as_mut()
-                    .and_then(|open| issue_panel::show(ui, open, images, dictionaries, me.as_ref()))
+                model.open.as_mut().and_then(|open| {
+                    issue_panel::show(ui, open, images, dictionaries, &active, me.as_ref())
+                })
             });
 
         match response.inner {
@@ -524,29 +554,17 @@ impl FastTrackerApp {
                         .map_or("не назначен".to_owned(), |user| {
                             user.display.clone()
                         });
-                    egui::ComboBox::from_id_salt("new_assignee")
-                        .selected_text(RichText::new(selected).font(regular(12.0)))
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.model.form.assignee.is_empty(),
-                                    "не назначен",
-                                )
-                                .clicked()
-                            {
-                                self.model.form.assignee.clear();
-                            }
-                            for user in &dictionaries.users {
-                                let Some(login) = user.login.clone() else {
-                                    continue;
-                                };
-                                let picked = self.model.form.assignee == login;
-                                if ui.selectable_label(picked, &user.display).clicked() {
-                                    self.model.form.assignee = login;
-                                }
-                            }
-                        });
+                    let active = self.model.active_users();
+                    if let Some(choice) = crate::widgets::assignee_combo(
+                        ui,
+                        "new_assignee",
+                        &selected,
+                        &self.model.form.assignee,
+                        &dictionaries.users,
+                        &active,
+                    ) {
+                        self.model.form.assignee = choice.unwrap_or_default();
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -628,10 +646,12 @@ impl FastTrackerApp {
         };
 
         let organization = self.model.organization().unwrap_or_default().to_owned();
+        // Задачи в выбранном порядке: колонки сохраняют его внутри себя.
+        let issues = self.model.sorted_issues();
         let action = board_view::show(
             ui,
             &board,
-            &self.model.issues,
+            &issues,
             &self.images,
             &organization,
             self.model.selected.as_ref(),

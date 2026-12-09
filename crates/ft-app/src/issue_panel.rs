@@ -11,7 +11,7 @@ use ft_core::IssueKey;
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
-use crate::widgets::{attachment_tile, avatar, icon_button, Icon};
+use crate::widgets::{assignee_combo, attachment_tile, avatar, icon_button, Icon};
 
 #[derive(Debug)]
 pub enum PanelAction {
@@ -57,6 +57,7 @@ pub fn show(
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
     dictionaries: &Dictionaries,
+    active: &std::collections::HashSet<String>,
     me: Option<&ft_core::User>,
 ) -> Option<PanelAction> {
     let mut action = None;
@@ -161,7 +162,7 @@ pub fn show(
 
                     if open.parameters_open {
                         ui.add_space(10.0);
-                        if let Some(next) = fields_block(ui, open, dictionaries) {
+                        if let Some(next) = fields_block(ui, open, dictionaries, active) {
                             action = Some(next);
                         }
                     }
@@ -188,6 +189,7 @@ fn fields_block(
     ui: &mut egui::Ui,
     open: &mut OpenIssue,
     dictionaries: &Dictionaries,
+    active: &std::collections::HashSet<String>,
 ) -> Option<PanelAction> {
     let Some(issue) = &open.issue else {
         return None;
@@ -231,22 +233,16 @@ fn fields_block(
                     .color(MUTED),
             );
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("assignee_combo")
-                    .selected_text(RichText::new(&assignee_display).font(regular(12.5)))
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for user in &dictionaries.users {
-                            let Some(login) = user.login.clone() else {
-                                continue;
-                            };
-                            if ui
-                                .selectable_label(login == assignee_login, &user.display)
-                                .clicked()
-                            {
-                                action = Some(PanelAction::SetAssignee(Some(login)));
-                            }
-                        }
-                    });
+                if let Some(choice) = assignee_combo(
+                    ui,
+                    "assignee_combo",
+                    &assignee_display,
+                    &assignee_login,
+                    &dictionaries.users,
+                    active,
+                ) {
+                    action = Some(PanelAction::SetAssignee(choice));
+                }
                 if !assignee_login.is_empty() && ui.small_button("снять").clicked() {
                     action = Some(PanelAction::SetAssignee(None));
                 }
@@ -449,20 +445,15 @@ fn description_section(
         return action;
     }
 
+    // В обычном режиме текст рисуется как есть, без рамки: рамка — признак
+    // того, что поле можно править, и появляется только в редакторе.
     let attachments = open.attachments.as_deref().unwrap_or(&[]);
-    Frame::NONE
-        .fill(PANEL)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, BORDER))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            let context = DescriptionContext {
-                issue: &key,
-                attachments,
-                images,
-            };
-            description::show(ui, &description, &context);
-        });
+    let context = DescriptionContext {
+        issue: &key,
+        attachments,
+        images,
+    };
+    description::show(ui, &description, &context);
 
     action
 }

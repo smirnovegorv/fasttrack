@@ -36,15 +36,23 @@ pub enum Startup {
 
 /// Пытается стать единственным экземпляром.
 pub fn acquire() -> Startup {
-    match TcpListener::bind(ADDRESS) {
+    start(ADDRESS).0
+}
+
+/// То же, но с явным адресом: тест берёт свободный порт.
+fn start(address: &str) -> (Startup, Option<u16>) {
+    match TcpListener::bind(address) {
         Ok(listener) => {
+            let port = listener.local_addr().ok().map(|address| address.port());
             std::thread::spawn(move || listen(listener));
-            Startup::Primary
+            (Startup::Primary, port)
         }
         // Порт занят: скорее всего это уже работающее приложение.
         Err(_) => {
-            ask_to_show();
-            Startup::AlreadyRunning
+            if let Ok(address) = address.parse_socket_address() {
+                ask_to_show(address.port());
+            }
+            (Startup::AlreadyRunning, None)
         }
     }
 }
@@ -63,8 +71,8 @@ pub fn take_show_request() -> bool {
 }
 
 /// Просит работающее приложение показать окно.
-fn ask_to_show() {
-    let Ok(mut stream) = TcpStream::connect(ADDRESS) else {
+fn ask_to_show(port: u16) {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -95,21 +103,33 @@ fn listen(listener: TcpListener) {
     }
 }
 
+/// Порт из строки адреса вида `127.0.0.1:43917`.
+trait SocketAddress {
+    fn parse_socket_address(&self) -> Result<std::net::SocketAddr, ()>;
+}
+
+impl SocketAddress for str {
+    fn parse_socket_address(&self) -> Result<std::net::SocketAddr, ()> {
+        self.parse().map_err(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn second_launch_asks_to_show_and_stops() {
-        // Первый запуск занимает порт.
-        assert_eq!(acquire(), Startup::Primary);
+        // Свободный порт: тест не зависит от того, запущено ли приложение.
+        let (first, port) = start("127.0.0.1:0");
+        assert_eq!(first, Startup::Primary);
+        let port = port.expect("порт известен");
         let _ = take_show_request();
 
-        // Второй видит занятый порт и просит показать окно.
-        assert_eq!(acquire(), Startup::AlreadyRunning);
+        let (second, _) = start(&format!("127.0.0.1:{port}"));
+        assert_eq!(second, Startup::AlreadyRunning);
 
-        // Просьба доходит до первого экземпляра: слушающий поток успевает
-        // её принять за доли секунды.
+        // Просьба доходит до первого экземпляра.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             if take_show_request() {

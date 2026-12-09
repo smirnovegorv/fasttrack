@@ -348,43 +348,63 @@ fn card(
 
         Frame::NONE
             .inner_margin(Margin::same(12))
-            .show(ui, |ui| card_body(ui, issue));
+            .show(ui, |ui| card_body(ui, issue))
+            .inner
     });
 
-    let id = ui.make_persistent_id(("card", issue.key.as_str()));
-    let response = ui.interact(inner.response.rect, id, Sense::click_and_drag());
+    let header = inner.inner;
 
-    // Отсюда начинается перетаскивание: колонка-приёмник увидит этот payload.
-    response.dnd_set_drag_payload(CardDrag {
+    // Вся карточка — клик: курсор-рука, как у ссылки.
+    let body = ui.interact(
+        inner.response.rect,
+        ui.make_persistent_id(("card", issue.key.as_str())),
+        Sense::click(),
+    );
+
+    // Перетаскивание — только за заголовок: там же значок с полосками.
+    let grip = ui.interact(
+        header,
+        ui.make_persistent_id(("card_head", issue.key.as_str())),
+        Sense::click_and_drag(),
+    );
+    grip.dnd_set_drag_payload(CardDrag {
         key: issue.key.clone(),
     });
 
-    if response.hovered() && !response.dragged() {
+    if grip.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if grip.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    } else if body.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     ui.add_space(CARD_GAP);
-    response.clicked()
+    body.clicked()
 }
 
-fn card_body(ui: &mut egui::Ui, issue: &Issue) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(issue.key.as_str())
-                .font(mono(11.0))
-                .color(MUTED),
-        );
+fn card_body(ui: &mut egui::Ui, issue: &Issue) -> Rect {
+    let header = ui
+        .horizontal(|ui| {
+            ui.label(
+                RichText::new(issue.key.as_str())
+                    .font(mono(11.0))
+                    .color(MUTED),
+            );
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(priority) = &issue.priority {
-                ui.label(
-                    RichText::new(&priority.display)
-                        .font(regular(10.5))
-                        .color(priority_color(&priority.key)),
-                );
-            }
-        });
-    });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                drag_grip(ui);
+                if let Some(priority) = &issue.priority {
+                    ui.label(
+                        RichText::new(&priority.display)
+                            .font(regular(10.5))
+                            .color(priority_color(&priority.key)),
+                    );
+                }
+            });
+        })
+        .response
+        .rect;
 
     ui.add_space(4.0);
     ui.label(
@@ -431,6 +451,25 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) {
             }
         });
     });
+
+    header
+}
+
+/// Значок с полосками: за него карточку удобно тянуть.
+fn drag_grip(ui: &mut egui::Ui) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+    let color = if response.hovered() { TEXT } else { MUTED };
+
+    for index in 0..3 {
+        let y = rect.center().y - 3.0 + index as f32 * 3.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.center().x - 4.0, y),
+                egui::pos2(rect.center().x + 4.0, y),
+            ],
+            Stroke::new(1.4, color),
+        );
+    }
 }
 
 /// Подсказка под курсором: какую задачу тащат.

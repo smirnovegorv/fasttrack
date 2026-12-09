@@ -39,6 +39,121 @@ pub fn brand(ui: &mut egui::Ui) {
     });
 }
 
+/// Служебная учётная запись: робот Трекера или бот.
+///
+/// Такие записи не выбирают исполнителем — прячем их из списков.
+pub fn is_service_account(user: &User) -> bool {
+    let login = user.login.as_deref().unwrap_or_default().to_lowercase();
+    let display = user.display.to_lowercase();
+
+    login.contains("robot")
+        || login.ends_with("-bot")
+        || display.contains("робот")
+        || display.contains("bot ")
+        || display.ends_with("бот")
+}
+
+/// Выбор исполнителя: поиск по имени и логину, без роботов, активные на доске
+/// сверху.
+///
+/// Возвращает выбор, если пользователь его сделал: `Some(None)` — «не назначен».
+pub fn assignee_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: &str,
+    selected_login: &str,
+    users: &[User],
+    active: &std::collections::HashSet<String>,
+) -> Option<Option<String>> {
+    let mut choice = None;
+
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(egui::RichText::new(current).font(crate::theme::regular(12.5)))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            let search_id = ui.scope_id().with("assignee_query");
+            let mut query = ui
+                .data(|data| data.get_temp::<String>(search_id))
+                .unwrap_or_default();
+
+            ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .desired_width(240.0)
+                    .hint_text("Поиск: имя или логин"),
+            );
+            ui.data_mut(|data| data.insert_temp(search_id, query.clone()));
+            ui.separator();
+
+            if ui
+                .selectable_label(selected_login.is_empty(), "не назначен")
+                .clicked()
+            {
+                choice = Some(None);
+            }
+
+            let needle = query.trim().to_lowercase();
+            let mut suitable: Vec<&User> = users
+                .iter()
+                .filter(|user| !is_service_account(user))
+                .filter(|user| {
+                    needle.is_empty()
+                        || user.display.to_lowercase().contains(&needle)
+                        || user
+                            .login
+                            .as_deref()
+                            .is_some_and(|login| login.to_lowercase().contains(&needle))
+                })
+                .collect();
+
+            // Активные на доске — вперёд, остальные следом в исходном порядке.
+            suitable.sort_by_key(|user| u8::from(!active.contains(&user.id)));
+
+            let mut shown_active = false;
+            let mut shown_others = false;
+
+            for user in suitable {
+                let Some(login) = user.login.clone() else {
+                    continue;
+                };
+                let here = active.contains(&user.id);
+
+                if here && !shown_active {
+                    shown_active = true;
+                    ui.label(
+                        egui::RichText::new("Работают на этой доске")
+                            .font(crate::theme::regular(10.5))
+                            .color(crate::theme::MUTED),
+                    );
+                }
+                if !here && !shown_others {
+                    shown_others = true;
+                    ui.label(
+                        egui::RichText::new("Остальные сотрудники")
+                            .font(crate::theme::regular(10.5))
+                            .color(crate::theme::MUTED),
+                    );
+                }
+
+                let picked = selected_login == login;
+                if ui.selectable_label(picked, &user.display).clicked() {
+                    choice = Some(Some(login));
+                }
+            }
+
+            if shown_active || shown_others {
+                return;
+            }
+
+            ui.label(
+                egui::RichText::new("Никого не нашли")
+                    .font(crate::theme::regular(11.5))
+                    .color(crate::theme::MUTED),
+            );
+        });
+
+    choice
+}
+
 /// Значок вложения: плитка с картинкой или файлом, имя — в подсказке.
 ///
 /// Вложения показываются строкой мелких плиток: столбец с именами занимал
@@ -439,6 +554,23 @@ mod tests {
         assert_ne!(status_color(Some("done")), status_color(Some("cancelled")));
         assert_eq!(status_color(Some("new")), status_color(None));
         assert_eq!(status_color(Some("странное")), MUTED);
+    }
+
+    #[test]
+    fn robots_are_not_offered_as_assignee() {
+        let robot = User::new("1", "Трекер-робот");
+        let bot = User {
+            login: Some("tracker-robot".to_owned()),
+            ..User::new("2", "Служба")
+        };
+        let person = User {
+            login: Some("ivan.petrov".to_owned()),
+            ..User::new("3", "Иван Петров")
+        };
+
+        assert!(is_service_account(&robot));
+        assert!(is_service_account(&bot));
+        assert!(!is_service_account(&person));
     }
 
     #[test]

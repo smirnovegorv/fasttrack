@@ -120,6 +120,57 @@ pub struct NewIssueForm {
     pub deadline: String,
 }
 
+/// По чему сортируются задачи на доске.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SortKey {
+    /// Дата создания: по умолчанию старые сверху.
+    #[default]
+    Created,
+    /// Дата последнего изменения.
+    Updated,
+    /// Приоритет: важные выше.
+    Priority,
+}
+
+impl SortKey {
+    /// Подпись для меню.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Created => "по дате создания",
+            Self::Updated => "по последнему изменению",
+            Self::Priority => "по приоритету",
+        }
+    }
+}
+
+/// Как сортировать: критерий и направление.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardSort {
+    pub key: SortKey,
+    /// По убыванию: новые выше, приоритет от низкого к высокому.
+    pub descending: bool,
+}
+
+impl Default for BoardSort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Created,
+            descending: false,
+        }
+    }
+}
+
+impl BoardSort {
+    /// Подпись кнопки в шапке: критерий и стрелка направления.
+    pub fn title(self) -> String {
+        format!(
+            "{} {}",
+            self.key.title(),
+            if self.descending { "↓" } else { "↑" }
+        )
+    }
+}
+
 /// Уведомление: что изменилось в задаче, где я участвую.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
@@ -182,6 +233,37 @@ pub struct Dictionaries {
     pub issue_types: Vec<EntityRef>,
     /// Загружены ли справочники: до этого списки в панели пустые.
     pub loaded: bool,
+}
+
+/// Сравнение моментов: задачи без даты уходят в конец в любом порядке.
+fn compare_moments(
+    left: Option<chrono::DateTime<chrono::FixedOffset>>,
+    right: Option<chrono::DateTime<chrono::FixedOffset>>,
+) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Место приоритета: чем меньше число, тем важнее задача.
+fn priority_rank(issue: &Issue) -> u8 {
+    match issue
+        .priority
+        .as_ref()
+        .map(|priority| priority.key.as_str())
+    {
+        Some("blocker") => 0,
+        Some("critical") => 1,
+        Some("important") => 2,
+        Some("normal") => 3,
+        Some("minor") => 4,
+        Some("minimal") => 5,
+        Some("trivial") => 6,
+        _ => 7,
+    }
 }
 
 /// Уведомление о задаче с указанным текстом.
@@ -255,6 +337,8 @@ pub struct BoardModel {
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
     /// Диалог добавления связи.
     pub link_dialog: LinkDialog,
+    /// Как отсортированы задачи на доске.
+    pub sort: BoardSort,
     /// Что изменилось в моих задачах: новые сверху.
     pub notifications: Vec<Notification>,
     /// Открыт ли список уведомлений.
@@ -283,6 +367,7 @@ impl BoardModel {
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
             link_dialog: LinkDialog::default(),
+            sort: BoardSort::default(),
             notifications: Vec::new(),
             notifications_open: false,
         }
@@ -941,6 +1026,58 @@ impl BoardModel {
             comment_id,
             text,
         })]
+    }
+
+    /// Кто встречается на доске: исполнители и авторы задач.
+    ///
+    /// По этому набору список исполнителей сначала показывает тех, кто здесь
+    /// действительно работает, а не всех сотрудников организации.
+    pub fn active_users(&self) -> std::collections::HashSet<String> {
+        let mut active = std::collections::HashSet::new();
+        for issue in &self.issues {
+            if let Some(user) = &issue.assignee {
+                active.insert(user.id.clone());
+            }
+        }
+        active
+    }
+
+    /// Выбирает критерий сортировки; повторный выбор переключает направление.
+    pub fn set_sort(&mut self, key: SortKey) {
+        if self.sort.key == key {
+            self.sort.descending = !self.sort.descending;
+        } else {
+            self.sort = BoardSort {
+                key,
+                descending: false,
+            };
+        }
+    }
+
+    /// Переключает направление сортировки.
+    pub fn toggle_sort_direction(&mut self) {
+        self.sort.descending = !self.sort.descending;
+    }
+
+    /// Задачи доски в порядке сортировки.
+    pub fn sorted_issues(&self) -> Vec<Issue> {
+        let mut issues = self.issues.clone();
+        let descending = self.sort.descending;
+
+        issues.sort_by(|left, right| {
+            let ordering = match self.sort.key {
+                SortKey::Created => compare_moments(left.created_at, right.created_at),
+                SortKey::Updated => compare_moments(left.updated_at, right.updated_at),
+                SortKey::Priority => priority_rank(left).cmp(&priority_rank(right)),
+            };
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+
+        issues
     }
 
     /// Сколько уведомлений ещё не прочитано.
@@ -3001,5 +3138,123 @@ mod watch_tests {
             effects.as_slice(),
             [Effect::Worker(Command::CheckWatch { since })] if since == "2026-12-09 10:00:00"
         ));
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn key(value: &str) -> IssueKey {
+        IssueKey::parse(value).expect("ключ корректен")
+    }
+
+    fn moment(day: u32) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::FixedOffset::east_opt(3 * 3600)
+            .expect("часовой пояс")
+            .with_ymd_and_hms(2026, 12, day, 10, 0, 0)
+            .single()
+            .expect("момент существует")
+    }
+
+    fn issue(value: &str, created: u32, updated: u32, priority: Option<&str>) -> Issue {
+        Issue {
+            key: key(value),
+            summary: format!("Задача {value}"),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: priority.map(|key| EntityRef::new("1", key, key)),
+            queue: None,
+            assignee: None,
+            created_at: Some(moment(created)),
+            updated_at: Some(moment(updated)),
+            board_ids: Vec::new(),
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            cover: None,
+        }
+    }
+
+    fn model() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: Vec::new(),
+                use_ranking: false,
+            },
+            issues: vec![
+                issue("A-2", 2, 9, Some("trivial")),
+                issue("A-3", 3, 8, Some("critical")),
+                issue("A-1", 1, 7, Some("normal")),
+            ],
+            has_more: false,
+        });
+        model
+    }
+
+    fn keys(model: &BoardModel) -> Vec<String> {
+        model
+            .sorted_issues()
+            .iter()
+            .map(|issue| issue.key.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn default_order_is_oldest_first() {
+        let model = model();
+        assert_eq!(keys(&model), ["A-1", "A-2", "A-3"]);
+    }
+
+    #[test]
+    fn direction_toggles_and_newest_goes_first() {
+        let mut model = model();
+        model.set_sort(SortKey::Created);
+        assert!(model.sort.descending);
+        assert_eq!(keys(&model), ["A-3", "A-2", "A-1"]);
+
+        model.toggle_sort_direction();
+        assert_eq!(keys(&model), ["A-1", "A-2", "A-3"]);
+    }
+
+    #[test]
+    fn sorting_by_update_and_priority() {
+        let mut model = model();
+        model.set_sort(SortKey::Updated);
+        assert_eq!(keys(&model), ["A-1", "A-3", "A-2"], "по времени изменения");
+
+        model.set_sort(SortKey::Priority);
+        assert_eq!(keys(&model), ["A-3", "A-1", "A-2"], "важные выше");
+    }
+
+    #[test]
+    fn active_users_come_from_the_board() {
+        let mut model = model();
+
+        assert!(model.active_users().is_empty(), "исполнителей нет");
+
+        let mut assigned = issue("A-1", 1, 1, None);
+        assigned.assignee = Some(User::new("42", "Иван"));
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: Vec::new(),
+                use_ranking: false,
+            },
+            issues: vec![assigned],
+            has_more: false,
+        });
+
+        assert!(model.active_users().contains("42"));
     }
 }
