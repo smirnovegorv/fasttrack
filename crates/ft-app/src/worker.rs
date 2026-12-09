@@ -199,6 +199,17 @@ pub enum Command {
     CheckWatch {
         since: String,
     },
+    /// Удалить вложение задачи.
+    RemoveAttachment {
+        key: IssueKey,
+        attachment_id: String,
+    },
+    /// Скачать вложение в файл.
+    DownloadAttachment {
+        name: String,
+        url: String,
+        path: std::path::PathBuf,
+    },
     /// Перевести задачу в статус: так работает перетаскивание между колонками.
     MoveIssue {
         key: IssueKey,
@@ -244,6 +255,16 @@ pub enum Event {
     /// Изменения в моих задачах с указанного момента.
     WatchUpdate {
         issues: Vec<Issue>,
+    },
+    /// Вложение удалено.
+    AttachmentRemoved {
+        key: IssueKey,
+        attachment_id: String,
+    },
+    /// Вложение сохранено на диск.
+    AttachmentSaved {
+        name: String,
+        path: std::path::PathBuf,
     },
     /// Результаты поиска по доске.
     BoardSearch {
@@ -921,6 +942,38 @@ fn run(
 
                 match client.search(&search) {
                     Ok(issues) => emit(&events, &ctx, Event::IssueSearch { issues }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::RemoveAttachment { key, attachment_id } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
+                match writer.remove_attachment(&key, &attachment_id) {
+                    Ok(()) => emit(
+                        &events,
+                        &ctx,
+                        Event::AttachmentRemoved { key, attachment_id },
+                    ),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::DownloadAttachment { name, url, path } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                match client.download(&url).and_then(|bytes| {
+                    std::fs::write(&path, bytes).map_err(|error| ft_api::ApiError::Rejected {
+                        status: 0,
+                        message: format!("не удалось записать файл: {error}"),
+                    })
+                }) {
+                    Ok(()) => emit(&events, &ctx, Event::AttachmentSaved { name, path }),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

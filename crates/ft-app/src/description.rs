@@ -16,24 +16,9 @@ use ft_wiki::{Block, Inline, ListItem};
 
 use crate::theme::*;
 
-/// Ключ кеша картинки из описания.
-pub fn image_key(issue: &IssueKey, attachment_id: u64) -> String {
-    format!("inline:{issue}:{attachment_id}")
-}
-
-/// Достаёт номер вложения из адреса картинки.
-///
-/// Трекер хранит в описании относительные адреса вида
-/// `/ajax/v2/attachments/1311?inline=true`, а скачать файл можно по адресу
-/// из списка вложений задачи.
-pub fn attachment_id_from_source(source: &str) -> Option<u64> {
-    let start = source.find("attachments/")? + "attachments/".len();
-    let digits: String = source[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
-}
+// Ключи кеша и разбор адресов картинок живут в `attachments`: те же ключи
+// нужны плиткам вложений и окну просмотра.
+pub use crate::attachments::{attachment_id_from_source, image_key};
 
 /// Что нужно отрисовке, кроме самого текста.
 pub struct DescriptionContext<'a> {
@@ -43,19 +28,24 @@ pub struct DescriptionContext<'a> {
     pub images: &'a HashMap<String, egui::TextureHandle>,
 }
 
-pub fn show(ui: &mut Ui, text: &str, context: &DescriptionContext<'_>) {
+/// Рисует разметку и возвращает номер вложения, по картинке которого щёлкнули.
+pub fn show(ui: &mut Ui, text: &str, context: &DescriptionContext<'_>) -> Option<u64> {
     let document = ft_wiki::parse(text);
-    blocks(ui, &document.blocks, context);
+    blocks(ui, &document.blocks, context)
 }
 
-fn blocks(ui: &mut Ui, blocks: &[Block], context: &DescriptionContext<'_>) {
+fn blocks(ui: &mut Ui, blocks: &[Block], context: &DescriptionContext<'_>) -> Option<u64> {
+    let mut clicked = None;
     for block in blocks {
-        block_view(ui, block, context);
+        if let Some(id) = block_view(ui, block, context) {
+            clicked = Some(id);
+        }
         ui.add_space(6.0);
     }
+    clicked
 }
 
-fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) {
+fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> Option<u64> {
     match block {
         Block::Heading { level, content } => {
             let size = match level {
@@ -102,9 +92,11 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) {
         }
         Block::Table(rows) => table(ui, rows),
         Block::Image { source, alt, width } => {
-            image(ui, source, alt, *width, context);
+            return image(ui, source, alt, *width, context);
         }
     }
+
+    None
 }
 
 fn list(ui: &mut Ui, ordered: bool, items: &[ListItem], context: &DescriptionContext<'_>) {
@@ -152,7 +144,7 @@ fn image(
     alt: &str,
     width: Option<u32>,
     context: &DescriptionContext<'_>,
-) {
+) -> Option<u64> {
     let texture = attachment_id_from_source(source)
         .filter(|id| {
             context
@@ -160,11 +152,15 @@ fn image(
                 .iter()
                 .any(|attachment| attachment.id == id.to_string())
         })
-        .and_then(|id| context.images.get(&image_key(context.issue, id)));
+        .and_then(|id| {
+            context
+                .images
+                .get(&image_key(context.issue, &id.to_string()))
+        });
 
     let Some(texture) = texture else {
         placeholder(ui, alt);
-        return;
+        return None;
     };
 
     let native = texture.resolution_vec2();
@@ -178,7 +174,24 @@ fn image(
         1.0
     };
 
-    ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+    // Картинка кликабельна: открывает окно просмотра вложения.
+    let response = ui
+        .add(
+            egui::Image::new(texture)
+                .fit_to_exact_size(native * scale)
+                .sense(Sense::click()),
+        )
+        .on_hover_text("Открыть превью");
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if response.clicked() {
+        return attachment_id_from_source(source);
+    }
+
+    None
 }
 
 /// Заглушка на месте ещё не загруженной картинки.
@@ -450,6 +463,6 @@ mod tests {
     #[test]
     fn image_key_is_stable_for_issue() {
         let key = IssueKey::parse("ARCHGAN-5").expect("ключ корректен");
-        assert_eq!(image_key(&key, 1311), "inline:ARCHGAN-5:1311");
+        assert_eq!(image_key(&key, "1311"), "inline:ARCHGAN-5:1311");
     }
 }

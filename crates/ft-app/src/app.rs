@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
 use ft_api::OrgKind;
+use ft_core::Attachment;
 use ft_images::DecodedImage;
 
 use crate::board_view::{self, BoardAction};
@@ -412,6 +413,16 @@ impl FastTrackerApp {
                 self.apply(effects);
             }
             Some(PanelAction::CancelCommentEdit) => self.model.cancel_comment_edit(),
+            Some(PanelAction::OpenAttachment(attachment)) => {
+                let effects = self.model.open_preview(&attachment);
+                self.apply(effects);
+            }
+            Some(PanelAction::DownloadAttachment(attachment)) => {
+                self.save_attachment(&attachment);
+            }
+            Some(PanelAction::RemoveAttachment(attachment)) => {
+                self.model.ask_remove_attachment(&attachment);
+            }
             Some(PanelAction::OpenLinkDialog) => self.model.open_link_dialog(),
             Some(PanelAction::ChangeLinkType {
                 link_id,
@@ -777,6 +788,165 @@ impl FastTrackerApp {
             }
             ctx.request_repaint();
         }
+    }
+
+    /// Окно просмотра вложения: картинка целиком или заглушка для прочих
+    /// форматов, рядом — «Скачать» и «Закрыть».
+    fn preview_window(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.model.preview.clone() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut close = false;
+        let mut download = false;
+
+        egui::Window::new(if preview.attachment.name.is_empty() {
+            "Вложение".to_owned()
+        } else {
+            preview.attachment.name.clone()
+        })
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut keep_open)
+        .show(ctx, |ui| {
+            ui.set_max_width(760.0);
+
+            if preview.attachment.is_image() {
+                let full =
+                    crate::attachments::full_image_key(&preview.issue, &preview.attachment.id);
+                let thumb = crate::attachments::image_key(&preview.issue, &preview.attachment.id);
+                let texture = self.images.get(&full).or_else(|| self.images.get(&thumb));
+
+                match texture {
+                    Some(texture) => {
+                        let native = texture.resolution_vec2();
+                        let limit = egui::Vec2::new(720.0, 540.0);
+                        let scale = (limit.x / native.x).min(limit.y / native.y).min(1.0);
+                        ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Загружаю картинку…")
+                                    .font(regular(12.5))
+                                    .color(MUTED),
+                            );
+                        });
+                    }
+                }
+            } else {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Превью этого формата пока не поддерживается")
+                            .font(regular(13.0))
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            preview.attachment.name,
+                            crate::attachments::human_size(preview.attachment.size)
+                        ))
+                        .font(regular(12.0))
+                        .color(TEXT),
+                    );
+                });
+                ui.add_space(24.0);
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Скачать").font(regular(12.5)))
+                    .clicked()
+                {
+                    download = true;
+                }
+                if ui
+                    .button(RichText::new("Закрыть").font(regular(12.5)))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+
+        if download {
+            self.save_attachment(&preview.attachment);
+        }
+
+        if close || !keep_open {
+            self.model.close_preview();
+        }
+    }
+
+    /// Подтверждение удаления вложения: файл пропадёт из задачи.
+    fn remove_attachment_window(&mut self, ctx: &egui::Context) {
+        let Some(attachment) = self.model.confirm_remove.clone() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+
+        egui::Window::new("Удалить вложение?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Файл «{}» будет удалён из задачи. Вернуть его не получится.",
+                        attachment.name
+                    ))
+                    .font(regular(12.5))
+                    .color(TEXT),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let remove = egui::Button::new(
+                        RichText::new("Удалить")
+                            .font(regular(12.5))
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(DANGER);
+                    if ui.add(remove).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            let effects = self.model.remove_attachment();
+            self.apply(effects);
+        } else if cancelled || !keep_open {
+            self.model.confirm_remove = None;
+        }
+    }
+
+    /// Спрашивает, куда сохранить вложение, и отдаёт загрузку воркеру.
+    fn save_attachment(&mut self, attachment: &Attachment) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&attachment.name)
+            .save_file()
+        else {
+            return;
+        };
+
+        let effects = self.model.download_attachment(attachment, path);
+        self.apply(effects);
     }
 
     /// Подтверждение выхода: токен забывается, вход придётся пройти заново.
@@ -1493,6 +1663,8 @@ impl eframe::App for FastTrackerApp {
         self.new_issue_window(ui.ctx());
         self.link_window(ui.ctx());
         self.notifications_window(ui.ctx());
+        self.preview_window(ui.ctx());
+        self.remove_attachment_window(ui.ctx());
         self.logout_window(ui.ctx());
 
         egui::CentralPanel::default()

@@ -5,6 +5,7 @@
 
 mod app;
 mod args;
+mod attachments;
 mod board_view;
 mod config;
 mod description;

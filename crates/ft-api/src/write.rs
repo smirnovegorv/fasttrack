@@ -138,6 +138,18 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
         Ok(convert::comment(dto))
     }
 
+    /// Удалить вложение задачи.
+    pub fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), ApiError> {
+        self.client.send(
+            Method::Delete,
+            &format!("/issues/{key}/attachments/{attachment_id}"),
+            &[],
+            None,
+            RequestClass::General,
+        )?;
+        Ok(())
+    }
+
     /// Изменить текст комментария.
     pub fn update_comment(
         &self,

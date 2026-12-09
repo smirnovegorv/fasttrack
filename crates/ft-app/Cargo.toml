@@ -8,6 +8,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+# Системный диалог «Сохранить как» для вложений.
+rfd = { version = "0.18", default-features = false }
 ft-core = { path = "../ft-core" }
 ft-api = { path = "../ft-api" }
 ft-images = { path = "../ft-images" }

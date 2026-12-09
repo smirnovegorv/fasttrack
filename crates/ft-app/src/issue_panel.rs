@@ -6,12 +6,12 @@ use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, TextEdit,
 };
-use ft_core::IssueKey;
+use ft_core::{Attachment, IssueKey};
 
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
-use crate::widgets::{assignee_combo, attachment_tile, avatar, icon_button, Icon};
+use crate::widgets::{assignee_combo, avatar, icon_button, Icon};
 
 #[derive(Debug)]
 pub enum PanelAction {
@@ -38,6 +38,12 @@ pub enum PanelAction {
     SaveCommentEdit,
     /// Отменить правку комментария.
     CancelCommentEdit,
+    /// Открыть окно просмотра вложения.
+    OpenAttachment(Attachment),
+    /// Сохранить вложение на диск.
+    DownloadAttachment(Attachment),
+    /// Удалить вложение (с подтверждением).
+    RemoveAttachment(Attachment),
     /// Открыть диалог добавления связи.
     OpenLinkDialog,
     /// Сменить тип связи: связь пересоздаётся с тем же адресатом.
@@ -168,13 +174,15 @@ pub fn show(
                     }
 
                     ui.add_space(16.0);
-                    attachments(ui, open);
+                    if let Some(next) = attachments(ui, open, images) {
+                        action = Some(next);
+                    }
                     ui.add_space(16.0);
                     if let Some(next) = links_section(ui, open) {
                         action = Some(next);
                     }
                     ui.add_space(16.0);
-                    if let Some(next) = comments(ui, open, me) {
+                    if let Some(next) = comments(ui, open, images, me) {
                         action = Some(next);
                     }
                 });
@@ -453,19 +461,34 @@ fn description_section(
         attachments,
         images,
     };
-    description::show(ui, &description, &context);
+
+    if let Some(id) = description::show(ui, &description, &context) {
+        if let Some(attachment) = attachments
+            .iter()
+            .find(|attachment| attachment.id == id.to_string())
+        {
+            action = Some(PanelAction::OpenAttachment(attachment.clone()));
+        }
+    }
 
     action
 }
 
-fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
+fn attachments(
+    ui: &mut egui::Ui,
+    open: &OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
+) -> Option<PanelAction> {
     let Some(attachments) = &open.attachments else {
         loading(ui, "Вложения");
-        return;
+        return None;
     };
     if attachments.is_empty() {
-        return;
+        return None;
     }
+
+    let mut action = None;
+    let key = open.key.clone();
 
     // Плитки в строку: столбец с именами файлов отодвигал комментарии
     // за нижний край окна.
@@ -476,15 +499,31 @@ fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
                 .color(MUTED),
         );
         ui.add_space(6.0);
+
         for attachment in attachments {
-            attachment_tile(ui, attachment.is_image(), &attachment.name, attachment.size);
+            let texture = images.get(&crate::attachments::image_key(&key, &attachment.id));
+            match crate::attachments::tile(ui, attachment, texture) {
+                Some(crate::attachments::AttachmentAction::Open) => {
+                    action = Some(PanelAction::OpenAttachment(attachment.clone()));
+                }
+                Some(crate::attachments::AttachmentAction::Download) => {
+                    action = Some(PanelAction::DownloadAttachment(attachment.clone()));
+                }
+                Some(crate::attachments::AttachmentAction::Remove) => {
+                    action = Some(PanelAction::RemoveAttachment(attachment.clone()));
+                }
+                None => {}
+            }
         }
     });
+
+    action
 }
 
 fn comments(
     ui: &mut egui::Ui,
     open: &mut OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
     me: Option<&ft_core::User>,
 ) -> Option<PanelAction> {
     let Some(count) = open.comments.as_ref().map(Vec::len) else {
@@ -509,6 +548,12 @@ fn comments(
     }
 
     let mut action = None;
+    let attachment_list = open.attachments.clone().unwrap_or_default();
+    let context = DescriptionContext {
+        issue: &open.key,
+        attachments: &attachment_list,
+        images,
+    };
 
     if let Some(comments) = &open.comments {
         for comment in comments {
@@ -575,7 +620,15 @@ fn comments(
                             }
                         });
                     } else {
-                        ui.label(RichText::new(&comment.text).font(regular(13.0)).color(TEXT));
+                        let clicked = description::show(ui, &comment.text, &context);
+                        if let Some(attachment) = clicked.and_then(|id| {
+                            context
+                                .attachments
+                                .iter()
+                                .find(|attachment| attachment.id == id.to_string())
+                        }) {
+                            action = Some(PanelAction::OpenAttachment(attachment.clone()));
+                        }
                     }
                 });
             ui.add_space(6.0);

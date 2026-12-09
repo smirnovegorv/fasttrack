@@ -120,6 +120,13 @@ pub struct NewIssueForm {
     pub deadline: String,
 }
 
+/// Открытое вложение: к задаче оно принадлежит, чтобы взять адрес картинки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentPreview {
+    pub issue: IssueKey,
+    pub attachment: Attachment,
+}
+
 /// По чему сортируются задачи на доске.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SortKey {
@@ -337,6 +344,10 @@ pub struct BoardModel {
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
     /// Диалог добавления связи.
     pub link_dialog: LinkDialog,
+    /// Открытое окно просмотра вложения.
+    pub preview: Option<AttachmentPreview>,
+    /// Вложение, которое собираются удалить: ждём подтверждения.
+    pub confirm_remove: Option<Attachment>,
     /// Как отсортированы задачи на доске.
     pub sort: BoardSort,
     /// Что изменилось в моих задачах: новые сверху.
@@ -367,6 +378,8 @@ impl BoardModel {
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
             link_dialog: LinkDialog::default(),
+            preview: None,
+            confirm_remove: None,
             sort: BoardSort::default(),
             notifications: Vec::new(),
             notifications_open: false,
@@ -509,6 +522,31 @@ impl BoardModel {
             }
 
             Event::WatchUpdate { issues } => self.apply_watch(issues),
+
+            Event::AttachmentRemoved { key, attachment_id } => {
+                let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
+                    return Vec::new();
+                };
+
+                if let Some(list) = open.attachments.as_mut() {
+                    list.retain(|attachment| attachment.id != attachment_id);
+                }
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.attachment.id == attachment_id)
+                {
+                    self.preview = None;
+                }
+
+                self.notice = Some("Вложение удалено".to_owned());
+                Vec::new()
+            }
+
+            Event::AttachmentSaved { name, path } => {
+                self.notice = Some(format!("{name} сохранён: {}", path.display()));
+                Vec::new()
+            }
 
             Event::IssueSearch { issues } => {
                 if self.link_dialog.visible {
@@ -1028,6 +1066,71 @@ impl BoardModel {
         })]
     }
 
+    /// Открывает окно просмотра вложения.
+    pub fn open_preview(&mut self, attachment: &Attachment) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        self.preview = Some(AttachmentPreview {
+            issue: open.key.clone(),
+            attachment: attachment.clone(),
+        });
+
+        // Крупная картинка нужна только в превью: в плитке хватает миниатюры.
+        if !attachment.is_image() {
+            return Vec::new();
+        }
+
+        let key = crate::attachments::full_image_key(&open.key, &attachment.id);
+        if !self.requested_images.insert(key.clone()) {
+            return Vec::new();
+        }
+
+        vec![Effect::Worker(Command::LoadImage {
+            key,
+            url: attachment.content_url.clone(),
+        })]
+    }
+
+    /// Закрывает окно просмотра.
+    pub fn close_preview(&mut self) {
+        self.preview = None;
+    }
+
+    /// Спрашивает подтверждение удаления вложения.
+    pub fn ask_remove_attachment(&mut self, attachment: &Attachment) {
+        self.confirm_remove = Some(attachment.clone());
+    }
+
+    /// Удаляет вложение после подтверждения.
+    pub fn remove_attachment(&mut self) -> Vec<Effect> {
+        let Some(attachment) = self.confirm_remove.take() else {
+            return Vec::new();
+        };
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        vec![Effect::Worker(Command::RemoveAttachment {
+            key: open.key.clone(),
+            attachment_id: attachment.id.clone(),
+        })]
+    }
+
+    /// Скачивает вложение в выбранный файл.
+    pub fn download_attachment(
+        &mut self,
+        attachment: &Attachment,
+        path: std::path::PathBuf,
+    ) -> Vec<Effect> {
+        vec![Effect::Worker(Command::DownloadAttachment {
+            name: attachment.name.clone(),
+            url: attachment.content_url.clone(),
+            path,
+        })]
+    }
+
     /// Кто встречается на доске: исполнители и авторы задач.
     ///
     /// По этому набору список исполнителей сначала показывает тех, кто здесь
@@ -1443,13 +1546,34 @@ impl BoardModel {
             return Vec::new();
         };
 
-        let document = ft_wiki::parse(&issue.description);
+        // Картинки из описания, из комментариев и все картинки-вложения:
+        // плитка в списке тоже показывает миниатюру.
+        let mut ids: std::collections::BTreeSet<u64> = ft_wiki::parse(&issue.description)
+            .image_sources()
+            .iter()
+            .filter_map(|source| crate::attachments::attachment_id_from_source(source))
+            .collect();
+
+        for comment in open.comments.iter().flatten() {
+            for source in ft_wiki::parse(&comment.text).image_sources() {
+                if let Some(id) = crate::attachments::attachment_id_from_source(&source) {
+                    ids.insert(id);
+                }
+            }
+        }
+
+        for attachment in attachments
+            .iter()
+            .filter(|attachment| attachment.is_image())
+        {
+            if let Ok(id) = attachment.id.parse::<u64>() {
+                ids.insert(id);
+            }
+        }
+
         let mut effects = Vec::new();
 
-        for source in document.image_sources() {
-            let Some(id) = crate::description::attachment_id_from_source(&source) else {
-                continue;
-            };
+        for id in ids {
             let Some(attachment) = attachments
                 .iter()
                 .find(|attachment| attachment.id == id.to_string())
@@ -1457,11 +1581,11 @@ impl BoardModel {
                 continue;
             };
 
-            let key = crate::description::image_key(&issue.key, id);
+            let key = crate::attachments::image_key(&issue.key, &attachment.id);
             if self.requested_images.insert(key.clone()) {
                 effects.push(Effect::Worker(Command::LoadImage {
                     key,
-                    url: attachment.content_url.clone(),
+                    url: attachment.preview_url().to_owned(),
                 }));
             }
         }
@@ -2854,6 +2978,149 @@ mod panel_tests {
                 if key.as_str() == "A-1" && relationship == "relates"
                     && target == "ARCHGAN-9"
         ));
+    }
+
+    fn image_attachment(id: &str) -> Attachment {
+        Attachment {
+            id: id.to_owned(),
+            name: "screenshot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size: 2048,
+            content_url: format!("https://api/tracker/attachments/{id}"),
+            thumbnail_url: Some(format!("https://api/tracker/attachments/{id}/thumb")),
+            width: Some(800),
+            height: Some(600),
+        }
+    }
+
+    fn file_attachment(id: &str) -> Attachment {
+        Attachment {
+            name: "spec.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            ..image_attachment(id)
+        }
+    }
+
+    #[test]
+    fn clicking_an_attachment_opens_preview_and_loads_the_full_image() {
+        let mut model = model();
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: vec![image_attachment("11")],
+            cached: false,
+        });
+
+        let effects = model.open_preview(&image_attachment("11"));
+
+        assert_eq!(
+            model
+                .preview
+                .as_ref()
+                .map(|preview| preview.attachment.id.as_str()),
+            Some("11")
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::LoadImage { url, .. }) if url.ends_with("/attachments/11")
+            )),
+            "просим полную картинку: {effects:?}"
+        );
+
+        model.close_preview();
+        assert!(model.preview.is_none());
+    }
+
+    #[test]
+    fn file_preview_does_not_ask_for_an_image() {
+        let mut model = model();
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: vec![file_attachment("12")],
+            cached: false,
+        });
+
+        let effects = model.open_preview(&file_attachment("12"));
+
+        assert!(effects.is_empty(), "для pdf картинку не грузим");
+        assert!(model.preview.is_some());
+    }
+
+    #[test]
+    fn removal_asks_and_then_deletes() {
+        let mut model = model();
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: vec![file_attachment("12")],
+            cached: false,
+        });
+
+        model.ask_remove_attachment(&file_attachment("12"));
+        assert!(model.confirm_remove.is_some());
+
+        let effects = model.remove_attachment();
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::RemoveAttachment { attachment_id, .. })]
+                if attachment_id == "12"
+        ));
+        assert!(model.confirm_remove.is_none(), "подтверждение сброшено");
+    }
+
+    #[test]
+    fn removed_attachment_disappears_from_the_panel() {
+        let mut model = model();
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: vec![file_attachment("12")],
+            cached: false,
+        });
+        model.open_preview(&file_attachment("12"));
+
+        model.on_event(Event::AttachmentRemoved {
+            key: key("A-1"),
+            attachment_id: "12".to_owned(),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert!(open.attachments.as_ref().expect("вложения").is_empty());
+        assert!(model.preview.is_none(), "превью закрылось");
+    }
+
+    #[test]
+    fn saved_attachment_is_reported_with_its_path() {
+        let mut model = model();
+
+        model.on_event(Event::AttachmentSaved {
+            name: "spec.pdf".to_owned(),
+            path: std::path::PathBuf::from(r"C:\Temp\spec.pdf"),
+        });
+
+        assert!(matches!(&model.notice, Some(text) if text.contains("spec.pdf")));
+    }
+
+    #[test]
+    fn image_attachment_gets_a_thumbnail_even_without_text() {
+        let mut model = model();
+
+        let effects = model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: vec![image_attachment("15")],
+            cached: false,
+        });
+
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::LoadImage { url, .. }) if url.ends_with("/thumb")
+            )),
+            "миниатюра для плитки: {effects:?}"
+        );
     }
 
     #[test]
