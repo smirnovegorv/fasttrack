@@ -19,5 +19,6 @@ mod cache;
 mod lru;
 
 pub use cache::{
-    CacheConfig, CacheStatsSnapshot, DecodedImage, FetchError, ImageCache, ImageError, ImageFetcher,
+    decode_bytes, CacheConfig, CacheStatsSnapshot, DecodedImage, FetchError, ImageCache,
+    ImageError, ImageFetcher,
 };

@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+tray-icon.workspace = true
 
 # Токен хранится в Хранилище учётных данных Windows, а не в файле.
 [target.'cfg(windows)'.dependencies]

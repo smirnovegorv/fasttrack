@@ -49,6 +49,10 @@ pub struct FastTrackerApp {
     token_draft: String,
     /// Раскрыта ли форма ручного ввода токена.
     token_form_open: bool,
+    /// Значок в трее: пока он есть, закрытие окна сворачивает приложение.
+    tray: Option<crate::tray::Tray>,
+    /// Пользователь выбрал «Выход»: закрытию окна больше не мешаем.
+    quitting: bool,
 }
 
 impl FastTrackerApp {
@@ -72,6 +76,8 @@ impl FastTrackerApp {
             client_id_draft: String::new(),
             token_draft: String::new(),
             token_form_open: false,
+            tray: crate::tray::Tray::new(&cc.egui_ctx),
+            quitting: false,
         };
 
         app.start_worker(&cc.egui_ctx);
@@ -507,6 +513,39 @@ impl FastTrackerApp {
             });
     }
 
+    /// Что просит пользователь через трей.
+    fn pump_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            return;
+        }
+
+        for action in crate::tray::Tray::poll() {
+            match action {
+                crate::tray::TrayAction::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Закрытие окна сворачивает приложение в трей, а не завершает работу.
+    ///
+    /// Если трея нет, закрытие работает как обычно: иначе окно нельзя было бы
+    /// закрыть вовсе. После «Выхода» закрытию тоже не мешаем.
+    fn keep_in_tray(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if close_action(closing, self.quitting, self.tray.is_some()) == CloseAction::Hide {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
     /// Проверяет, чем закончился вход через Яндекс.
     fn poll_login(&mut self, ctx: &egui::Context) {
         let Some(flow) = &self.login else {
@@ -850,8 +889,31 @@ impl FastTrackerApp {
     }
 }
 
+/// Что делать с просьбой закрыть окно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    /// Закрыть окно и завершить приложение.
+    Allow,
+    /// Спрятать окно в трей: приложение продолжает работать.
+    Hide,
+}
+
+/// Решение по закрытию окна.
+///
+/// Без значка в трее прятать окно нельзя: пользователь не смог бы его вернуть.
+fn close_action(closing: bool, quitting: bool, has_tray: bool) -> CloseAction {
+    if closing && has_tray && !quitting {
+        CloseAction::Hide
+    } else {
+        CloseAction::Allow
+    }
+}
+
 impl eframe::App for FastTrackerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.pump_tray(ui.ctx());
+        self.keep_in_tray(ui.ctx());
+
         if self.worker.is_none() {
             self.poll_login(ui.ctx());
             self.no_credentials_screen(ui);
@@ -875,4 +937,24 @@ fn to_color_image(image: &DecodedImage) -> egui::ColorImage {
         [image.width as usize, image.height as usize],
         &image.rgba,
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::{close_action, CloseAction};
+
+    #[test]
+    fn closing_hides_to_tray_unless_quitting() {
+        assert_eq!(close_action(true, false, true), CloseAction::Hide);
+        assert_eq!(
+            close_action(true, true, true),
+            CloseAction::Allow,
+            "после «Выхода» окно закрывается по-настоящему"
+        );
+        assert_eq!(
+            close_action(true, false, false),
+            CloseAction::Allow,
+            "без трея окно прятать некуда: пользователь не смог бы его вернуть"
+        );
+        assert_eq!(close_action(false, false, true), CloseAction::Allow);
+    }
 }

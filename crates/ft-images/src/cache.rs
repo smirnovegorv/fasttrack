@@ -49,6 +49,24 @@ pub enum ImageError {
     Io(String),
 }
 
+/// Декодирует картинку из памяти.
+///
+/// Нужно для встроенных значков: они лежат в исходниках, а не приходят по
+/// сети, поэтому кеш и загрузчик здесь не участвуют.
+pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
+    let dynamic = image::load_from_memory(bytes).map_err(|error| ImageError::Decode {
+        url: "встроенный значок".to_owned(),
+        message: error.to_string(),
+    })?;
+    let rgba = dynamic.to_rgba8();
+
+    Ok(DecodedImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
+}
+
 /// Декодированная картинка в формате RGBA8.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedImage {

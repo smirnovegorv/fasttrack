@@ -15,6 +15,7 @@ mod model;
 mod secret;
 mod smoke;
 mod theme;
+mod tray;
 mod widgets;
 mod worker;
 mod write_test;
@@ -58,14 +59,24 @@ fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Параметры окна: размеры, заголовок и значок приложения.
+fn viewport_builder() -> egui::ViewportBuilder {
+    let builder = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([1000.0, 640.0])
+        .with_title("FastTracker");
+
+    match tray::window_icon() {
+        Some(icon) => builder.with_icon(icon),
+        None => builder,
+    }
+}
+
 fn run_window() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1000.0, 640.0])
-            .with_title("FastTracker"),
+        viewport: viewport_builder(),
         ..Default::default()
     };
 
