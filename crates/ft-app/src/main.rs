@@ -13,6 +13,7 @@ mod issue_panel;
 mod login;
 mod model;
 mod secret;
+mod single;
 mod smoke;
 mod theme;
 mod tray;
@@ -73,6 +74,11 @@ fn viewport_builder() -> egui::ViewportBuilder {
 }
 
 fn run_window() -> Result<(), Box<dyn std::error::Error>> {
+    // Второй экземпляр только просит показать уже открытое окно.
+    if single::acquire() == single::Startup::AlreadyRunning {
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
         renderer: eframe::Renderer::Glow,
@@ -85,6 +91,7 @@ fn run_window() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
+            single::attach(&cc.egui_ctx);
             Ok(Box::new(app::FastTrackerApp::new(cc)))
         }),
     )?;

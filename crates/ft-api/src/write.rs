@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use ft_core::{Comment, Issue, IssueKey};
+use ft_core::{Comment, Issue, IssueKey, Link};
 use serde_json::{json, Value};
 
 use crate::convert;
@@ -138,6 +138,45 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
         Ok(convert::comment(dto))
     }
 
+    /// Изменить текст комментария.
+    pub fn update_comment(
+        &self,
+        key: &IssueKey,
+        comment_id: &str,
+        text: &str,
+    ) -> Result<Comment, ApiError> {
+        let body = self.client.send(
+            Method::Patch,
+            &format!("/issues/{key}/comments/{comment_id}"),
+            &[],
+            Some(json!({ "text": text })),
+            RequestClass::General,
+        )?;
+        let dto: dto::CommentDto = self.client.decode(&body)?;
+        Ok(convert::comment(dto))
+    }
+
+    /// Связать задачу с другой. `relationship` — ключ типа связи Трекера.
+    pub fn add_link(
+        &self,
+        key: &IssueKey,
+        relationship: &str,
+        target: &str,
+    ) -> Result<Link, ApiError> {
+        let body = self.client.send(
+            Method::Post,
+            &format!("/issues/{key}/links"),
+            &[],
+            Some(json!({ "relationship": relationship, "issue": target })),
+            RequestClass::General,
+        )?;
+        let dto: dto::LinkDto = self.client.decode(&body)?;
+        convert::link(dto).ok_or(ApiError::Rejected {
+            status: 200,
+            message: "Трекер не вернул вторую задачу связи".to_owned(),
+        })
+    }
+
     /// Изменить поля задачи. Пустой набор изменений не отправляется:
     /// вместо этого возвращается текущее состояние задачи.
     pub fn update_issue(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, ApiError> {
@@ -163,6 +202,10 @@ pub struct NewIssue {
     queue: String,
     summary: String,
     description: Option<String>,
+    issue_type: Option<String>,
+    priority: Option<String>,
+    assignee: Option<String>,
+    deadline: Option<String>,
 }
 
 impl NewIssue {
@@ -171,11 +214,39 @@ impl NewIssue {
             queue: queue.into(),
             summary: summary.into(),
             description: None,
+            issue_type: None,
+            priority: None,
+            assignee: None,
+            deadline: None,
         }
     }
 
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Тип задачи: ключ из справочника организации.
+    pub fn issue_type(mut self, issue_type: impl Into<String>) -> Self {
+        self.issue_type = Some(issue_type.into());
+        self
+    }
+
+    /// Приоритет: ключ из справочника организации.
+    pub fn priority(mut self, priority: impl Into<String>) -> Self {
+        self.priority = Some(priority.into());
+        self
+    }
+
+    /// Исполнитель: логин сотрудника.
+    pub fn assignee(mut self, assignee: impl Into<String>) -> Self {
+        self.assignee = Some(assignee.into());
+        self
+    }
+
+    /// Срок в формате `ГГГГ-ММ-ДД`.
+    pub fn deadline(mut self, deadline: impl Into<String>) -> Self {
+        self.deadline = Some(deadline.into());
         self
     }
 
@@ -191,9 +262,19 @@ impl NewIssue {
         let mut object = serde_json::Map::new();
         object.insert("queue".into(), Value::String(self.queue.clone()));
         object.insert("summary".into(), Value::String(self.summary.clone()));
-        if let Some(description) = &self.description {
-            object.insert("description".into(), Value::String(description.clone()));
+
+        for (name, value) in [
+            ("description", &self.description),
+            ("type", &self.issue_type),
+            ("priority", &self.priority),
+            ("assignee", &self.assignee),
+            ("deadline", &self.deadline),
+        ] {
+            if let Some(value) = value {
+                object.insert(name.into(), Value::String(value.clone()));
+            }
         }
+
         Value::Object(object)
     }
 }

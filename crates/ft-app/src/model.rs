@@ -5,7 +5,7 @@
 //! настройки. Благодаря этому поведение доски проверяется тестами без окна
 //! и без сети.
 
-use ft_api::IssuePatch;
+use ft_api::{IssuePatch, NewIssue};
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
 
 use crate::config::{Config, SavedOrganization};
@@ -48,6 +48,12 @@ pub struct OpenIssue {
     pub description_editing: bool,
     pub description_draft: String,
     pub comment_draft: String,
+    /// Комментарий, который сейчас правят.
+    pub editing_comment: Option<String>,
+    pub comment_edit_draft: String,
+    /// Новая связь: тип и вторая задача.
+    pub link_relationship: String,
+    pub link_target: String,
     /// Поле срока: дата вводится текстом.
     pub deadline_draft: String,
     /// Раздел «Параметры задачи» раскрыт: по умолчанию он свёрнут, чтобы
@@ -80,6 +86,10 @@ impl OpenIssue {
             description_editing: false,
             description_draft: String::new(),
             comment_draft: String::new(),
+            editing_comment: None,
+            comment_edit_draft: String::new(),
+            link_relationship: "relates".to_owned(),
+            link_target: String::new(),
             deadline_draft: String::new(),
             parameters_open: false,
         }
@@ -105,6 +115,14 @@ pub struct NewIssueForm {
     pub queue: String,
     pub summary: String,
     pub description: String,
+    /// Ключ типа задачи, пусто — тип по умолчанию у очереди.
+    pub issue_type: String,
+    /// Ключ приоритета, пусто — обычный.
+    pub priority: String,
+    /// Логин исполнителя, пусто — не назначен.
+    pub assignee: String,
+    /// Срок в формате ГГГГ-ММ-ДД, пусто — без срока.
+    pub deadline: String,
 }
 
 /// Справочники для полей задачи.
@@ -117,6 +135,27 @@ pub struct Dictionaries {
     pub loaded: bool,
 }
 
+/// Насколько хорошо задача отвечает на запрос: 0 — заголовок, 1 — текст,
+/// 2 — комментарии, 3 — исполнитель.
+///
+/// Комментарии проверяет сервер: в ответе их нет, поэтому всё, что нашлось
+/// не по видимым полям, считается совпадением в комментариях.
+fn search_rank(issue: &Issue, needle: &str) -> u8 {
+    if issue.summary.to_lowercase().contains(needle) {
+        0
+    } else if issue.description.to_lowercase().contains(needle) {
+        1
+    } else if issue
+        .assignee
+        .as_ref()
+        .is_some_and(|user| user.display.to_lowercase().contains(needle))
+    {
+        3
+    } else {
+        2
+    }
+}
+
 /// Состояние окна целиком.
 pub struct BoardModel {
     config: Config,
@@ -127,7 +166,12 @@ pub struct BoardModel {
     pub status: Status,
     pub selected: Option<IssueKey>,
     pub open: Option<OpenIssue>,
-    pub query: String,
+    /// Текст в строке поиска. Пусто — показывается вся доска.
+    pub search_text: String,
+    /// Показывать результаты поиска вместо доски.
+    searching: bool,
+    /// Полный список задач доски: пока идёт поиск, он ждёт в стороне.
+    board_issues: Vec<Issue>,
     /// Номер последней загруженной страницы задач доски.
     pub page: u32,
     /// Есть ли ещё задачи за пределами загруженных страниц.
@@ -156,7 +200,9 @@ impl BoardModel {
             status: Status::Loading,
             selected: None,
             open: None,
-            query: String::new(),
+            search_text: String::new(),
+            searching: false,
+            board_issues: Vec::new(),
             page: 0,
             has_more: false,
             form: NewIssueForm::default(),
@@ -192,12 +238,7 @@ impl BoardModel {
         let mut effects = vec![Effect::Worker(Command::SwitchOrganization(organization))];
 
         if let (Some(board_id), Some(name)) = (self.config.board, self.config.board_name.clone()) {
-            self.query = Self::default_query(board_id);
-            effects.push(Effect::Worker(Command::LoadBoard {
-                board_id,
-                name,
-                query: self.query.clone(),
-            }));
+            effects.push(Effect::Worker(Command::LoadBoard { board_id, name }));
         }
 
         effects.push(Effect::Worker(Command::LoadBoards));
@@ -210,11 +251,6 @@ impl BoardModel {
         self.config.add_organization(organization.clone());
         self.config.select(organization.id);
         vec![Effect::Persist]
-    }
-
-    /// Запрос по умолчанию для доски.
-    pub fn default_query(board_id: u64) -> String {
-        format!("Boards: {board_id}")
     }
 
     /// Реакция на событие фонового потока.
@@ -235,7 +271,19 @@ impl BoardModel {
             } => {
                 let changed = self.board.as_ref().map(|known| known.id) != Some(board.id);
                 self.board = Some(board);
-                self.issues = issues;
+                if changed {
+                    // Другая доска: поиск к ней не относится.
+                    self.search_text.clear();
+                    self.searching = false;
+                    self.board_issues.clear();
+                }
+                // Пока идёт поиск, свежий список доски ждёт в стороне:
+                // результаты поиска затирать нельзя.
+                if self.searching {
+                    self.board_issues = issues;
+                } else {
+                    self.issues = issues;
+                }
                 self.status = Status::Ready;
                 self.page = 1;
                 self.has_more = has_more;
@@ -264,9 +312,14 @@ impl BoardModel {
                 }
                 // Догруженные задачи добавляем в конец, повторы пропускаем:
                 // за время загрузки доска могла обновиться.
+                let target = if self.searching {
+                    &mut self.board_issues
+                } else {
+                    &mut self.issues
+                };
                 for issue in issues {
-                    if !self.issues.iter().any(|known| known.key == issue.key) {
-                        self.issues.push(issue);
+                    if !target.iter().any(|known| known.key == issue.key) {
+                        target.push(issue);
                     }
                 }
                 self.page += 1;
@@ -279,9 +332,55 @@ impl BoardModel {
                 }
                 Vec::new()
             }
+            Event::CommentUpdated { key, comment } => {
+                let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
+                    return Vec::new();
+                };
+
+                if let Some(comments) = open.comments.as_mut() {
+                    if let Some(existing) = comments.iter_mut().find(|item| item.id == comment.id) {
+                        *existing = comment;
+                    }
+                }
+                open.editing_comment = None;
+                open.comment_edit_draft.clear();
+                self.notice = Some("Комментарий изменён".to_owned());
+                Vec::new()
+            }
+
+            Event::LinkAdded { key, link } => {
+                let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
+                    return Vec::new();
+                };
+
+                if let Some(links) = open.links.as_mut() {
+                    if !links.iter().any(|item| item.id == link.id) {
+                        links.push(link);
+                    }
+                }
+                open.link_target.clear();
+                self.notice = Some("Связь добавлена".to_owned());
+                Vec::new()
+            }
+
+            Event::BoardSearch { board_id, issues } => {
+                // Результаты от прежней доски не показываем.
+                if self.board.as_ref().map(|board| board.id) != Some(board_id) {
+                    return Vec::new();
+                }
+
+                self.issues = self.ranked_search(issues);
+                self.status = Status::Ready;
+                self.cover_effects()
+            }
+
             Event::BoardRefreshed { issues } => {
                 // Колонки, открытая задача и прокрутка не трогаются.
-                self.issues = issues;
+                if self.searching {
+                    self.board_issues = issues;
+                } else {
+                    self.issues = issues;
+                }
                 self.cover_effects()
             }
             Event::IssueOpened { issue, cached } => {
@@ -417,7 +516,6 @@ impl BoardModel {
             }
             Vec::new()
         } else {
-            self.query = Self::default_query(board.id);
             self.load_board(board.id, board.name)
         };
 
@@ -431,21 +529,65 @@ impl BoardModel {
     /// Загружает доску: команда на сеть плюс пометка о начале загрузки.
     fn load_board(&mut self, board_id: u64, name: String) -> Vec<Effect> {
         self.status = Status::Loading;
-        vec![Effect::Worker(Command::LoadBoard {
-            board_id,
-            name,
-            query: self.query.clone(),
-        })]
+        vec![Effect::Worker(Command::LoadBoard { board_id, name })]
     }
 
     /// Переключение доски из шапки.
     pub fn switch_board(&mut self, board_id: u64, name: String) -> Vec<Effect> {
         self.config.board = Some(board_id);
         self.config.board_name = Some(name.clone());
-        self.query = Self::default_query(board_id);
+        self.search_text.clear();
+        self.searching = false;
+        self.board_issues.clear();
         let mut effects = self.load_board(board_id, name);
         effects.push(Effect::Persist);
         effects
+    }
+
+    /// Ищет задачи доски по тексту.
+    ///
+    /// Ищем на сервере: так находятся и задачи, у которых совпадение только
+    /// в комментариях или в описании, — их нет в загруженной доске.
+    pub fn search(&mut self, text: &str) -> Vec<Effect> {
+        self.search_text = text.to_owned();
+        let text = text.trim().to_owned();
+
+        let Some(board_id) = self.board.as_ref().map(|board| board.id) else {
+            return Vec::new();
+        };
+
+        if text.is_empty() {
+            // Возвращаем доску, только если её действительно прятали.
+            if self.searching {
+                self.searching = false;
+                self.issues = std::mem::take(&mut self.board_issues);
+            }
+            return Vec::new();
+        }
+
+        if !self.searching {
+            self.board_issues = self.issues.clone();
+            self.searching = true;
+        }
+
+        self.status = Status::Loading;
+        vec![Effect::Worker(Command::SearchBoard { board_id, text })]
+    }
+
+    /// Показываются ли сейчас результаты поиска.
+    pub fn is_searching(&self) -> bool {
+        self.searching
+    }
+
+    /// Расставляет результаты поиска по важности совпадения.
+    fn ranked_search(&self, issues: Vec<Issue>) -> Vec<Issue> {
+        let needle = self.search_text.trim().to_lowercase();
+        let mut issues: Vec<(u8, Issue)> = issues
+            .into_iter()
+            .map(|issue| (search_rank(&issue, &needle), issue))
+            .collect();
+        issues.sort_by_key(|(rank, _)| *rank);
+        issues.into_iter().map(|(_, issue)| issue).collect()
     }
 
     /// Повторить запрос с текущим текстом фильтра.
@@ -465,7 +607,9 @@ impl BoardModel {
         self.issues.clear();
         self.open = None;
         self.selected = None;
-        self.query.clear();
+        self.search_text.clear();
+        self.searching = false;
+        self.board_issues.clear();
         self.requested_images.clear();
         self.status = Status::Loading;
 
@@ -599,8 +743,7 @@ impl BoardModel {
         self.form = NewIssueForm {
             visible: true,
             queue,
-            summary: String::new(),
-            description: String::new(),
+            ..NewIssueForm::default()
         };
     }
 
@@ -625,11 +768,24 @@ impl BoardModel {
             return Vec::new();
         }
 
-        vec![Effect::Worker(Command::CreateIssue {
-            queue,
-            summary,
-            description: self.form.description.clone(),
-        })]
+        let mut draft = NewIssue::new(queue, summary);
+        if !self.form.description.trim().is_empty() {
+            draft = draft.description(self.form.description.trim().to_owned());
+        }
+        if !self.form.issue_type.is_empty() {
+            draft = draft.issue_type(self.form.issue_type.clone());
+        }
+        if !self.form.priority.is_empty() {
+            draft = draft.priority(self.form.priority.clone());
+        }
+        if !self.form.assignee.is_empty() {
+            draft = draft.assignee(self.form.assignee.clone());
+        }
+        if !self.form.deadline.trim().is_empty() {
+            draft = draft.deadline(self.form.deadline.trim().to_owned());
+        }
+
+        vec![Effect::Worker(Command::CreateIssue { draft })]
     }
 
     /// Отправляет комментарий к открытой задаче.
@@ -645,6 +801,67 @@ impl BoardModel {
 
         let key = open.key.clone();
         vec![Effect::Worker(Command::AddComment { key, text })]
+    }
+
+    /// Начинает правку комментария.
+    pub fn start_comment_edit(&mut self, comment_id: &str, text: &str) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.editing_comment = Some(comment_id.to_owned());
+        open.comment_edit_draft = text.to_owned();
+    }
+
+    pub fn cancel_comment_edit(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.editing_comment = None;
+        open.comment_edit_draft.clear();
+    }
+
+    /// Сохраняет изменённый комментарий.
+    pub fn save_comment_edit(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let Some(comment_id) = open.editing_comment.clone() else {
+            return Vec::new();
+        };
+
+        let text = open.comment_edit_draft.trim().to_owned();
+        if text.is_empty() {
+            self.notice = Some("Комментарий не может быть пустым".to_owned());
+            return Vec::new();
+        }
+
+        let key = open.key.clone();
+        vec![Effect::Worker(Command::EditComment {
+            key,
+            comment_id,
+            text,
+        })]
+    }
+
+    /// Связывает открытую задачу с другой.
+    pub fn submit_link(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+
+        let target = open.link_target.trim().to_uppercase();
+        if target.is_empty() {
+            self.notice = Some("Нужен ключ второй задачи".to_owned());
+            return Vec::new();
+        }
+
+        let key = open.key.clone();
+        let relationship = open.link_relationship.clone();
+        vec![Effect::Worker(Command::AddLink {
+            key,
+            relationship,
+            target,
+        })]
     }
 
     pub fn start_description_edit(&mut self) {
@@ -901,7 +1118,7 @@ mod tests {
                 Effect::Persist
             ]
         ));
-        assert_eq!(model.query, "Boards: 7");
+        assert!(model.issues.is_empty(), "новая доска ещё не загружена");
     }
 
     #[test]
@@ -1185,21 +1402,19 @@ mod tests {
     }
 
     #[test]
-    fn reload_repeats_current_board_query() {
+    fn reload_repeats_current_board() {
         let mut model = model(Some(5));
         model.on_event(Event::Board {
             board: board(5, "Пять"),
             issues: Vec::new(),
             has_more: false,
         });
-        model.query = "Boards: 5 AND Assignee: me()".to_owned();
 
         let effects = model.reload();
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::LoadBoard { query, .. })]
-                if query.as_str() == "Boards: 5 AND Assignee: me()"
+            [Effect::Worker(Command::LoadBoard { board_id: 5, .. })]
         ));
     }
 
@@ -1458,9 +1673,48 @@ mod write_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::CreateIssue { queue, summary, description })]
-                if queue == "ARCHGAN" && summary == "Новая задача" && description == "Описание"
+            [Effect::Worker(Command::CreateIssue { draft })]
+                if draft.queue() == "ARCHGAN" && draft.summary() == "Новая задача"
         ));
+    }
+
+    #[test]
+    fn new_issue_carries_every_filled_field() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "С полями".to_owned();
+        model.form.issue_type = "bug".to_owned();
+        model.form.priority = "critical".to_owned();
+        model.form.assignee = "larvatus".to_owned();
+        model.form.deadline = " 2026-12-31 ".to_owned();
+
+        let effects = model.submit_new_issue();
+        let [Effect::Worker(Command::CreateIssue { draft })] = effects.as_slice() else {
+            panic!("ожидали команду создания");
+        };
+
+        let value = draft.to_value();
+        assert_eq!(value["type"], "bug");
+        assert_eq!(value["priority"], "critical");
+        assert_eq!(value["assignee"], "larvatus");
+        assert_eq!(value["deadline"], "2026-12-31");
+    }
+
+    #[test]
+    fn new_issue_skips_empty_fields() {
+        let mut model = ready();
+        model.open_new_issue();
+        model.form.summary = "Только заголовок".to_owned();
+
+        let effects = model.submit_new_issue();
+        let [Effect::Worker(Command::CreateIssue { draft })] = effects.as_slice() else {
+            panic!("ожидали команду создания");
+        };
+
+        let value = draft.to_value();
+        assert!(value.get("type").is_none(), "пустой тип не отправляем");
+        assert!(value.get("deadline").is_none());
+        assert!(value.get("assignee").is_none());
     }
 
     #[test]
@@ -1898,5 +2152,294 @@ mod page_tests {
             effects.as_slice(),
             [Effect::Worker(Command::RemoveLink { link_id, .. })] if link_id == "7"
         ));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn key(value: &str) -> IssueKey {
+        IssueKey::parse(value).expect("ключ корректен")
+    }
+
+    fn issue(key_value: &str, summary: &str, description: &str, assignee: Option<&str>) -> Issue {
+        Issue {
+            key: key(key_value),
+            summary: summary.to_owned(),
+            description: description.to_owned(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: Some(EntityRef::new("1", "ARCHGAN", "Генератор")),
+            assignee: assignee.map(|name| User::new("1", name)),
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            cover: None,
+        }
+    }
+
+    fn model() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+
+        let mut model = BoardModel::new(config);
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: Vec::new(),
+                use_ranking: false,
+            },
+            issues: vec![issue("A-1", "Рельеф участка", "", None)],
+            has_more: false,
+        });
+        model
+    }
+
+    #[test]
+    fn empty_search_does_not_touch_the_board() {
+        let mut model = model();
+        model.search_text = "   ".to_owned();
+
+        let effects = model.search("   ");
+
+        assert!(effects.is_empty(), "пустой запрос не уходит на сервер");
+        assert!(!model.is_searching());
+        assert_eq!(model.issues.len(), 1);
+    }
+
+    #[test]
+    fn search_asks_the_server_and_keeps_the_board() {
+        let mut model = model();
+
+        let effects = model.search("рельеф");
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::SearchBoard { board_id: 5, text })] if text == "рельеф"
+        ));
+        assert!(model.is_searching());
+    }
+
+    #[test]
+    fn results_are_ranked_by_where_the_match_is() {
+        let mut model = model();
+        model.search("рельеф");
+
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            issues: vec![
+                issue("A-4", "Ничего", "", Some("Пётр Рельефов")),
+                issue("A-3", "Ничего", "", None),
+                issue("A-2", "Ничего", "Про рельеф участка", None),
+                issue("A-1", "Рельеф участка", "", None),
+            ],
+        });
+
+        let keys: Vec<&str> = model
+            .issues
+            .iter()
+            .map(|issue| issue.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            ["A-1", "A-2", "A-3", "A-4"],
+            "сначала заголовок, затем описание, затем комментарии, затем исполнитель"
+        );
+    }
+
+    #[test]
+    fn clearing_search_returns_the_whole_board() {
+        let mut model = model();
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            issues: vec![issue("A-9", "Рельеф", "", None)],
+        });
+        assert_eq!(model.issues.len(), 1);
+
+        model.search("");
+
+        assert!(!model.is_searching());
+        assert_eq!(model.issues.len(), 1, "доска вернулась");
+        assert_eq!(model.issues[0].key.as_str(), "A-1");
+    }
+
+    #[test]
+    fn board_reload_does_not_erase_search_results() {
+        let mut model = model();
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            issues: vec![issue("A-9", "Рельеф", "", None)],
+        });
+
+        model.on_event(Event::BoardRefreshed {
+            issues: vec![issue("A-1", "Рельеф участка", "", None)],
+        });
+
+        assert_eq!(
+            model.issues[0].key.as_str(),
+            "A-9",
+            "результаты поиска остаются на месте"
+        );
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    fn key(value: &str) -> IssueKey {
+        IssueKey::parse(value).expect("ключ корректен")
+    }
+
+    fn comment(id: &str, text: &str) -> Comment {
+        Comment {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            author: Some(User::new("1", "Иван Петров")),
+            created_at: None,
+        }
+    }
+
+    /// Модель с открытой задачей и одним комментарием.
+    fn model() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        let mut model = BoardModel::new(config);
+
+        let issue = issue_with_key("A-1");
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue),
+            cached: false,
+        });
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: vec![comment("7", "Старый текст")],
+            attachments: Vec::new(),
+            cached: false,
+        });
+        model
+    }
+
+    fn issue_with_key(value: &str) -> Issue {
+        Issue {
+            key: key(value),
+            summary: "Задача".to_owned(),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: Some(EntityRef::new("1", "ARCHGAN", "Генератор")),
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 1,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            cover: None,
+        }
+    }
+
+    #[test]
+    fn comment_edit_sends_new_text() {
+        let mut model = model();
+        model.start_comment_edit("7", "Старый текст");
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .comment_edit_draft = "  Новый текст  ".to_owned();
+
+        let effects = model.save_comment_edit();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::EditComment { key, comment_id, text })]
+                if key.as_str() == "A-1" && comment_id == "7" && text == "Новый текст"
+        ));
+    }
+
+    #[test]
+    fn empty_comment_edit_is_refused_before_request() {
+        let mut model = model();
+        model.start_comment_edit("7", "Старый текст");
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .comment_edit_draft = "   ".to_owned();
+
+        let effects = model.save_comment_edit();
+
+        assert!(effects.is_empty(), "запрос не отправляется");
+        assert!(matches!(&model.notice, Some(text) if text.contains("пустым")));
+    }
+
+    #[test]
+    fn comment_update_replaces_text_and_closes_the_editor() {
+        let mut model = model();
+        model.start_comment_edit("7", "Старый текст");
+
+        model.on_event(Event::CommentUpdated {
+            key: key("A-1"),
+            comment: comment("7", "Новый текст"),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        let comments = open.comments.as_ref().expect("комментарии есть");
+        assert_eq!(comments[0].text, "Новый текст");
+        assert!(open.editing_comment.is_none());
+    }
+
+    #[test]
+    fn link_is_added_from_the_panel() {
+        let mut model = model();
+        model.open.as_mut().expect("задача открыта").link_target = " archgan-9 ".to_owned();
+
+        let effects = model.submit_link();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::AddLink { key, relationship, target })]
+                if key.as_str() == "A-1" && relationship == "relates"
+                    && target == "ARCHGAN-9"
+        ));
+    }
+
+    #[test]
+    fn added_link_appears_in_the_panel() {
+        let mut model = model();
+        model.open.as_mut().expect("задача открыта").links = Some(Vec::new());
+
+        model.on_event(Event::LinkAdded {
+            key: key("A-1"),
+            link: Link {
+                id: "3".to_owned(),
+                direction: ft_core::LinkDirection::Outward,
+                link_type: "relates".to_owned(),
+                label: "связана с".to_owned(),
+                target_key: key("A-9"),
+                target_summary: "Другая".to_owned(),
+            },
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(open.links.as_ref().expect("связи есть").len(), 1);
+        assert!(open.link_target.is_empty(), "поле очищается");
     }
 }

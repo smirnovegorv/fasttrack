@@ -47,6 +47,10 @@ pub struct FastTrackerApp {
     client_id_draft: String,
     /// Токен, вставленный со страницы Яндекса.
     token_draft: String,
+    /// Когда последний раз правили строку поиска: ищем после паузы.
+    search_edited_at: Option<std::time::Instant>,
+    /// Текст, по которому уже искали.
+    search_sent: String,
     /// Раскрыта ли форма ручного ввода токена.
     token_form_open: bool,
     /// Значок в трее: пока он есть, закрытие окна сворачивает приложение.
@@ -75,6 +79,8 @@ impl FastTrackerApp {
             login_error: None,
             client_id_draft: String::new(),
             token_draft: String::new(),
+            search_edited_at: None,
+            search_sent: String::new(),
             token_form_open: false,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
@@ -222,14 +228,34 @@ impl FastTrackerApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Запрос").font(regular(12.0)).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.query)
+                    // Простой поиск по доске: никакого языка запросов.
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.model.search_text)
                             .desired_width(420.0)
+                            .hint_text("Поиск по доске: название, текст, комментарии, исполнитель")
                             .font(regular(12.5)),
                     );
+                    if field.changed() {
+                        self.search_edited_at = Some(std::time::Instant::now());
+                    }
 
-                    if ui.button("Показать").clicked() {
+                    if self.model.is_searching()
+                        && ui
+                            .button(RichText::new("×").font(regular(13.0)))
+                            .on_hover_text("Сбросить поиск")
+                            .clicked()
+                    {
+                        self.model.search_text.clear();
+                        self.search_edited_at = Some(std::time::Instant::now());
+                        let effects = self.model.search("");
+                        self.apply(effects);
+                    }
+
+                    if ui
+                        .button(RichText::new("Обновить").font(regular(12.0)))
+                        .on_hover_text("Перечитать доску")
+                        .clicked()
+                    {
                         let effects = self.model.reload();
                         self.apply(effects);
                     }
@@ -271,10 +297,11 @@ impl FastTrackerApp {
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let dictionaries = &model.dictionaries;
+                let me = model.myself.clone();
                 model
                     .open
                     .as_mut()
-                    .and_then(|open| issue_panel::show(ui, open, images, dictionaries))
+                    .and_then(|open| issue_panel::show(ui, open, images, dictionaries, me.as_ref()))
             });
 
         match response.inner {
@@ -315,6 +342,18 @@ impl FastTrackerApp {
                 let effects = self.model.open_issue(key);
                 self.apply(effects);
             }
+            Some(PanelAction::StartEditComment(comment_id, text)) => {
+                self.model.start_comment_edit(&comment_id, &text);
+            }
+            Some(PanelAction::SaveCommentEdit) => {
+                let effects = self.model.save_comment_edit();
+                self.apply(effects);
+            }
+            Some(PanelAction::CancelCommentEdit) => self.model.cancel_comment_edit(),
+            Some(PanelAction::SubmitLink) => {
+                let effects = self.model.submit_link();
+                self.apply(effects);
+            }
             Some(PanelAction::RemoveLink(link_id)) => {
                 let effects = self.model.remove_link(link_id);
                 self.apply(effects);
@@ -352,12 +391,127 @@ impl FastTrackerApp {
             .show(ctx, |ui| {
                 ui.set_width(520.0);
 
+                let dictionaries = self.model.dictionaries.clone();
+
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.model.form.queue)
-                            .desired_width(160.0)
+                            .desired_width(140.0)
                             .hint_text("ARCHGAN"),
+                    );
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
+                    let selected = dictionaries
+                        .issue_types
+                        .iter()
+                        .find(|kind| kind.key == self.model.form.issue_type)
+                        .map_or("по умолчанию".to_owned(), |kind| {
+                            kind.display.clone()
+                        });
+                    egui::ComboBox::from_id_salt("new_type")
+                        .selected_text(RichText::new(selected).font(regular(12.0)))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.model.form.issue_type.is_empty(),
+                                    "по умолчанию",
+                                )
+                                .clicked()
+                            {
+                                self.model.form.issue_type.clear();
+                            }
+                            for kind in &dictionaries.issue_types {
+                                let picked = self.model.form.issue_type == kind.key;
+                                if ui.selectable_label(picked, &kind.display).clicked() {
+                                    self.model.form.issue_type = kind.key.clone();
+                                }
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
+                    let selected = dictionaries
+                        .priorities
+                        .iter()
+                        .find(|priority| priority.key == self.model.form.priority)
+                        .map_or("обычный".to_owned(), |priority| {
+                            priority.display.clone()
+                        });
+                    egui::ComboBox::from_id_salt("new_priority")
+                        .selected_text(RichText::new(selected).font(regular(12.0)))
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.model.form.priority.is_empty(), "обычный")
+                                .clicked()
+                            {
+                                self.model.form.priority.clear();
+                            }
+                            for priority in &dictionaries.priorities {
+                                let picked = self.model.form.priority == priority.key;
+                                if ui.selectable_label(picked, &priority.display).clicked() {
+                                    self.model.form.priority = priority.key.clone();
+                                }
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Исполнитель")
+                            .font(regular(12.0))
+                            .color(MUTED),
+                    );
+                    let selected = dictionaries
+                        .users
+                        .iter()
+                        .find(|user| {
+                            self.model.form.assignee == user.login.clone().unwrap_or_default()
+                        })
+                        .map_or("не назначен".to_owned(), |user| {
+                            user.display.clone()
+                        });
+                    egui::ComboBox::from_id_salt("new_assignee")
+                        .selected_text(RichText::new(selected).font(regular(12.0)))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.model.form.assignee.is_empty(),
+                                    "не назначен",
+                                )
+                                .clicked()
+                            {
+                                self.model.form.assignee.clear();
+                            }
+                            for user in &dictionaries.users {
+                                let Some(login) = user.login.clone() else {
+                                    continue;
+                                };
+                                let picked = self.model.form.assignee == login;
+                                if ui.selectable_label(picked, &user.display).clicked() {
+                                    self.model.form.assignee = login;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.model.form.deadline)
+                            .desired_width(140.0)
+                            .hint_text("ГГГГ-ММ-ДД"),
+                    );
+                    ui.label(
+                        RichText::new("можно оставить пустым")
+                            .font(regular(11.0))
+                            .color(MUTED),
                     );
                 });
                 ui.add_space(6.0);
@@ -459,6 +613,13 @@ impl FastTrackerApp {
                     let text = match (&self.model.notice, &self.model.status) {
                         (Some(notice), _) => notice.clone(),
                         (None, Status::Loading) => "Загрузка…".to_owned(),
+                        (None, Status::Ready) if self.model.is_searching() => {
+                            format!(
+                                "Найдено: {} по запросу «{}»",
+                                self.model.issues.len(),
+                                self.model.search_text.trim()
+                            )
+                        }
                         (None, Status::Ready) => {
                             format!("Задач на доске: {}", self.model.issues.len())
                         }
@@ -488,6 +649,37 @@ impl FastTrackerApp {
                     });
                 });
             });
+    }
+
+    /// Повторный запуск просит показать окно: приложение могло быть в трее.
+    fn pump_show_request(&mut self, ctx: &egui::Context) {
+        if !crate::single::take_show_request() {
+            return;
+        }
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Ищет после короткой паузы в наборе: на каждую букву запрос не шлём.
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        let text = self.model.search_text.trim().to_owned();
+        if text == self.search_sent {
+            return;
+        }
+
+        let due = self
+            .search_edited_at
+            .is_some_and(|edited| edited.elapsed() >= std::time::Duration::from_millis(350));
+        if !due {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+
+        self.search_sent = text.clone();
+        let effects = self.model.search(&text);
+        self.apply(effects);
     }
 
     /// Что просит пользователь через трей.
@@ -889,6 +1081,7 @@ fn close_action(closing: bool, quitting: bool, has_tray: bool) -> CloseAction {
 impl eframe::App for FastTrackerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump_tray(ui.ctx());
+        self.pump_show_request(ui.ctx());
         self.keep_in_tray(ui.ctx());
 
         if self.worker.is_none() {
@@ -898,6 +1091,7 @@ impl eframe::App for FastTrackerApp {
         }
 
         self.poll_events(ui.ctx());
+        self.poll_search(ui.ctx());
         self.top_bar(ui);
         self.details_panel(ui);
         self.bottom_bar(ui);

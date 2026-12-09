@@ -32,6 +32,14 @@ pub enum PanelAction {
     OpenIssue(IssueKey),
     /// Удалить связь.
     RemoveLink(String),
+    /// Начать правку комментария: идентификатор и текущий текст.
+    StartEditComment(String, String),
+    /// Сохранить изменённый комментарий.
+    SaveCommentEdit,
+    /// Отменить правку комментария.
+    CancelCommentEdit,
+    /// Связать задачу с другой.
+    SubmitLink,
     /// Открыть задачу в браузере.
     OpenInBrowser,
     /// Скопировать ссылку на задачу в буфер обмена.
@@ -43,6 +51,7 @@ pub fn show(
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
     dictionaries: &Dictionaries,
+    me: Option<&ft_core::User>,
 ) -> Option<PanelAction> {
     let mut action = None;
 
@@ -158,7 +167,7 @@ pub fn show(
                         action = Some(next);
                     }
                     ui.add_space(16.0);
-                    if let Some(next) = comments(ui, open) {
+                    if let Some(next) = comments(ui, open, me) {
                         action = Some(next);
                     }
                 });
@@ -476,7 +485,11 @@ fn attachments(ui: &mut egui::Ui, open: &OpenIssue) {
     });
 }
 
-fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
+fn comments(
+    ui: &mut egui::Ui,
+    open: &mut OpenIssue,
+    me: Option<&ft_core::User>,
+) -> Option<PanelAction> {
     let Some(count) = open.comments.as_ref().map(Vec::len) else {
         loading(ui, "Комментарии");
         return None;
@@ -498,12 +511,23 @@ fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
         ui.add_space(8.0);
     }
 
+    let mut action = None;
+
     if let Some(comments) = &open.comments {
         for comment in comments {
+            let editing = open.editing_comment.as_deref() == Some(comment.id.as_str());
+            let mine = match (&comment.author, me) {
+                (Some(author), Some(me)) => author.id == me.id,
+                _ => false,
+            };
+
             Frame::NONE
                 .fill(PANEL)
                 .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(
+                    if editing { 1.5 } else { 1.0 },
+                    if editing { ACCENT } else { BORDER },
+                ))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -511,9 +535,51 @@ fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
                             avatar(ui, author, 20.0);
                             ui.label(RichText::new(&author.display).font(bold(12.5)).color(TEXT));
                         }
+
+                        if mine && !editing {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("изменить").font(regular(11.0)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(PanelAction::StartEditComment(
+                                        comment.id.clone(),
+                                        comment.text.clone(),
+                                    ));
+                                }
+                            });
+                        }
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&comment.text).font(regular(13.0)).color(TEXT));
+
+                    if editing {
+                        ui.add(
+                            TextEdit::multiline(&mut open.comment_edit_draft)
+                                .desired_rows(3)
+                                .desired_width(ui.available_width())
+                                .font(regular(13.0)),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let ready = !open.comment_edit_draft.trim().is_empty();
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Сохранить"))
+                                .clicked()
+                            {
+                                action = Some(PanelAction::SaveCommentEdit);
+                            }
+                            if ui.button("Отмена").clicked() {
+                                action = Some(PanelAction::CancelCommentEdit);
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new(&comment.text).font(regular(13.0)).color(TEXT));
+                    }
                 });
             ui.add_space(6.0);
         }
@@ -543,23 +609,65 @@ fn comments(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
 }
 
 /// Связи задачи: тип, вторая задача, удаление.
+/// Типы связей, которые предлагаем: ключи из справочника Трекера.
+const LINK_TYPES: [(&str, &str); 5] = [
+    ("relates", "связана с"),
+    ("dependsOn", "зависит от"),
+    ("blocks", "блокирует"),
+    ("duplicates", "дублирует"),
+    ("parent", "родительская"),
+];
+
 fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     let Some(links) = open.links.clone() else {
         loading(ui, "Связи");
         return None;
     };
 
-    if links.is_empty() {
-        return None;
-    }
-
     let mut action = None;
 
     ui.label(
-        RichText::new(format!("Связи · {}", links.len()))
-            .font(bold(13.0))
-            .color(MUTED),
+        RichText::new(if links.is_empty() {
+            "Связи".to_owned()
+        } else {
+            format!("Связи · {}", links.len())
+        })
+        .font(bold(13.0))
+        .color(MUTED),
     );
+    ui.add_space(6.0);
+
+    // Новая связь: тип и ключ второй задачи.
+    ui.horizontal(|ui| {
+        let selected = LINK_TYPES
+            .iter()
+            .find(|(key, _)| *key == open.link_relationship)
+            .map_or("связана с", |(_, title)| *title);
+        egui::ComboBox::from_id_salt("link_type")
+            .selected_text(RichText::new(selected).font(regular(12.0)))
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for (key, title) in LINK_TYPES {
+                    let picked = open.link_relationship == *key;
+                    if ui.selectable_label(picked, title).clicked() {
+                        open.link_relationship = (*key).to_owned();
+                    }
+                }
+            });
+
+        ui.add(
+            egui::TextEdit::singleline(&mut open.link_target)
+                .desired_width(130.0)
+                .hint_text("ARCHGAN-5"),
+        );
+        let ready = !open.link_target.trim().is_empty();
+        if ui
+            .add_enabled(ready, egui::Button::new("Связать"))
+            .clicked()
+        {
+            action = Some(PanelAction::SubmitLink);
+        }
+    });
     ui.add_space(6.0);
 
     for link in links {

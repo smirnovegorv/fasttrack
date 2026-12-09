@@ -22,10 +22,34 @@ use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher}
 use crate::config::SavedOrganization;
 use crate::issue_cache::{CachedIssue, IssueCache};
 
+/// Сколько результатов поиска запрашиваем: больше всё равно не покажем.
+const SEARCH_PAGE_SIZE: u32 = 50;
+
+/// Запрос доски: номер доски — единственное, что от неё нужно.
+fn board_query(board_id: u64) -> String {
+    format!("Boards: {board_id}")
+}
+
 /// Поля задачи для доски: только то, что показывается на карточке.
 ///
 /// `queue` нужен не для показа, а для проверки: в ответе на создание задачи
 /// списка досок нет, и принадлежность к доске определяется по очереди.
+/// Поля результата поиска: описание нужно для расстановки по важности.
+const SEARCH_FIELDS: [&str; 12] = [
+    "key",
+    "summary",
+    "description",
+    "status",
+    "statusType",
+    "statusStartTime",
+    "assignee",
+    "priority",
+    "type",
+    "queue",
+    "boards",
+    "sfDecoration",
+];
+
 const BOARD_FIELDS: [&str; 11] = [
     "key",
     "summary",
@@ -69,7 +93,12 @@ pub enum Command {
     LoadBoard {
         board_id: u64,
         name: String,
-        query: String,
+    },
+    /// Найти задачи доски по тексту: заголовок, описание, комментарии,
+    /// исполнитель.
+    SearchBoard {
+        board_id: u64,
+        text: String,
     },
     /// Догрузить следующую страницу задач доски.
     LoadMore {
@@ -98,11 +127,9 @@ pub enum Command {
         key: IssueKey,
         description: String,
     },
-    /// Создать задачу в очереди.
+    /// Создать задачу: черновик уже собран из формы.
     CreateIssue {
-        queue: String,
-        summary: String,
-        description: String,
+        draft: NewIssue,
     },
     /// Изменить поля задачи: исполнитель, приоритет, тип, срок.
     PatchIssue {
@@ -115,12 +142,23 @@ pub enum Command {
     /// поэтому сразу после создания задачи её там ещё нет.
     ReconcileBoard {
         board_id: u64,
-        query: String,
     },
     /// Добавить комментарий.
     AddComment {
         key: IssueKey,
         text: String,
+    },
+    /// Изменить текст комментария.
+    EditComment {
+        key: IssueKey,
+        comment_id: String,
+        text: String,
+    },
+    /// Связать задачу с другой.
+    AddLink {
+        key: IssueKey,
+        relationship: String,
+        target: String,
     },
     /// Перевести задачу в статус: так работает перетаскивание между колонками.
     MoveIssue {
@@ -143,6 +181,21 @@ pub enum Event {
         issues: Vec<Issue>,
         /// Есть ли ещё задачи за пределами загруженной страницы.
         has_more: bool,
+    },
+    /// Комментарий изменён: пришла его новая версия.
+    CommentUpdated {
+        key: IssueKey,
+        comment: Comment,
+    },
+    /// Связь добавлена: её вернул Трекер.
+    LinkAdded {
+        key: IssueKey,
+        link: Link,
+    },
+    /// Результаты поиска по доске.
+    BoardSearch {
+        board_id: u64,
+        issues: Vec<Issue>,
     },
     /// Догруженная страница задач.
     BoardPage {
@@ -330,21 +383,14 @@ fn run(
                 }
             }
 
-            Command::LoadBoard {
-                board_id,
-                name,
-                query,
-            } => {
+            Command::LoadBoard { board_id, name } => {
                 let Some(client) = &client else {
                     continue;
                 };
 
-                last_board = Some(BoardSpec {
-                    id: board_id,
-                    query: query.clone(),
-                });
+                last_board = Some(BoardSpec { id: board_id });
 
-                let search = IssueQuery::new(query)
+                let search = IssueQuery::new(board_query(board_id))
                     .per_page(PAGE_SIZE)
                     .fields(BOARD_FIELDS)
                     .expand(["sfDecoration"]);
@@ -386,13 +432,7 @@ fn run(
                                 Arc::clone(client),
                                 events.clone(),
                                 ctx.clone(),
-                                BoardSpec {
-                                    id: board_id,
-                                    query: last_board
-                                        .as_ref()
-                                        .map(|spec| spec.query.clone())
-                                        .unwrap_or_default(),
-                                },
+                                BoardSpec { id: board_id },
                                 2,
                             );
                         }
@@ -575,17 +615,12 @@ fn run(
                 }
             }
 
-            Command::CreateIssue {
-                queue,
-                summary,
-                description,
-            } => {
+            Command::CreateIssue { draft } => {
                 let Some(client) = &client else {
                     continue;
                 };
 
                 let writer = TrackerWriter::new(client, WriteAccess::allow());
-                let draft = NewIssue::new(queue, summary).description(description);
 
                 match writer.create_issue(&draft) {
                     Ok(issue) => {
@@ -603,18 +638,40 @@ fn run(
                 }
             }
 
-            Command::ReconcileBoard { board_id, query } => {
+            Command::ReconcileBoard { board_id } => {
                 let Some(client) = &client else {
                     continue;
                 };
                 // Доска могла смениться, пока ждали: тогда сверять нечего.
-                let Some(spec) = last_board
-                    .as_ref()
-                    .filter(|spec| spec.id == board_id && spec.query == query)
-                else {
+                let Some(spec) = last_board.as_ref().filter(|spec| spec.id == board_id) else {
                     continue;
                 };
                 refresh_board(client, spec, &events, &ctx);
+            }
+
+            Command::SearchBoard { board_id, text } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let quoted = text.replace('"', "");
+                let query = format!(
+                    "Boards: {board_id} AND (Summary: \"{quoted}\" \
+                     OR Description: \"{quoted}\" OR Comment: \"{quoted}\" \
+                     OR Assignee: \"{quoted}\")"
+                );
+
+                let search = IssueQuery::new(query)
+                    .per_page(SEARCH_PAGE_SIZE)
+                    .fields(SEARCH_FIELDS)
+                    .expand(["sfDecoration"]);
+
+                match client.search(&search) {
+                    // Описание нужно, чтобы понять, где нашлось совпадение,
+                    // и расставить результаты по важности.
+                    Ok(issues) => emit(&events, &ctx, Event::BoardSearch { board_id, issues }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
             }
 
             Command::LoadMore { page } => {
@@ -705,6 +762,38 @@ fn run(
                 }
             }
 
+            Command::EditComment {
+                key,
+                comment_id,
+                text,
+            } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
+                match writer.update_comment(&key, &comment_id, &text) {
+                    Ok(comment) => emit(&events, &ctx, Event::CommentUpdated { key, comment }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::AddLink {
+                key,
+                relationship,
+                target,
+            } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
+                match writer.add_link(&key, &relationship, &target) {
+                    Ok(link) => emit(&events, &ctx, Event::LinkAdded { key, link }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
             Command::MoveIssue { key, to_status } => {
                 let Some(client) = &client else {
                     continue;
@@ -774,7 +863,6 @@ fn run(
 #[derive(Clone, Debug)]
 struct BoardSpec {
     id: u64,
-    query: String,
 }
 
 /// Через сколько после создания задачи сверить доску с сервером.
@@ -799,7 +887,7 @@ fn refresh_board(
     let mut collected = Vec::new();
 
     for page in 1..=BOARD_PAGES_LIMIT {
-        let search = IssueQuery::new(spec.query.clone())
+        let search = IssueQuery::new(board_query(spec.id))
             .per_page(PAGE_SIZE)
             .page(page)
             .fields(BOARD_FIELDS)
@@ -840,7 +928,7 @@ fn load_remaining_pages(
 ) {
     std::thread::spawn(move || {
         for page in from..=BOARD_PAGES_LIMIT {
-            let search = IssueQuery::new(spec.query.clone())
+            let search = IssueQuery::new(board_query(spec.id))
                 .per_page(PAGE_SIZE)
                 .page(page)
                 .fields(BOARD_FIELDS)
@@ -910,10 +998,7 @@ fn schedule_reconcile(commands: &Sender<Command>, spec: Option<&BoardSpec>) {
         return;
     };
 
-    let command = Command::ReconcileBoard {
-        board_id: spec.id,
-        query: spec.query.clone(),
-    };
+    let command = Command::ReconcileBoard { board_id: spec.id };
     let sender = commands.clone();
 
     std::thread::spawn(move || {
