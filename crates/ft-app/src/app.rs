@@ -51,6 +51,10 @@ pub struct FastTrackerApp {
     search_edited_at: Option<std::time::Instant>,
     /// Текст, по которому уже искали.
     search_sent: String,
+    /// Когда последний раз правили поиск в диалоге связи.
+    link_search_at: Option<std::time::Instant>,
+    /// Строка, по которой уже искали в диалоге связи.
+    link_search_sent: String,
     /// Раскрыта ли форма ручного ввода токена.
     token_form_open: bool,
     /// Значок в трее: пока он есть, закрытие окна сворачивает приложение.
@@ -81,6 +85,8 @@ impl FastTrackerApp {
             token_draft: String::new(),
             search_edited_at: None,
             search_sent: String::new(),
+            link_search_at: None,
+            link_search_sent: String::new(),
             token_form_open: false,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
@@ -350,8 +356,25 @@ impl FastTrackerApp {
                 self.apply(effects);
             }
             Some(PanelAction::CancelCommentEdit) => self.model.cancel_comment_edit(),
-            Some(PanelAction::SubmitLink) => {
-                let effects = self.model.submit_link();
+            Some(PanelAction::OpenLinkDialog) => self.model.open_link_dialog(),
+            Some(PanelAction::ChangeLinkType {
+                link_id,
+                target,
+                relationship,
+            }) => {
+                let link = self
+                    .model
+                    .open
+                    .as_ref()
+                    .and_then(|open| open.links.as_ref())
+                    .and_then(|links| links.iter().find(|link| link.id == link_id))
+                    .cloned();
+
+                let effects = match link {
+                    Some(link) => self.model.change_link_type(&link, &relationship),
+                    None => Vec::new(),
+                };
+                let _ = target;
                 self.apply(effects);
             }
             Some(PanelAction::RemoveLink(link_id)) => {
@@ -680,6 +703,185 @@ impl FastTrackerApp {
         self.search_sent = text.clone();
         let effects = self.model.search(&text);
         self.apply(effects);
+    }
+
+    /// Ищет задачу для связи после паузы в наборе.
+    fn poll_link_search(&mut self, ctx: &egui::Context) {
+        if !self.model.link_dialog.visible {
+            return;
+        }
+
+        let text = self.model.link_dialog.query.trim().to_owned();
+        if text == self.link_search_sent {
+            return;
+        }
+
+        let due = self
+            .link_search_at
+            .is_some_and(|edited| edited.elapsed() >= std::time::Duration::from_millis(300));
+        if !due {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+
+        self.link_search_sent = text.clone();
+        let effects = self.model.search_for_link(&text);
+        self.apply(effects);
+    }
+
+    /// Диалог добавления связи: две вкладки, как в веб-клиенте.
+    fn link_window(&mut self, ctx: &egui::Context) {
+        if !self.model.link_dialog.visible {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut close = false;
+
+        egui::Window::new("Добавить связь")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Тип связи").font(regular(12.0)).color(MUTED));
+                    let selected =
+                        crate::issue_panel::link_type_title(&self.model.link_dialog.relationship);
+                    egui::ComboBox::from_id_salt("dialog_link_type")
+                        .selected_text(RichText::new(selected).font(regular(12.0)))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for (key, title) in crate::issue_panel::LINK_TYPES {
+                                let picked = self.model.link_dialog.relationship == key;
+                                if ui.selectable_label(picked, title).clicked() {
+                                    self.model.link_dialog.relationship = key.to_owned();
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    let find = self.model.link_dialog.tab == crate::model::LinkTab::Find;
+                    if ui.selectable_label(find, "Найти задачу").clicked() {
+                        self.model.link_dialog.tab = crate::model::LinkTab::Find;
+                    }
+                    let create = self.model.link_dialog.tab == crate::model::LinkTab::Create;
+                    if ui.selectable_label(create, "Создать задачу").clicked() {
+                        self.model.link_dialog.tab = crate::model::LinkTab::Create;
+                    }
+                });
+                ui.separator();
+
+                match self.model.link_dialog.tab {
+                    crate::model::LinkTab::Find => {
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.model.link_dialog.query)
+                                .desired_width(ui.available_width())
+                                .hint_text("Ключ или часть названия"),
+                        );
+                        if field.changed() {
+                            self.link_search_at = Some(std::time::Instant::now());
+                        }
+                        ui.add_space(6.0);
+
+                        let results = self.model.link_dialog.results.clone();
+                        match &results {
+                            None => {
+                                ui.label(
+                                    RichText::new("Начните вводить: найдём по ключу и названию")
+                                        .font(regular(11.5))
+                                        .color(MUTED),
+                                );
+                            }
+                            Some(found) if found.is_empty() => {
+                                ui.label(
+                                    RichText::new("Ничего не найдено")
+                                        .font(regular(12.0))
+                                        .color(MUTED),
+                                );
+                            }
+                            Some(found) => {
+                                egui::ScrollArea::vertical()
+                                    .max_height(220.0)
+                                    .show(ui, |ui| {
+                                        for issue in found.clone() {
+                                            let picked = self.model.link_dialog.selected.as_ref()
+                                                == Some(&issue.key);
+                                            let title =
+                                                format!("{} · {}", issue.key, issue.summary);
+                                            if ui.selectable_label(picked, title).clicked() {
+                                                self.model.pick_link_issue(&issue.key);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let ready = self.model.link_dialog.selected.is_some();
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Связать"))
+                                .clicked()
+                            {
+                                let effects = self.model.submit_link_find();
+                                self.apply(effects);
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    crate::model::LinkTab::Create => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.model.link_dialog.queue)
+                                    .desired_width(140.0),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model.link_dialog.summary)
+                                .desired_width(ui.available_width())
+                                .hint_text("Название новой задачи"),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Задача создастся с пустым описанием и сразу свяжется с этой.",
+                            )
+                            .font(regular(11.0))
+                            .color(MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let ready = !self.model.link_dialog.summary.trim().is_empty();
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Создать и связать"))
+                                .clicked()
+                            {
+                                let effects = self.model.submit_link_create();
+                                self.apply(effects);
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+        if !keep_open || close {
+            self.model.close_link_dialog();
+            self.link_search_sent.clear();
+            self.link_search_at = None;
+        }
     }
 
     /// Что просит пользователь через трей.
@@ -1092,10 +1294,12 @@ impl eframe::App for FastTrackerApp {
 
         self.poll_events(ui.ctx());
         self.poll_search(ui.ctx());
+        self.poll_link_search(ui.ctx());
         self.top_bar(ui);
         self.details_panel(ui);
         self.bottom_bar(ui);
         self.new_issue_window(ui.ctx());
+        self.link_window(ui.ctx());
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))

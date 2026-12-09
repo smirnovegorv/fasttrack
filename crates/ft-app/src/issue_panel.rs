@@ -38,8 +38,14 @@ pub enum PanelAction {
     SaveCommentEdit,
     /// Отменить правку комментария.
     CancelCommentEdit,
-    /// Связать задачу с другой.
-    SubmitLink,
+    /// Открыть диалог добавления связи.
+    OpenLinkDialog,
+    /// Сменить тип связи: связь пересоздаётся с тем же адресатом.
+    ChangeLinkType {
+        link_id: String,
+        target: IssueKey,
+        relationship: String,
+    },
     /// Открыть задачу в браузере.
     OpenInBrowser,
     /// Скопировать ссылку на задачу в буфер обмена.
@@ -610,13 +616,21 @@ fn comments(
 
 /// Связи задачи: тип, вторая задача, удаление.
 /// Типы связей, которые предлагаем: ключи из справочника Трекера.
-const LINK_TYPES: [(&str, &str); 5] = [
+pub const LINK_TYPES: [(&str, &str); 5] = [
     ("relates", "связана с"),
     ("dependsOn", "зависит от"),
     ("blocks", "блокирует"),
     ("duplicates", "дублирует"),
     ("parent", "родительская"),
 ];
+
+/// Как называется тип связи для интерфейса.
+pub fn link_type_title(key: &str) -> String {
+    LINK_TYPES
+        .iter()
+        .find(|(known, _)| *known == key)
+        .map_or_else(|| key.to_owned(), |(_, title)| (*title).to_owned())
+}
 
 fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     let Some(links) = open.links.clone() else {
@@ -637,37 +651,13 @@ fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction>
     );
     ui.add_space(6.0);
 
-    // Новая связь: тип и ключ второй задачи.
-    ui.horizontal(|ui| {
-        let selected = LINK_TYPES
-            .iter()
-            .find(|(key, _)| *key == open.link_relationship)
-            .map_or("связана с", |(_, title)| *title);
-        egui::ComboBox::from_id_salt("link_type")
-            .selected_text(RichText::new(selected).font(regular(12.0)))
-            .width(150.0)
-            .show_ui(ui, |ui| {
-                for (key, title) in LINK_TYPES {
-                    let picked = open.link_relationship == *key;
-                    if ui.selectable_label(picked, title).clicked() {
-                        open.link_relationship = (*key).to_owned();
-                    }
-                }
-            });
-
-        ui.add(
-            egui::TextEdit::singleline(&mut open.link_target)
-                .desired_width(130.0)
-                .hint_text("ARCHGAN-5"),
-        );
-        let ready = !open.link_target.trim().is_empty();
-        if ui
-            .add_enabled(ready, egui::Button::new("Связать"))
-            .clicked()
-        {
-            action = Some(PanelAction::SubmitLink);
-        }
-    });
+    // Новая связь добавляется в диалоге: найти задачу или создать новую.
+    if ui
+        .button(RichText::new("Добавить связь").font(regular(12.0)))
+        .clicked()
+    {
+        action = Some(PanelAction::OpenLinkDialog);
+    }
     ui.add_space(6.0);
 
     for link in links {
@@ -678,7 +668,25 @@ fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction>
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&link.label).font(regular(11.5)).color(MUTED));
+                    let selected = LINK_TYPES
+                        .iter()
+                        .find(|(key, _)| *key == link.link_type)
+                        .map_or(link.label.clone(), |(_, title)| (*title).to_owned());
+                    egui::ComboBox::from_id_salt(("link_type", &link.id))
+                        .selected_text(RichText::new(selected).font(regular(11.5)).color(MUTED))
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for (key, title) in LINK_TYPES {
+                                let picked = link.link_type == *key;
+                                if ui.selectable_label(picked, title).clicked() && !picked {
+                                    action = Some(PanelAction::ChangeLinkType {
+                                        link_id: link.id.clone(),
+                                        target: link.target_key.clone(),
+                                        relationship: (*key).to_owned(),
+                                    });
+                                }
+                            }
+                        });
 
                     let target = ui.add(
                         egui::Label::new(

@@ -25,6 +25,9 @@ use crate::issue_cache::{CachedIssue, IssueCache};
 /// Сколько результатов поиска запрашиваем: больше всё равно не покажем.
 const SEARCH_PAGE_SIZE: u32 = 50;
 
+/// Сколько задач показываем в выборе второй задачи связи.
+const LINK_SEARCH_PAGE_SIZE: u32 = 20;
+
 /// Запрос доски: номер доски — единственное, что от неё нужно.
 fn board_query(board_id: u64) -> String {
     format!("Boards: {board_id}")
@@ -160,6 +163,25 @@ pub enum Command {
         relationship: String,
         target: String,
     },
+    /// Сменить тип связи: Трекер не умеет менять его, поэтому связи
+    /// пересоздаются — удаляем и добавляем с новым типом.
+    ChangeLinkType {
+        key: IssueKey,
+        link_id: String,
+        target: String,
+        relationship: String,
+    },
+    /// Создать задачу и сразу связать её с открытой.
+    CreateLinkedIssue {
+        key: IssueKey,
+        queue: String,
+        summary: String,
+        relationship: String,
+    },
+    /// Поиск задач по всей организации — для выбора второй задачи связи.
+    SearchIssues {
+        text: String,
+    },
     /// Перевести задачу в статус: так работает перетаскивание между колонками.
     MoveIssue {
         key: IssueKey,
@@ -191,6 +213,16 @@ pub enum Event {
     LinkAdded {
         key: IssueKey,
         link: Link,
+    },
+    /// Связь пересоздана с другим типом: старый номер и новая связь.
+    LinkReplaced {
+        key: IssueKey,
+        old_id: String,
+        link: Link,
+    },
+    /// Найденные задачи для выбора второй задачи связи.
+    IssueSearch {
+        issues: Vec<Issue>,
     },
     /// Результаты поиска по доске.
     BoardSearch {
@@ -790,6 +822,84 @@ fn run(
                 let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.add_link(&key, &relationship, &target) {
                     Ok(link) => emit(&events, &ctx, Event::LinkAdded { key, link }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::ChangeLinkType {
+                key,
+                link_id,
+                target,
+                relationship,
+            } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
+                if let Err(error) = writer.remove_link(&key, &link_id) {
+                    emit(&events, &ctx, Event::Failed(describe(&error)));
+                    continue;
+                }
+
+                match writer.add_link(&key, &relationship, &target) {
+                    Ok(link) => emit(
+                        &events,
+                        &ctx,
+                        Event::LinkReplaced {
+                            key,
+                            old_id: link_id,
+                            link,
+                        },
+                    ),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+            }
+
+            Command::CreateLinkedIssue {
+                key,
+                queue,
+                summary,
+                relationship,
+            } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
+                let draft = NewIssue::new(queue, summary);
+
+                let created = match writer.create_issue(&draft) {
+                    Ok(issue) => issue,
+                    Err(error) => {
+                        emit(&events, &ctx, Event::Failed(describe(&error)));
+                        continue;
+                    }
+                };
+
+                remember_issue(&mut issues, &created);
+
+                match writer.add_link(&key, &relationship, created.key.as_str()) {
+                    Ok(link) => emit(&events, &ctx, Event::LinkAdded { key, link }),
+                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
+                }
+
+                schedule_reconcile(&self_tx, last_board.as_ref());
+            }
+
+            Command::SearchIssues { text } => {
+                let Some(client) = &client else {
+                    continue;
+                };
+
+                let quoted = text.replace('"', "");
+                let query = format!("Summary: \"{quoted}\" OR Key: \"{quoted}\"");
+                let search = IssueQuery::new(query)
+                    .per_page(LINK_SEARCH_PAGE_SIZE)
+                    .fields(SEARCH_FIELDS);
+
+                match client.search(&search) {
+                    Ok(issues) => emit(&events, &ctx, Event::IssueSearch { issues }),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
                 }
             }

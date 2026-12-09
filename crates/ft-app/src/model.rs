@@ -51,9 +51,6 @@ pub struct OpenIssue {
     /// Комментарий, который сейчас правят.
     pub editing_comment: Option<String>,
     pub comment_edit_draft: String,
-    /// Новая связь: тип и вторая задача.
-    pub link_relationship: String,
-    pub link_target: String,
     /// Поле срока: дата вводится текстом.
     pub deadline_draft: String,
     /// Раздел «Параметры задачи» раскрыт: по умолчанию он свёрнут, чтобы
@@ -88,8 +85,6 @@ impl OpenIssue {
             comment_draft: String::new(),
             editing_comment: None,
             comment_edit_draft: String::new(),
-            link_relationship: "relates".to_owned(),
-            link_target: String::new(),
             deadline_draft: String::new(),
             parameters_open: false,
         }
@@ -123,6 +118,49 @@ pub struct NewIssueForm {
     pub assignee: String,
     /// Срок в формате ГГГГ-ММ-ДД, пусто — без срока.
     pub deadline: String,
+}
+
+/// Какая вкладка открыта в диалоге связи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LinkTab {
+    /// Найти существующую задачу.
+    #[default]
+    Find,
+    /// Создать новую и связать.
+    Create,
+}
+
+/// Диалог добавления связи: как в веб-клиенте, две вкладки.
+#[derive(Clone, Debug)]
+pub struct LinkDialog {
+    pub visible: bool,
+    pub tab: LinkTab,
+    /// Тип связи для новой связи.
+    pub relationship: String,
+    /// Строка поиска второй задачи.
+    pub query: String,
+    /// Найденные задачи: `None` — поиск ещё не выполнялся.
+    pub results: Option<Vec<Issue>>,
+    /// Выбранная задача из результатов.
+    pub selected: Option<IssueKey>,
+    /// Новая задача: очередь и заголовок.
+    pub queue: String,
+    pub summary: String,
+}
+
+impl Default for LinkDialog {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            tab: LinkTab::Find,
+            relationship: "relates".to_owned(),
+            query: String::new(),
+            results: None,
+            selected: None,
+            queue: String::new(),
+            summary: String::new(),
+        }
+    }
 }
 
 /// Справочники для полей задачи.
@@ -187,6 +225,8 @@ pub struct BoardModel {
     /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
     /// чтобы вернуть карточку на место при отказе.
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
+    /// Диалог добавления связи.
+    pub link_dialog: LinkDialog,
 }
 
 impl BoardModel {
@@ -210,6 +250,7 @@ impl BoardModel {
             notice: None,
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
+            link_dialog: LinkDialog::default(),
         }
     }
 
@@ -348,6 +389,29 @@ impl BoardModel {
                 Vec::new()
             }
 
+            Event::IssueSearch { issues } => {
+                if self.link_dialog.visible {
+                    self.link_dialog.results = Some(issues);
+                }
+                Vec::new()
+            }
+
+            Event::LinkReplaced { key, old_id, link } => {
+                let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
+                    return Vec::new();
+                };
+
+                if let Some(links) = open.links.as_mut() {
+                    if let Some(existing) = links.iter_mut().find(|item| item.id == old_id) {
+                        *existing = link;
+                    } else {
+                        links.push(link);
+                    }
+                }
+                self.notice = Some("Тип связи изменён".to_owned());
+                Vec::new()
+            }
+
             Event::LinkAdded { key, link } => {
                 let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
                     return Vec::new();
@@ -358,7 +422,7 @@ impl BoardModel {
                         links.push(link);
                     }
                 }
-                open.link_target.clear();
+                self.link_dialog = LinkDialog::default();
                 self.notice = Some("Связь добавлена".to_owned());
                 Vec::new()
             }
@@ -843,24 +907,107 @@ impl BoardModel {
         })]
     }
 
-    /// Связывает открытую задачу с другой.
-    pub fn submit_link(&mut self) -> Vec<Effect> {
+    /// Открывает диалог добавления связи.
+    pub fn open_link_dialog(&mut self) {
+        let queue = self
+            .issues
+            .iter()
+            .find_map(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()))
+            .unwrap_or_default();
+
+        self.link_dialog = LinkDialog {
+            visible: true,
+            queue,
+            ..LinkDialog::default()
+        };
+    }
+
+    pub fn close_link_dialog(&mut self) {
+        self.link_dialog.visible = false;
+    }
+
+    /// Ищет задачу для связи по всей организации.
+    pub fn search_for_link(&mut self, text: &str) -> Vec<Effect> {
+        self.link_dialog.query = text.to_owned();
+        let text = text.trim().to_owned();
+
+        if text.is_empty() {
+            self.link_dialog.results = None;
+            self.link_dialog.selected = None;
+            return Vec::new();
+        }
+
+        self.link_dialog.results = None;
+        vec![Effect::Worker(Command::SearchIssues { text })]
+    }
+
+    /// Выбирает найденную задачу.
+    pub fn pick_link_issue(&mut self, key: &IssueKey) {
+        self.link_dialog.selected = Some(key.clone());
+    }
+
+    /// Связывает открытую задачу с выбранной.
+    pub fn submit_link_find(&mut self) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let Some(target) = self.link_dialog.selected.clone() else {
+            self.notice = Some("Выберите задачу из списка".to_owned());
+            return Vec::new();
+        };
+
+        let key = open.key.clone();
+        let relationship = self.link_dialog.relationship.clone();
+        vec![Effect::Worker(Command::AddLink {
+            key,
+            relationship,
+            target: target.as_str().to_owned(),
+        })]
+    }
+
+    /// Создаёт новую задачу и сразу связывает её с открытой.
+    pub fn submit_link_create(&mut self) -> Vec<Effect> {
         let Some(open) = &self.open else {
             return Vec::new();
         };
 
-        let target = open.link_target.trim().to_uppercase();
-        if target.is_empty() {
-            self.notice = Some("Нужен ключ второй задачи".to_owned());
+        let summary = self.link_dialog.summary.trim().to_owned();
+        let queue = self.link_dialog.queue.trim().to_owned();
+
+        if summary.is_empty() {
+            self.notice = Some("Нужен заголовок новой задачи".to_owned());
+            return Vec::new();
+        }
+        if queue.is_empty() {
+            self.notice = Some("Нужна очередь новой задачи".to_owned());
             return Vec::new();
         }
 
         let key = open.key.clone();
-        let relationship = open.link_relationship.clone();
-        vec![Effect::Worker(Command::AddLink {
+        let relationship = self.link_dialog.relationship.clone();
+        vec![Effect::Worker(Command::CreateLinkedIssue {
             key,
+            queue,
+            summary,
             relationship,
-            target,
+        })]
+    }
+
+    /// Меняет тип существующей связи: Трекер такое не умеет, поэтому связь
+    /// пересоздаётся с тем же адресатом.
+    pub fn change_link_type(&mut self, link: &Link, relationship: &str) -> Vec<Effect> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        if link.link_type == relationship {
+            return Vec::new();
+        }
+
+        vec![Effect::Worker(Command::ChangeLinkType {
+            key: open.key.clone(),
+            link_id: link.id.clone(),
+            target: link.target_key.as_str().to_owned(),
+            relationship: relationship.to_owned(),
         })]
     }
 
@@ -2409,9 +2556,10 @@ mod panel_tests {
     #[test]
     fn link_is_added_from_the_panel() {
         let mut model = model();
-        model.open.as_mut().expect("задача открыта").link_target = " archgan-9 ".to_owned();
+        model.open_link_dialog();
+        model.pick_link_issue(&key("ARCHGAN-9"));
 
-        let effects = model.submit_link();
+        let effects = model.submit_link_find();
 
         assert!(matches!(
             effects.as_slice(),
@@ -2419,6 +2567,122 @@ mod panel_tests {
                 if key.as_str() == "A-1" && relationship == "relates"
                     && target == "ARCHGAN-9"
         ));
+    }
+
+    #[test]
+    fn link_dialog_searches_across_issues() {
+        let mut model = model();
+        model.open_link_dialog();
+
+        let effects = model.search_for_link("рельеф");
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::SearchIssues { text })] if text == "рельеф"
+        ));
+        assert!(model.link_dialog.results.is_none(), "пока идёт поиск");
+    }
+
+    #[test]
+    fn picked_issue_is_linked() {
+        let mut model = model();
+        model.open_link_dialog();
+        model.on_event(Event::IssueSearch {
+            issues: vec![issue_with_key("ARCHGAN-9")],
+        });
+        model.pick_link_issue(&key("ARCHGAN-9"));
+        model.link_dialog.relationship = "blocks".to_owned();
+
+        let effects = model.submit_link_find();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::AddLink { target, relationship, .. })]
+                if target == "ARCHGAN-9" && relationship == "blocks"
+        ));
+    }
+
+    #[test]
+    fn link_without_picked_issue_is_refused() {
+        let mut model = model();
+        model.open_link_dialog();
+
+        let effects = model.submit_link_find();
+
+        assert!(effects.is_empty());
+        assert!(matches!(&model.notice, Some(text) if text.contains("Выберите")));
+    }
+
+    #[test]
+    fn new_issue_can_be_created_and_linked() {
+        let mut model = model();
+        model.open_link_dialog();
+        model.link_dialog.tab = LinkTab::Create;
+        model.link_dialog.queue = "ARCHGAN".to_owned();
+        model.link_dialog.summary = "  Новая по связи  ".to_owned();
+
+        let effects = model.submit_link_create();
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::CreateLinkedIssue { queue, summary, .. })]
+                if queue == "ARCHGAN" && summary == "Новая по связи"
+        ));
+    }
+
+    #[test]
+    fn link_type_change_recreates_the_link() {
+        let mut model = model();
+        model.open.as_mut().expect("задача открыта").links = Some(Vec::new());
+        model.on_event(Event::LinkAdded {
+            key: key("A-1"),
+            link: Link {
+                id: "3".to_owned(),
+                direction: ft_core::LinkDirection::Outward,
+                link_type: "relates".to_owned(),
+                label: "связана с".to_owned(),
+                target_key: key("A-9"),
+                target_summary: "Другая".to_owned(),
+            },
+        });
+
+        let links = model
+            .open
+            .as_ref()
+            .expect("открыта")
+            .links
+            .clone()
+            .expect("есть");
+        let effects = model.change_link_type(&links[0], "blocks");
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::ChangeLinkType { link_id, target, relationship, .. })]
+                if link_id == "3" && target == "A-9" && relationship == "blocks"
+        ));
+
+        model.on_event(Event::LinkReplaced {
+            key: key("A-1"),
+            old_id: "3".to_owned(),
+            link: Link {
+                id: "4".to_owned(),
+                direction: ft_core::LinkDirection::Outward,
+                link_type: "blocks".to_owned(),
+                label: "блокирует".to_owned(),
+                target_key: key("A-9"),
+                target_summary: "Другая".to_owned(),
+            },
+        });
+
+        let links = model
+            .open
+            .as_ref()
+            .expect("открыта")
+            .links
+            .clone()
+            .expect("есть");
+        assert_eq!(links.len(), 1, "связь заменена, а не добавлена");
+        assert_eq!(links[0].link_type, "blocks");
     }
 
     #[test]
@@ -2440,6 +2704,6 @@ mod panel_tests {
 
         let open = model.open.as_ref().expect("задача открыта");
         assert_eq!(open.links.as_ref().expect("связи есть").len(), 1);
-        assert!(open.link_target.is_empty(), "поле очищается");
+        assert!(!model.link_dialog.visible, "диалог закрылся");
     }
 }
