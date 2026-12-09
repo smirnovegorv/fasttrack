@@ -619,7 +619,7 @@ impl FastTrackerApp {
             field(
                 ui,
                 &mut self.client_id_draft,
-                "например, 803debc5e8c94e08b25f509b815f426f",
+                "например, 1a2b3c4d5e6f7g8h9i0jkl",
                 false,
             );
             ui.add_space(10.0);
