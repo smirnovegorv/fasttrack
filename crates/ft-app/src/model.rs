@@ -565,20 +565,6 @@ impl BoardModel {
 
         let current_status = issue.status.clone();
 
-        // Права проверяем до запроса: писать можно только в разрешённые
-        // очереди, и об отказе лучше сказать сразу.
-        if let Some(queue) = issue.queue.as_ref().map(|queue| queue.key.clone()) {
-            if !self
-                .config
-                .write_queues
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&queue))
-            {
-                self.status = Status::Failed(format!("запись в очередь {queue} не разрешена"));
-                return Vec::new();
-            }
-        }
-
         self.pending_moves
             .insert(key.clone(), EntityRef::new("", &current_status.key, ""));
         self.set_status(key, target.clone());
@@ -603,12 +589,12 @@ impl BoardModel {
 
     /// Показывает форму новой задачи.
     pub fn open_new_issue(&mut self) {
-        // По умолчанию берём первую очередь, в которую разрешена запись.
+        // По умолчанию подставляем очередь текущей доски: чаще всего задачу
+        // создают там, где сейчас смотрят.
         let queue = self
-            .config
-            .write_queues
-            .first()
-            .cloned()
+            .issues
+            .iter()
+            .find_map(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()))
             .unwrap_or_default();
         self.form = NewIssueForm {
             visible: true,
@@ -638,10 +624,6 @@ impl BoardModel {
             self.notice = Some("Нужна очередь".to_owned());
             return Vec::new();
         }
-        if !self.allows_queue(&queue) {
-            self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
-            return Vec::new();
-        }
 
         vec![Effect::Worker(Command::CreateIssue {
             queue,
@@ -662,18 +644,6 @@ impl BoardModel {
         }
 
         let key = open.key.clone();
-        let queue = open
-            .issue
-            .as_ref()
-            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
-
-        if let Some(queue) = &queue {
-            if !self.allows_queue(queue) {
-                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
-                return Vec::new();
-            }
-        }
-
         vec![Effect::Worker(Command::AddComment { key, text })]
     }
 
@@ -702,17 +672,6 @@ impl BoardModel {
         };
 
         let key = open.key.clone();
-        let queue = open
-            .issue
-            .as_ref()
-            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
-
-        if let Some(queue) = &queue {
-            if !self.allows_queue(queue) {
-                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
-                return Vec::new();
-            }
-        }
 
         let Some(open) = self.open.as_mut() else {
             return Vec::new();
@@ -742,17 +701,6 @@ impl BoardModel {
         };
 
         let key = open.key.clone();
-        let queue = open
-            .issue
-            .as_ref()
-            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
-
-        if let Some(queue) = &queue {
-            if !self.allows_queue(queue) {
-                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
-                return Vec::new();
-            }
-        }
 
         vec![Effect::Worker(Command::RemoveLink { key, link_id })]
     }
@@ -803,17 +751,6 @@ impl BoardModel {
         };
 
         let key = open.key.clone();
-        let queue = open
-            .issue
-            .as_ref()
-            .and_then(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()));
-
-        if let Some(queue) = &queue {
-            if !self.allows_queue(queue) {
-                self.notice = Some(format!("Запись в очередь {queue} не разрешена"));
-                return Vec::new();
-            }
-        }
 
         vec![Effect::Worker(Command::PatchIssue { key, patch })]
     }
@@ -841,39 +778,6 @@ impl BoardModel {
                 .as_ref()
                 .is_some_and(|known_queue| known_queue.key == queue)
         })
-    }
-
-    /// Можно ли менять задачи на текущей доске.
-    ///
-    /// Очередь доски в API не приходит, поэтому смотрим на очереди её задач:
-    /// если ни одна не разрешена для записи, доска только для чтения.
-    pub fn board_is_writable(&self) -> bool {
-        if self.config.write_queues.is_empty() {
-            return false;
-        }
-
-        let mut queues: Vec<&str> = self
-            .issues
-            .iter()
-            .filter_map(|issue| issue.queue.as_ref().map(|queue| queue.key.as_str()))
-            .collect();
-        queues.sort_unstable();
-        queues.dedup();
-
-        // Пустая доска: не по чему судить, разрешение берём из настроек.
-        if queues.is_empty() {
-            return true;
-        }
-
-        queues.iter().any(|queue| self.allows_queue(queue))
-    }
-
-    /// Разрешена ли запись в очередь.
-    fn allows_queue(&self, queue: &str) -> bool {
-        self.config
-            .write_queues
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(queue))
     }
 
     /// Просит картинки, вставленные в описание задачи.
@@ -1308,14 +1212,10 @@ mod tests {
     }
 
     /// Доска с двумя колонками и задачей в первой.
-    fn board_with_issue(write_queues: &[&str]) -> BoardModel {
+    fn board_with_issue() -> BoardModel {
         let mut config = Config::default();
         config.select("7730273");
         config.board = Some(5);
-        config.write_queues = write_queues
-            .iter()
-            .map(|queue| (*queue).to_owned())
-            .collect();
 
         let mut model = BoardModel::new(config);
         let board = Board {
@@ -1339,7 +1239,7 @@ mod tests {
 
     #[test]
     fn drag_moves_card_immediately() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
 
         assert_eq!(
@@ -1354,7 +1254,7 @@ mod tests {
 
     #[test]
     fn drag_into_same_column_does_nothing() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         let effects = model.move_issue_to_status(&key("A-1"), "open");
 
         assert!(effects.is_empty());
@@ -1363,7 +1263,7 @@ mod tests {
 
     #[test]
     fn drag_into_unknown_column_does_nothing() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         let effects = model.move_issue_to_status(&key("A-1"), "нет-такой");
 
         assert!(effects.is_empty());
@@ -1371,18 +1271,8 @@ mod tests {
     }
 
     #[test]
-    fn drag_to_foreign_queue_is_refused_without_request() {
-        let mut model = board_with_issue(&["OTHER"]);
-        let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
-
-        assert!(effects.is_empty(), "запрос в чужую очередь не отправляется");
-        assert_eq!(model.issues[0].status.key, "open", "карточка не сдвинулась");
-        assert!(matches!(&model.status, Status::Failed(message) if message.contains("ARCHGAN")));
-    }
-
-    #[test]
     fn failed_move_returns_card_to_previous_column() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         model.move_issue_to_status(&key("A-1"), "inProgress");
         assert_eq!(model.issues[0].status.key, "inProgress");
 
@@ -1400,7 +1290,7 @@ mod tests {
 
     #[test]
     fn successful_move_keeps_new_column() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         model.move_issue_to_status(&key("A-1"), "inProgress");
 
         model.on_event(Event::IssueMoved { key: key("A-1") });
@@ -1414,7 +1304,7 @@ mod tests {
 
     #[test]
     fn drag_updates_open_panel_status() {
-        let mut model = board_with_issue(&["ARCHGAN"]);
+        let mut model = board_with_issue();
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
             issue: Box::new(model.issues[0].clone()),
@@ -1436,7 +1326,6 @@ mod tests {
         let mut config = Config::default();
         config.select("7730273");
         config.board = Some(5);
-        config.write_queues = vec!["ARCHGAN".to_owned()];
 
         let mut model = BoardModel::new(config);
         let mixed = BoardColumn {
@@ -1521,7 +1410,6 @@ mod write_tests {
         let mut config = Config::default();
         config.select("7730273");
         config.board = Some(5);
-        config.write_queues = vec!["ARCHGAN".to_owned()];
 
         let mut model = BoardModel::new(config);
         model.on_event(Event::Board {
@@ -1557,19 +1445,6 @@ mod write_tests {
         assert!(effects.is_empty());
         assert!(model.form.visible, "форма не закрывается до ответа сервера");
         assert!(matches!(&model.notice, Some(text) if text.contains("заголовок")));
-    }
-
-    #[test]
-    fn new_issue_in_foreign_queue_is_refused() {
-        let mut model = ready();
-        model.open_new_issue();
-        model.form.queue = "APARTMENTS".to_owned();
-        model.form.summary = "Задача".to_owned();
-
-        let effects = model.submit_new_issue();
-
-        assert!(effects.is_empty(), "запрос в чужую очередь не уходит");
-        assert!(matches!(&model.notice, Some(text) if text.contains("APARTMENTS")));
     }
 
     #[test]
@@ -1725,16 +1600,6 @@ mod write_tests {
         assert!(!open.description_editing);
         assert!(open.description_draft.is_empty());
     }
-
-    #[test]
-    fn writing_is_refused_without_permission() {
-        let mut model = ready();
-        model.config.write_queues = Vec::new();
-        model.open.as_mut().expect("задача открыта").comment_draft = "Текст".to_owned();
-
-        assert!(model.submit_comment().is_empty());
-        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
-    }
 }
 
 #[cfg(test)]
@@ -1769,11 +1634,10 @@ mod field_tests {
         }
     }
 
-    fn ready(write_queues: Vec<String>) -> BoardModel {
+    fn ready() -> BoardModel {
         let mut config = Config::default();
         config.select("7730273");
         config.board = Some(5);
-        config.write_queues = write_queues;
 
         let mut model = BoardModel::new(config);
         model.on_event(Event::Board {
@@ -1803,7 +1667,7 @@ mod field_tests {
 
     #[test]
     fn assignee_is_set_by_login() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         let effects = model.set_assignee(Some("larvatus".to_owned()));
 
         assert_eq!(
@@ -1814,7 +1678,7 @@ mod field_tests {
 
     #[test]
     fn assignee_can_be_cleared() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         let effects = model.set_assignee(None);
 
         assert_eq!(patch_of(&effects).assignee, Some(FieldValue::Clear));
@@ -1822,7 +1686,7 @@ mod field_tests {
 
     #[test]
     fn priority_and_type_are_set_by_key() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
 
         let priority = model.set_priority("critical".to_owned());
         assert_eq!(patch_of(&priority).priority.as_deref(), Some("critical"));
@@ -1833,7 +1697,7 @@ mod field_tests {
 
     #[test]
     fn deadline_is_accepted_in_iso_format() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         let effects = model.set_deadline(" 2026-12-31 ");
 
         assert_eq!(
@@ -1844,7 +1708,7 @@ mod field_tests {
 
     #[test]
     fn deadline_with_wrong_format_is_refused_before_request() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         let effects = model.set_deadline("31.12.2026");
 
         assert!(effects.is_empty(), "запрос не отправляется");
@@ -1853,24 +1717,15 @@ mod field_tests {
 
     #[test]
     fn empty_deadline_clears_the_field() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         let effects = model.set_deadline("   ");
 
         assert_eq!(patch_of(&effects).deadline, Some(FieldValue::Clear));
     }
 
     #[test]
-    fn fields_are_not_changed_without_permission() {
-        let mut model = ready(Vec::new());
-        let effects = model.set_priority("critical".to_owned());
-
-        assert!(effects.is_empty());
-        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
-    }
-
-    #[test]
     fn dictionaries_fill_from_event() {
-        let mut model = ready(vec!["ARCHGAN".to_owned()]);
+        let mut model = ready();
         model.on_event(Event::Dictionaries {
             users: vec![User {
                 id: "1".to_owned(),
@@ -1932,7 +1787,6 @@ mod page_tests {
         let mut config = Config::default();
         config.select("7730273");
         config.board = Some(5);
-        config.write_queues = vec!["ARCHGAN".to_owned()];
 
         let mut model = BoardModel::new(config);
         model.on_event(Event::Board {
@@ -2044,26 +1898,5 @@ mod page_tests {
             effects.as_slice(),
             [Effect::Worker(Command::RemoveLink { link_id, .. })] if link_id == "7"
         ));
-    }
-
-    #[test]
-    fn link_removal_requires_permission() {
-        let mut config = Config::default();
-        config.select("7730273");
-        config.board = Some(5);
-        let mut model = BoardModel::new(config);
-        model.on_event(Event::Board {
-            board: board(),
-            issues: vec![issue("A-1")],
-            has_more: false,
-        });
-        model.open_issue(key("A-1"));
-        model.on_event(Event::IssueOpened {
-            issue: Box::new(issue("A-1")),
-            cached: false,
-        });
-
-        assert!(model.remove_link("7".to_owned()).is_empty());
-        assert!(matches!(&model.notice, Some(text) if text.contains("не разрешена")));
     }
 }

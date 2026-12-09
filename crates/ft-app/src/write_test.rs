@@ -34,17 +34,9 @@ pub fn run(args: &WriteTestArgs) -> Result<(), Box<dyn Error>> {
         UreqTransport::new(),
         Credentials::new(Token::new(token), organization),
     );
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues([args.queue.clone()]));
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     println!("Очередь: {}", args.queue);
-    println!(
-        "Разрешённые очереди: {:?}",
-        writer
-            .access()
-            .scope()
-            .map(|scope| scope.queues().to_vec())
-            .unwrap_or_default()
-    );
 
     let issue = match &args.key {
         Some(key) => {

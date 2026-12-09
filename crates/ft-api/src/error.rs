@@ -28,9 +28,6 @@ pub enum ApiError {
     #[error("превышен лимит запросов")]
     RateLimited { retry_after: Option<Duration> },
 
-    #[error("запись в очередь {queue} запрещена настройками клиента")]
-    WriteDenied { queue: String },
-
     #[error("Трекер отклонил запрос ({status}): {message}")]
     Rejected { status: u16, message: String },
 
@@ -65,7 +62,6 @@ impl ApiError {
             Self::NotFound(_) => "Возможно, задача удалена",
             Self::RateLimited { .. } => "Подождите пару секунд и повторите",
             Self::Rejected { .. } => "Запрос отклонён Трекером",
-            Self::WriteDenied { .. } => "Эта очередь не входит в разрешённые для записи",
             Self::Decode { .. } => "Ответ Трекера не удалось разобрать",
             Self::Domain(_) => "Проверьте введённые данные",
         }

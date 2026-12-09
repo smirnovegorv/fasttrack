@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use ft_api::write::{IssuePatch, NewIssue, TrackerWriter, WriteAccess};
 use ft_api::{
-    ApiError, Credentials, HttpRequest, HttpResponse, HttpTransport, Organization, Token,
-    TrackerClient, TransportError,
+    Credentials, HttpRequest, HttpResponse, HttpTransport, Organization, Token, TrackerClient,
+    TransportError,
 };
 use ft_core::IssueKey;
 
@@ -152,7 +152,7 @@ fn create_issue_posts_queue_and_summary() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
     let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     writer
         .create_issue(&NewIssue::new("ARCHGAN", "Проверка клиента").description("Описание"))
@@ -169,65 +169,20 @@ fn create_issue_posts_queue_and_summary() {
 }
 
 #[test]
-fn create_issue_is_denied_for_other_queue_without_request() {
+fn writes_go_to_any_queue() {
+    // Ограничений по очередям нет: пишем в ту задачу, которую открыл пользователь.
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
     let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
-
-    let error = writer
-        .create_issue(&NewIssue::new("BACKEND", "Нельзя"))
-        .expect_err("должен быть отказ");
-
-    assert!(matches!(error, ApiError::WriteDenied { ref queue } if queue == "BACKEND"));
-    assert!(
-        probe.requests().is_empty(),
-        "при отказе запрос уходить не должен"
-    );
-}
-
-#[test]
-fn transition_is_denied_for_other_queue() {
-    let transport = FakeTransport::new("issue.json");
-    let probe = transport.clone();
-    let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     let foreign = IssueKey::parse("BACKEND-1").expect("ключ корректен");
-    let error = writer
-        .execute_transition(&foreign, "closedMeta")
-        .expect_err("должен быть отказ");
-
-    assert!(matches!(error, ApiError::WriteDenied { .. }));
-    assert!(probe.requests().is_empty());
-}
-
-#[test]
-fn comment_is_denied_for_other_queue() {
-    let transport = FakeTransport::new("issue.json");
-    let probe = transport.clone();
-    let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
-
-    let foreign = IssueKey::parse("RP-1").expect("ключ корректен");
-    let error = writer
-        .add_comment(&foreign, "текст")
-        .expect_err("должен быть отказ");
-
-    assert!(matches!(error, ApiError::WriteDenied { .. }));
-    assert!(probe.requests().is_empty());
-}
-
-#[test]
-fn own_queue_is_allowed() {
-    let transport = FakeTransport::new("issue.json");
-    let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
-
-    let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
     writer
-        .execute_transition(&own, "closedMeta")
-        .expect("своя очередь разрешена");
+        .execute_transition(&foreign, "closedMeta")
+        .expect("запись разрешена в любой очереди");
+
+    let request = probe.requests().pop().expect("запрос был");
+    assert!(request.url.contains("/issues/BACKEND-1/transitions/"));
 }
 
 #[test]
@@ -235,7 +190,7 @@ fn transition_with_screen_sends_fields() {
     let transport = FakeTransport::new("issue.json");
     let probe = transport.clone();
     let client = client(transport);
-    let writer = TrackerWriter::new(&client, WriteAccess::for_queues(["ARCHGAN"]));
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
 
     let own = IssueKey::parse("ARCHGAN-7").expect("ключ корректен");
     writer

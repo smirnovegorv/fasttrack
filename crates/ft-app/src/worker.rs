@@ -213,12 +213,7 @@ impl std::fmt::Debug for Worker {
 }
 
 impl Worker {
-    pub fn spawn(
-        token: Token,
-        write_queues: Vec<String>,
-        cache_dir: PathBuf,
-        ctx: egui::Context,
-    ) -> Self {
+    pub fn spawn(token: Token, cache_dir: PathBuf, ctx: egui::Context) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
@@ -226,17 +221,7 @@ impl Worker {
         // сверку доски после создания задачи.
         let self_tx = command_tx.clone();
 
-        std::thread::spawn(move || {
-            run(
-                command_rx,
-                self_tx,
-                event_tx,
-                token,
-                write_queues,
-                cache_dir,
-                ctx,
-            )
-        });
+        std::thread::spawn(move || run(command_rx, self_tx, event_tx, token, cache_dir, ctx));
 
         Self {
             commands: command_tx,
@@ -276,7 +261,6 @@ fn run(
     self_tx: Sender<Command>,
     events: Sender<Event>,
     token: Token,
-    write_queues: Vec<String>,
     cache_dir: PathBuf,
     ctx: egui::Context,
 ) {
@@ -550,7 +534,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.update_issue(&key, &IssuePatch::new().summary(summary)) {
                     Ok(issue) => {
                         // Кеш приводим к новому состоянию, чтобы следующий
@@ -574,7 +558,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.update_issue(&key, &IssuePatch::new().description(description)) {
                     Ok(issue) => {
                         remember_issue(&mut issues, &issue);
@@ -600,7 +584,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 let draft = NewIssue::new(queue, summary).description(description);
 
                 match writer.create_issue(&draft) {
@@ -649,7 +633,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.remove_link(&key, &link_id) {
                     Ok(()) => match client.links(&key) {
                         Ok(links) => emit(&events, &ctx, Event::Links { key, links }),
@@ -664,7 +648,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.update_issue(&key, &patch) {
                     Ok(issue) => {
                         remember_issue(&mut issues, &issue);
@@ -714,7 +698,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match writer.add_comment(&key, &text) {
                     Ok(comment) => emit(&events, &ctx, Event::CommentAdded { key, comment }),
                     Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
@@ -756,7 +740,7 @@ fn run(
                     continue;
                 };
 
-                let writer = TrackerWriter::new(client, WriteAccess::for_queues(&write_queues));
+                let writer = TrackerWriter::new(client, WriteAccess::allow());
                 match execute_transition(&writer, &key, &transition.id) {
                     Ok(()) => emit(&events, &ctx, Event::IssueMoved { key }),
                     Err(error) => emit(

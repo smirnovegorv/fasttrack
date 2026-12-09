@@ -90,12 +90,7 @@ impl FastTrackerApp {
         };
 
         let cache_dir = Config::cache_dir().unwrap_or_else(|| PathBuf::from("cache"));
-        let worker = Worker::spawn(
-            token,
-            self.model.config().write_queues.clone(),
-            cache_dir,
-            ctx.clone(),
-        );
+        let worker = Worker::spawn(token, cache_dir, ctx.clone());
 
         let effects = self.model.startup();
         self.worker = Some(worker);
@@ -239,23 +234,11 @@ impl FastTrackerApp {
                         self.apply(effects);
                     }
 
-                    let can_write = self.model.board_is_writable();
-                    let new_issue =
-                        egui::Button::new(RichText::new("+ Задача").font(regular(12.5)));
                     if ui
-                        .add_enabled(can_write, new_issue)
-                        .on_disabled_hover_text("В этой доске запись не разрешена")
+                        .button(RichText::new("+ Задача").font(regular(12.5)))
                         .clicked()
                     {
                         self.model.open_new_issue();
-                    }
-
-                    if !can_write {
-                        ui.label(
-                            RichText::new("только чтение")
-                                .font(regular(11.0))
-                                .color(MUTED),
-                        );
                     }
                 });
             });
@@ -495,12 +478,6 @@ impl FastTrackerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let writes = match self.model.config().write_queues.as_slice() {
-                            [] => "только чтение".to_owned(),
-                            queues => format!("запись: {}", queues.join(", ")),
-                        };
-                        ui.label(RichText::new(writes).font(mono(10.5)).color(MUTED));
-
                         if let Some(board) = &self.model.board {
                             ui.label(
                                 RichText::new(format!("доска {}", board.id))
