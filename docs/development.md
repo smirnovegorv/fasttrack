@@ -1,26 +1,22 @@
 # Окружение разработчика
 
+Сборка, проверки и служебные режимы. Общее устройство проекта и правила —
+[AGENTS.md](../AGENTS.md).
+
 ## Что нужно
 
-- Rust 1.95+ (`rustup`), компоненты `rustfmt` и `clippy`:
+- Rust 1.100+ (`rustup`), компоненты `rustfmt` и `clippy`:
+
   ```
   rustup component add rustfmt clippy
   ```
+
 - Линкер — см. раздел для своей платформы.
+- Системные шрифты Windows (Segoe UI): приложение берёт их для интерфейса.
 
 ## Windows
 
-Проект собирается двумя способами.
-
-### MSVC (стандартный путь)
-
-Нужны Visual Studio Build Tools с рабочей нагрузкой «Разработка классических
-приложений на C++». После установки ничего настраивать не требуется:
-`rustup` по умолчанию использует таргет `stable-x86_64-pc-windows-msvc`.
-
-### MinGW (без прав администратора)
-
-Если установить Build Tools нельзя, подойдёт MinGW:
+### MinGW (текущая сборочная среда проекта)
 
 ```
 winget install Rustlang.Rustup
@@ -29,15 +25,20 @@ rustup default stable-x86_64-pc-windows-gnu
 rustup component add rustfmt clippy
 ```
 
-Каталог `mingw64\bin` из пакета WinLibs должен быть в `PATH` при сборке.
-`cargo` найдёт компилятор по имени `gcc`.
+`cargo` ищет компилятор по имени `gcc`, поэтому каталог `mingw64\bin` из
+пакета WinLibs должен быть в `PATH` при сборке — вместе с `~\.cargo\bin`:
 
-Ограничение: часть библиотек с C-зависимостями на таргете `gnu` собирается
-хуже, чем на `msvc`. Для текущего набора зависимостей всё работает.
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;C:\Users\<пользователь>\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin;$env:Path"
+```
+
+### MSVC (альтернатива)
+
+Нужны Visual Studio Build Tools с рабочей нагрузкой «Разработка классических
+приложений на C++»; после установки ничего настраивать не требуется,
+`rustup` по умолчанию использует `stable-x86_64-pc-windows-msvc`.
 
 ## macOS и Linux
-
-Линкер и системные библиотеки для egui:
 
 ```
 # macOS
@@ -47,9 +48,12 @@ xcode-select --install
 sudo apt install libgl1-mesa-dev libxkbcommon-dev libwayland-dev
 ```
 
+На этих системах связка ключей для токена не подключена: он сохраняется в файл
+`token` в каталоге настроек.
+
 ## Проверки перед коммитом
 
-```
+```powershell
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -57,12 +61,45 @@ cargo test --workspace
 
 Тесты не обращаются к сети и не требуют токена: клиент работает через
 заглушку транспорта, данные берутся из `crates/ft-api/tests/fixtures`.
+Фикстуры обезличены — настоящих ключей задач, имён и почт в них нет.
+
+## Запуск
+
+```
+run.cmd
+```
+
+Ярлык берёт токен из `~/.yandex/tracker.token` (или из переменной
+окружения `FASTTRACKER_TOKEN`) и открывает собранное приложение. Вручную:
+
+```
+set FASTTRACKER_TOKEN=<токен>
+target\release\fasttracker.exe
+```
+
+Вход через Яндекс настраивается один раз — см. раздел «Вход через Яндекс»
+в [README.md](../README.md).
+
+## Служебные режимы без окна
+
+```
+fasttracker smoke --org <идентификатор> --board <номер> [--query <запрос>] [--kind 360|cloud]
+fasttracker write-test --org <идентификатор> --queue ARCHGAN [--key <задача>]
+```
+
+`smoke` печатает состав доски — удобно проверять запросы и тайминги.
+`write-test` создаёт и закрывает тестовую задачу; запускать только в очереди,
+где запись разрешена.
 
 ## Токен для ручной проверки
 
-Если нужно вручную дёрнуть API (только чтение), токен запрашивается через
-OAuth-приложение Яндекса с правами `tracker:read` и передаётся заголовком
-`Authorization: OAuth <токен>`. Идентификатор организации обязателен:
-`X-Cloud-Org-ID` для Yandex Cloud, `X-Org-ID` для Яндекс 360.
+Токен запрашивается через OAuth-приложение Яндекса с правами
+`tracker:read` (для записи — `tracker:write`). В запросах передаётся
+заголовком `Authorization: OAuth <токен>`, организация — `X-Org-ID`
+(Яндекс 360) или `X-Cloud-Org-ID` (Yandex Cloud).
 
-Рабочую доску при этом менять нельзя — см. [api-notes.md](api-notes.md).
+Приложение хранит токен в «Хранилище учётных данных» Windows (запись
+`FastTracker` / `tracker-token`), файл — только запасной путь. Печатать
+токен в вывод и коммитить нельзя.
+
+Рабочую доску менять нельзя — см. [api-notes.md](api-notes.md).
