@@ -1,5 +1,7 @@
 # FastTracker
 
+[![CI](https://github.com/smirnovegorv/fasttrack/actions/workflows/ci.yml/badge.svg)](https://github.com/smirnovegorv/fasttrack/actions/workflows/ci.yml)
+
 **Нативный клиент Яндекс Трекера: без веб-движка, без JavaScript, без
 браузера внутри.** Окно рисуется напрямую видеокартой — в приложении нет ни
 Chromium, ни Electron, ни WebView2. Отсюда главное: доска открывается сразу,
