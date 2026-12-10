@@ -16,6 +16,9 @@ const APP_DIR: &str = "FastTracker";
 const CONFIG_FILE: &str = "config.json";
 const TOKEN_FILE: &str = "token";
 
+/// Порт MCP-сервера по умолчанию: соседний с портом единственного экземпляра.
+pub const MCP_PORT: u16 = 43918;
+
 /// Переменная окружения с токеном: удобна для запуска из консоли и CI.
 pub const TOKEN_ENV: &str = "FASTTRACKER_TOKEN";
 
@@ -98,6 +101,15 @@ pub struct Config {
     /// регистрации OAuth-приложения.
     #[serde(default)]
     pub oauth_redirect: Option<String>,
+    /// Включён ли MCP-сервер при запуске.
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Порт MCP-сервера. `None` — порт по умолчанию.
+    #[serde(default)]
+    pub mcp_port: Option<u16>,
+    /// Отдавать ли через MCP только чтение: правка задач запрещена.
+    #[serde(default)]
+    pub mcp_read_only: bool,
 }
 
 /// Идентификатор OAuth-приложения из переменной окружения.
@@ -132,6 +144,16 @@ impl Config {
     /// Путь к файлу настроек.
     pub fn default_path() -> Option<PathBuf> {
         dirs::config_dir().map(|dir| dir.join(APP_DIR).join(CONFIG_FILE))
+    }
+
+    /// Порт MCP-сервера: значение из настроек или стандартный.
+    ///
+    /// Порты ниже 1024 не принимаем: их может занять только администратор,
+    /// и ошибка «занято» выглядела бы загадочно.
+    pub fn mcp_port(&self) -> u16 {
+        self.mcp_port
+            .filter(|port| *port >= 1024)
+            .unwrap_or(MCP_PORT)
     }
 
     /// Путь к каталогу с кешем изображений.

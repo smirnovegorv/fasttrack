@@ -208,6 +208,32 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
     }
 }
 
+/// Выполняет переход, подставляя резолюцию, если Трекер её требует.
+///
+/// Требование зависит от настроек рабочего процесса очереди, поэтому вместо
+/// угадывания пробуем обычный переход, а на отказе с упоминанием резолюции
+/// повторяем с полем. Лишний запрос бывает только при закрытии.
+pub fn execute_transition<T: HttpTransport>(
+    writer: &TrackerWriter<'_, T>,
+    key: &IssueKey,
+    transition_id: &str,
+) -> Result<(), ApiError> {
+    match writer.execute_transition(key, transition_id) {
+        Err(ApiError::Rejected {
+            status: 422,
+            message,
+        }) if mentions_resolution(&message) => {
+            writer.execute_transition_with(key, transition_id, &json!({ "resolution": "fixed" }))
+        }
+        other => other,
+    }
+}
+
+fn mentions_resolution(message: &str) -> bool {
+    let lowered = message.to_lowercase();
+    lowered.contains("резолюц") || lowered.contains("resolution")
+}
+
 /// Данные новой задачи.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewIssue {

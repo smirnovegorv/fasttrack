@@ -1,6 +1,12 @@
 [workspace]
 members = [
-    "crates/ft-wiki","crates/ft-core", "crates/ft-api", "crates/ft-images", "crates/ft-app"]
+    "crates/ft-wiki",
+    "crates/ft-core",
+    "crates/ft-api",
+    "crates/ft-images",
+    "crates/ft-mcp",
+    "crates/ft-app",
+]
 resolver = "2"
 
 [workspace.package]
@@ -27,6 +33,11 @@ rand = "0.9"
 sha2 = "0.10"
 base64 = "0.22"
 tray-icon = { version = "0.28", default-features = false }
+
+# MCP-сервер: официальный SDK, HTTP-транспорт и его рантайм.
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "base64"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

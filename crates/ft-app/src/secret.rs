@@ -14,6 +14,8 @@ use keyring::Entry;
 const SERVICE: &str = "FastTracker";
 /// Имя записи внутри службы.
 const ACCOUNT: &str = "tracker-token";
+/// Отдельная запись для токена MCP: его можно перевыпустить, не трогая вход.
+const MCP_ACCOUNT: &str = "mcp-token";
 
 /// Кладёт токен в хранилище системы.
 pub fn save(token: &str) -> Result<(), String> {
@@ -28,6 +30,16 @@ pub fn load() -> Option<String> {
 /// Удаляет токен из хранилища.
 pub fn clear() {
     clear_in(SERVICE, ACCOUNT);
+}
+
+/// Кладёт в хранилище токен MCP.
+pub fn save_mcp_token(token: &str) -> Result<(), String> {
+    save_as(SERVICE, MCP_ACCOUNT, token)
+}
+
+/// Читает токен MCP.
+pub fn load_mcp_token() -> Option<String> {
+    load_from(SERVICE, MCP_ACCOUNT)
 }
 
 fn save_as(service: &str, account: &str, token: &str) -> Result<(), String> {

@@ -46,7 +46,7 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("фикстура {path}: {error}"))
 }
 
-fn client(transport: FakeTransport) -> TrackerClient<FakeTransport> {
+fn client<T: HttpTransport>(transport: T) -> TrackerClient<T> {
     let credentials = Credentials::new(
         Token::new("secret-token"),
         Organization::cloud("bpf0000000000000000"),
@@ -206,4 +206,84 @@ fn transition_with_screen_sends_fields() {
     let body: serde_json::Value =
         serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
     assert_eq!(body["resolution"], "fixed");
+}
+
+/// Заглушка с очередью ответов: первый отказ, затем успех.
+#[derive(Debug, Clone)]
+struct ScriptedTransport {
+    responses: Arc<Mutex<Vec<(u16, String)>>>,
+    sent: Arc<Mutex<Vec<HttpRequest>>>,
+}
+
+impl ScriptedTransport {
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.sent.lock().expect("журнал не отравлен").clone()
+    }
+}
+
+impl HttpTransport for ScriptedTransport {
+    fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.sent.lock().expect("журнал не отравлен").push(request);
+        let (status, body) = self
+            .responses
+            .lock()
+            .expect("очередь не отравлена")
+            .remove(0);
+        Ok(HttpResponse {
+            status,
+            body: body.into_bytes(),
+        })
+    }
+}
+
+#[test]
+fn transition_retries_with_resolution_when_tracker_demands_it() {
+    // Рабочий процесс очереди может требовать резолюцию при закрытии:
+    // первый запрос получает 422 с упоминанием резолюции, второй — успех.
+    let transport = ScriptedTransport {
+        responses: Arc::new(Mutex::new(vec![
+            (
+                422,
+                r#"{"errors":{"resolution":"Укажите резолюцию"}}"#.to_owned(),
+            ),
+            (200, fixture("issue.json")),
+        ])),
+        sent: Arc::default(),
+    };
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    ft_api::write::execute_transition(&writer, &key(), "closedMeta").expect("переход выполнен");
+
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 2, "после отказа был повтор");
+    let body: serde_json::Value = serde_json::from_slice(
+        requests[1]
+            .body
+            .as_ref()
+            .expect("во втором запросе есть тело"),
+    )
+    .expect("тело — JSON");
+    assert_eq!(body, serde_json::json!({ "resolution": "fixed" }));
+}
+
+#[test]
+fn transition_does_not_retry_without_resolution_hint() {
+    let transport = ScriptedTransport {
+        responses: Arc::new(Mutex::new(vec![
+            (422, r#"{"errors":{"status":"Нельзя"}}"#.to_owned()),
+            (200, fixture("issue.json")),
+        ])),
+        sent: Arc::default(),
+    };
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    assert!(
+        ft_api::write::execute_transition(&writer, &key(), "closedMeta").is_err(),
+        "без упоминания резолюции повтор не нужен"
+    );
+    assert_eq!(probe.requests().len(), 1);
 }

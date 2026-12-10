@@ -1,0 +1,25 @@
+[package]
+name = "ft-mcp"
+description = "MCP-сервер FastTracker: инструменты чтения и правки задач"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ft-core = { path = "../ft-core" }
+ft-api = { path = "../ft-api" }
+ft-wiki = { path = "../ft-wiki" }
+serde.workspace = true
+schemars = "1"
+chrono.workspace = true
+base64.workspace = true
+rmcp.workspace = true
+axum.workspace = true
+tokio.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+[lints]
+workspace = true
+

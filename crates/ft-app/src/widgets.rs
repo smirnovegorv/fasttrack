@@ -465,6 +465,57 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
 /// Категории задаёт Трекер: `new`, `paused`, `inProgress`, `done`, `cancelled`.
 /// `paused` — это ожидание («требуется информация», «ожидает деплоя»),
 /// в веб-клиенте такие статусы жёлтые.
+/// Значок MCP в строке состояния: разъём с точкой состояния.
+///
+/// Точка зелёная, когда сервер слушает, красная — когда выключен, жёлтая —
+/// когда включён, но не поднялся. Цвет важнее формы: состояние видно боковым
+/// зрением, как значок в IDE.
+pub fn mcp_button(ui: &mut egui::Ui, status: crate::mcp::McpStatus) -> egui::Response {
+    use crate::mcp::McpStatus;
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), BG);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let color = if hovered { ACCENT } else { MUTED };
+    let stroke = egui::Stroke::new(1.2, color);
+
+    // Корпус разъёма и два контакта сверху.
+    let body =
+        egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, -1.5), egui::vec2(11.0, 8.0));
+    painter.rect_stroke(
+        body,
+        egui::CornerRadius::same(3),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    for offset in [-3.0, 3.0] {
+        painter.line_segment(
+            [
+                egui::pos2(body.center().x + offset, body.min.y - 3.0),
+                egui::pos2(body.center().x + offset, body.min.y),
+            ],
+            stroke,
+        );
+    }
+
+    let dot_color = match status {
+        McpStatus::Off => Color32::from_rgb(196, 84, 74),
+        McpStatus::Running => Color32::from_rgb(72, 176, 104),
+        McpStatus::Failed => Color32::from_rgb(212, 166, 62),
+    };
+    let dot = egui::pos2(rect.max.x - 4.0, rect.max.y - 4.0);
+    painter.circle_filled(dot, 3.6, BG);
+    painter.circle_filled(dot, 2.8, dot_color);
+
+    response
+}
+
 pub fn status_color(category: Option<&str>) -> Color32 {
     match category {
         Some("inProgress") => ACCENT,

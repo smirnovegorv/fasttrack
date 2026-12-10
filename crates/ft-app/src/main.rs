@@ -16,6 +16,7 @@ mod description;
 mod issue_cache;
 mod issue_panel;
 mod login;
+mod mcp;
 mod model;
 mod secret;
 mod single;

@@ -15,13 +15,14 @@ use crate::board_view::{self, BoardAction};
 use crate::config::{self, Config, SavedOrganization};
 use crate::issue_panel::{self, PanelAction};
 use crate::login::{ClientId, LoginFlow, LoginTab};
+use crate::mcp::UiMcp;
 use crate::model::{BoardModel, Effect, Status};
 use crate::theme::*;
 use crate::widgets::{
-    avatar, brand, field, field_label, footnote, icon_button, notice, primary_button,
+    avatar, brand, field, field_label, footnote, icon_button, mcp_button, notice, primary_button,
     secondary_button, tab_button, Icon,
 };
-use crate::worker::{Event, Worker};
+use crate::worker::{Command, Event, Worker};
 
 pub struct FastTrackerApp {
     model: BoardModel,
@@ -75,6 +76,10 @@ pub struct FastTrackerApp {
     tray: Option<crate::tray::Tray>,
     /// Пользователь выбрал «Выход»: закрытию окна больше не мешаем.
     quitting: bool,
+    /// MCP-сервер: значок в строке состояния и настройки.
+    mcp: UiMcp,
+    /// Токен Трекера в памяти: по нему MCP-сервер строит клиент API.
+    tracker_token: Option<ft_api::Token>,
 }
 
 impl FastTrackerApp {
@@ -114,6 +119,8 @@ impl FastTrackerApp {
             preview_shown: None,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
+            mcp: UiMcp::new(&cc.egui_ctx),
+            tracker_token: None,
         };
 
         app.start_worker(&cc.egui_ctx);
@@ -126,11 +133,17 @@ impl FastTrackerApp {
         };
 
         let cache_dir = Config::cache_dir().unwrap_or_else(|| PathBuf::from("cache"));
-        let worker = Worker::spawn(token, cache_dir, ctx.clone());
+        let worker = Worker::spawn(token.clone(), cache_dir, ctx.clone());
 
+        self.tracker_token = Some(token);
         let effects = self.model.startup();
         self.worker = Some(worker);
         self.apply(effects);
+
+        // Сервер мог быть выключен выходом из учётной записи: включаем снова,
+        // если пользователь оставил его включённым в настройках.
+        self.sync_mcp();
+        self.start_mcp_if_enabled();
     }
 
     /// Выполняет эффекты модели: команды потоку и сохранение настроек.
@@ -174,6 +187,99 @@ impl FastTrackerApp {
             let effects = self.model.on_event(event);
             self.apply(effects);
         }
+    }
+
+    /// Передаёт MCP-серверу то, что он берёт из окна: доску и учётные данные.
+    fn sync_mcp(&mut self) {
+        self.mcp.sync_board(
+            self.model.board.as_ref(),
+            self.model.board_loaded(),
+            self.model.has_more,
+        );
+        self.mcp.set_credentials(self.mcp_credentials());
+    }
+
+    /// Учётные данные для сервера: токен и выбранная организация.
+    fn mcp_credentials(&self) -> Option<ft_api::Credentials> {
+        let token = self.tracker_token.clone()?;
+        let selected = self.model.organization()?;
+        let organization = self
+            .model
+            .config()
+            .organizations
+            .iter()
+            .find(|saved| saved.id == selected)
+            .map(SavedOrganization::organization)?;
+        Some(ft_api::Credentials::new(token, organization))
+    }
+
+    fn start_mcp_if_enabled(&mut self) {
+        if self.model.config().mcp_enabled {
+            self.start_mcp();
+        }
+    }
+
+    fn start_mcp(&mut self) {
+        let port = self.model.config().mcp_port();
+        let read_only = self.model.config().mcp_read_only;
+        self.mcp.start(port, read_only, crate::mcp::files_dir());
+    }
+
+    /// Включает или выключает сервер по клику на значок.
+    fn toggle_mcp(&mut self) {
+        if self.mcp.running() {
+            self.mcp.stop();
+            self.model.config_mut().mcp_enabled = false;
+            self.model.notice = Some("MCP выключен".to_owned());
+        } else {
+            self.start_mcp();
+            let running = self.mcp.running();
+            self.model.config_mut().mcp_enabled = running;
+            self.model.notice = Some(match (running, self.mcp.error()) {
+                (true, _) => "MCP включён".to_owned(),
+                (false, Some(error)) => format!("MCP не запустился: {error}"),
+                (false, None) => "MCP не запустился".to_owned(),
+            });
+        }
+        self.persist();
+    }
+
+    /// Перезапускает сервер после смены настроек: порт и режим чтения
+    /// задаются при старте и на ходу не меняются.
+    fn restart_mcp(&mut self) {
+        let was_running = self.mcp.running();
+        self.mcp.stop();
+        if was_running {
+            self.start_mcp();
+        }
+    }
+
+    /// Изменения, которые агент сделал через MCP: окно их перечитывает.
+    fn poll_mcp_events(&mut self, ctx: &egui::Context) {
+        let events = self.mcp.take_events();
+        if events.is_empty() {
+            return;
+        }
+
+        for event in events {
+            self.model.notice = Some(format!("MCP: {} — {}", event.key, event.action));
+            if let Some(worker) = &self.worker {
+                let open = self
+                    .model
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.key == event.key);
+                if open {
+                    worker.send(Command::LoadIssue {
+                        key: event.key.clone(),
+                    });
+                }
+                if let Some(board) = &self.model.board {
+                    worker.send(Command::ReconcileBoard { board_id: board.id });
+                }
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -794,6 +900,17 @@ impl FastTrackerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Значок MCP — самый правый: там его ищут, как в IDE.
+                        let status = self.mcp.status();
+                        let response = mcp_button(ui, status);
+                        if response.clicked() {
+                            self.toggle_mcp();
+                        }
+                        if response.secondary_clicked() {
+                            self.mcp.menu_open = true;
+                        }
+                        response.on_hover_text(self.mcp.tooltip());
+
                         if let Some(board) = &self.model.board {
                             ui.label(
                                 RichText::new(format!("доска {}", board.id))
@@ -804,6 +921,133 @@ impl FastTrackerApp {
                     });
                 });
             });
+    }
+
+    /// Настройки MCP: адрес, токен, режим чтения и журнал вызовов.
+    fn mcp_window(&mut self, ctx: &egui::Context) {
+        if !self.mcp.menu_open {
+            return;
+        }
+
+        let mut open = true;
+        egui::Window::new("MCP")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-24.0, -56.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Сервер: {}", self.mcp.status().label()))
+                            .font(bold(13.0))
+                            .color(TEXT),
+                    );
+                    if let Some(error) = self.mcp.error() {
+                        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+                    }
+                });
+                ui.add_space(4.0);
+
+                match self.mcp.endpoint() {
+                    Some(endpoint) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Адрес").font(regular(11.0)).color(MUTED));
+                            ui.monospace(&endpoint);
+                            if ui.small_button("Скопировать").clicked() {
+                                ctx.copy_text(endpoint.clone());
+                            }
+                        });
+                    }
+                    None => footnote(
+                        ui,
+                        "Сервер выключен. Левый клик по значку в строке состояния включает его.",
+                    ),
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Токен").font(regular(11.0)).color(MUTED));
+                    ui.monospace("••••••••");
+                    if ui.small_button("Скопировать").clicked() {
+                        ctx.copy_text(self.mcp.token().to_owned());
+                    }
+                });
+                if let Some(error) = self.mcp.token_error() {
+                    notice(ui, error, true);
+                }
+
+                ui.add_space(6.0);
+                let mut read_only = self.model.config().mcp_read_only;
+                if ui
+                    .checkbox(
+                        &mut read_only,
+                        RichText::new("Только чтение: запретить правку задач").font(regular(12.0)),
+                    )
+                    .changed()
+                {
+                    self.model.config_mut().mcp_read_only = read_only;
+                    self.persist();
+                    self.restart_mcp();
+                }
+
+                ui.add_space(6.0);
+                if ui.button("Скопировать конфиг для DSH").clicked() {
+                    ctx.copy_text(self.mcp.config_snippet());
+                    self.model.notice = Some("Конфиг MCP скопирован".to_owned());
+                }
+                if ui.button("Перевыпустить токен").clicked() {
+                    match self.mcp.regenerate_token() {
+                        Ok(()) => {
+                            self.restart_mcp();
+                            self.model.notice = Some("Токен MCP перевыпущен".to_owned());
+                        }
+                        Err(error) => {
+                            self.model.notice =
+                                Some(format!("Не удалось сохранить токен: {error}"));
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Последние вызовы")
+                        .font(regular(11.5))
+                        .color(MUTED),
+                );
+                let records = self.mcp.records();
+                if records.is_empty() {
+                    footnote(ui, "Пока никто не вызывал инструменты.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            for record in &records {
+                                let mark = if record.ok { "OK " } else { "ERR" };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {} {:<12} {} {}",
+                                        record.at.format("%H:%M:%S"),
+                                        mark,
+                                        record.tool,
+                                        record.target,
+                                        record.note
+                                    ))
+                                    .font(mono(10.5))
+                                    .color(if record.ok {
+                                        MUTED
+                                    } else {
+                                        DANGER
+                                    }),
+                                );
+                            }
+                        });
+                }
+            });
+
+        if !open {
+            self.mcp.menu_open = false;
+        }
     }
 
     /// Повторный запуск просит показать окно: приложение могло быть в трее.
@@ -1887,6 +2131,11 @@ impl FastTrackerApp {
         self.images.clear();
         self.model = BoardModel::new(self.model.config().clone());
         self.login_error = None;
+        // Без токена MCP-серверу нечего показывать: выключаем его совсем.
+        self.mcp.stop();
+        self.mcp.set_credentials(None);
+        self.mcp.sync_board(None, 0, false);
+        self.tracker_token = None;
         ctx.request_repaint();
     }
 
@@ -2010,6 +2259,8 @@ impl eframe::App for FastTrackerApp {
         }
 
         self.poll_events(ui.ctx());
+        self.sync_mcp();
+        self.poll_mcp_events(ui.ctx());
         self.poll_search(ui.ctx());
         self.poll_link_search(ui.ctx());
         self.poll_watch(ui.ctx());
@@ -2036,6 +2287,7 @@ impl eframe::App for FastTrackerApp {
         self.remove_attachment_window(ui.ctx());
         self.logout_window(ui.ctx());
         self.organization_window(ui.ctx());
+        self.mcp_window(ui.ctx());
     }
 }
 

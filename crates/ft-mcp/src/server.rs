@@ -1,0 +1,570 @@
+//! HTTP-сервер MCP внутри приложения.
+//!
+//! Протокол и транспорт берёт на себя `rmcp`: здесь остаётся собрать сервис,
+//! ограничить доступ локальным адресом и токеном и дать приложению ручку
+//! запуска и остановки.
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
+
+use crate::api::TrackerApi;
+use crate::link::AppLink;
+use crate::toolbox::{
+    CallRecord, CommentArgs, MoveArgs, ReferenceArgs, Shared, TaskArgs, TasksArgs, ToolOptions,
+    ToolOutcome, Toolbox, UpdateTextArgs,
+};
+
+/// Настройки запуска сервера.
+#[derive(Clone, Debug)]
+pub struct McpOptions {
+    /// Порт на `127.0.0.1`.
+    pub port: u16,
+    /// Токен, без которого запросы не принимаются.
+    pub token: String,
+    /// Запретить правку задач.
+    pub read_only: bool,
+    /// Каталог для двоичных вложений.
+    pub download_dir: PathBuf,
+}
+
+/// Почему сервер не поднялся.
+#[derive(Debug)]
+pub enum StartError {
+    /// Порт занят или недоступен.
+    Bind { port: u16, message: String },
+    /// Не удалось запустить поток сервера.
+    Thread(String),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bind { port, message } => {
+                write!(f, "не удалось занять порт {port}: {message}")
+            }
+            Self::Thread(message) => write!(f, "не удалось запустить поток MCP: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Работающий сервер. Пока ручка жива, сервер слушает порт.
+pub struct McpHandle {
+    addr: SocketAddr,
+    token: String,
+    shared: Arc<Shared>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for McpHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpHandle")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Адрес, который нужно указать в конфигурации MCP-клиента.
+    pub fn endpoint(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    /// Журнал вызовов, новые сверху.
+    pub fn records(&self) -> Vec<CallRecord> {
+        self.shared.records()
+    }
+
+    /// Сколько вызовов было с запуска сервера.
+    pub fn call_count(&self) -> usize {
+        self.shared.len()
+    }
+
+    /// Останавливает сервер и дожидается потока.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for McpHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Поднимает сервер на `127.0.0.1`.
+pub fn start(link: Arc<dyn AppLink>, options: McpOptions) -> Result<McpHandle, StartError> {
+    let listener =
+        TcpListener::bind(("127.0.0.1", options.port)).map_err(|error| StartError::Bind {
+            port: options.port,
+            message: error.to_string(),
+        })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| StartError::Bind {
+            port: options.port,
+            message: error.to_string(),
+        })?;
+    let addr = listener.local_addr().map_err(|error| StartError::Bind {
+        port: options.port,
+        message: error.to_string(),
+    })?;
+
+    let shared = Arc::new(Shared::new());
+    let api = Arc::new(TrackerApi::new(Arc::clone(&link)));
+    let toolbox = Arc::new(Toolbox::new(
+        Arc::clone(&link),
+        api,
+        ToolOptions {
+            read_only: options.read_only,
+            download_dir: options.download_dir.clone(),
+        },
+        Arc::clone(&shared),
+    ));
+
+    let service = StreamableHttpService::new(
+        move || Ok(FtMcp::new(Arc::clone(&toolbox))),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+
+    let guard = Guard {
+        token: Arc::from(options.token.as_str()),
+        hosts: vec![
+            format!("127.0.0.1:{}", addr.port()),
+            format!("localhost:{}", addr.port()),
+        ],
+    };
+
+    let router = Router::new()
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(guard, guard_request));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| StartError::Thread(error.to_string()))?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("ft-mcp".to_owned())
+        .spawn(move || {
+            let served = runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            });
+            let _ = served;
+        })
+        .map_err(|error| StartError::Thread(error.to_string()))?;
+
+    Ok(McpHandle {
+        addr,
+        token: options.token,
+        shared,
+        shutdown: Some(shutdown_tx),
+        thread: Some(thread),
+    })
+}
+
+/// Проверка доступа: только свой хост, без браузерного Origin, с токеном.
+#[derive(Clone)]
+struct Guard {
+    token: Arc<str>,
+    hosts: Vec<String>,
+}
+
+async fn guard_request(State(guard): State<Guard>, request: Request, next: Next) -> Response {
+    if request.headers().contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "запросы из браузера запрещены").into_response();
+    }
+
+    let host_ok = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|host| guard.hosts.iter().any(|known| known == host));
+    if !host_ok {
+        return (StatusCode::FORBIDDEN, "неизвестный хост").into_response();
+    }
+
+    let expected = format!("Bearer {}", guard.token);
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == expected);
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, "нужен токен MCP").into_response();
+    }
+
+    next.run(request).await
+}
+
+/// Инструменты в том виде, в каком их видит MCP-клиент.
+#[derive(Clone)]
+struct FtMcp {
+    toolbox: Arc<Toolbox>,
+}
+
+impl FtMcp {
+    fn new(toolbox: Arc<Toolbox>) -> Self {
+        Self { toolbox }
+    }
+
+    /// Выполняет блокирующую работу вне потока рантайма.
+    async fn run<F>(&self, body: F) -> Result<CallToolResult, ErrorData>
+    where
+        F: FnOnce(&Toolbox) -> Result<ToolOutcome, crate::toolbox::ToolError> + Send + 'static,
+    {
+        let toolbox = Arc::clone(&self.toolbox);
+        match tokio::task::spawn_blocking(move || body(&toolbox)).await {
+            Ok(Ok(outcome)) => Ok(to_result(outcome)),
+            Ok(Err(error)) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                error.message,
+            )])),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "внутренняя ошибка MCP: {error}"
+            ))])),
+        }
+    }
+}
+
+#[tool_router]
+impl FtMcp {
+    #[tool(
+        name = "board",
+        description = "Текущая доска FastTracker: название, колонки и их статусы. \
+                       Начните с него, чтобы понять, в какую колонку можно перевести задачу.",
+        annotations(read_only_hint = true)
+    )]
+    async fn board(&self) -> Result<CallToolResult, ErrorData> {
+        self.run(|toolbox| toolbox.board()).await
+    }
+
+    #[tool(
+        name = "tasks",
+        description = "Задачи текущей доски. Поддерживает серверный поиск по тексту \
+                       (заголовок, описание, комментарии) и фильтр по колонке. \
+                       Возвращает ключи, статусы, исполнителей и даты изменения.",
+        annotations(read_only_hint = true)
+    )]
+    async fn tasks(
+        &self,
+        Parameters(args): Parameters<TasksArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.tasks(&args)).await
+    }
+
+    #[tool(
+        name = "task",
+        description = "Задача целиком: описание в разметке YFM, комментарии, вложения, связи \
+                       и доступные переходы. Отсюда берутся ссылки для image и file \
+                       и строка «Версия» для update_text.",
+        annotations(read_only_hint = true)
+    )]
+    async fn task(
+        &self,
+        Parameters(args): Parameters<TaskArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.task(&args)).await
+    }
+
+    #[tool(
+        name = "image",
+        description = "Отдаёт картинку из задачи как изображение: скриншот из вложения или \
+                       картинку из описания либо комментария. reference берётся из ответа task: \
+                       ARCHGAN-142/inline-1 или ARCHGAN-142/att-1638.",
+        annotations(read_only_hint = true)
+    )]
+    async fn image(
+        &self,
+        Parameters(args): Parameters<ReferenceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.image(&args)).await
+    }
+
+    #[tool(
+        name = "file",
+        description = "Отдаёт текстовый файл вложения или сохраняет двоичный в кеш и возвращает \
+                       путь к нему. reference: ARCHGAN-142/att-1639 или ARCHGAN-142/file-1.",
+        annotations(read_only_hint = true)
+    )]
+    async fn file(
+        &self,
+        Parameters(args): Parameters<ReferenceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.file(&args)).await
+    }
+
+    #[tool(
+        name = "update_text",
+        description = "Меняет заголовок и/или описание задачи. Описание передаётся целиком \
+                       в разметке YFM. if_updated — строка «Версия» из task: защита от \
+                       затирания чужой правки.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn update_text(
+        &self,
+        Parameters(args): Parameters<UpdateTextArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.update_text(&args)).await
+    }
+
+    #[tool(
+        name = "move",
+        description = "Переводит задачу в колонку доски через доступный переход. Имя колонки — \
+                       как в board. Если перехода нет, вернёт список доступных.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn move_task(
+        &self,
+        Parameters(args): Parameters<MoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.move_task(&args)).await
+    }
+
+    #[tool(
+        name = "comment",
+        description = "Добавляет комментарий к задаче в разметке YFM.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn comment(
+        &self,
+        Parameters(args): Parameters<CommentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.comment(&args)).await
+    }
+}
+
+#[tool_handler(
+    name = "fasttracker",
+    version = "0.1.0",
+    instructions = "Инструменты FastTracker дают доступ к задачам Яндекс Трекера из запущенного \
+                    приложения: список задач текущей доски, карточка задачи с комментариями и \
+                    вложениями, картинки и файлы, правка текста, перевод по колонкам и \
+                    комментарии. Ключ задачи — вида ARCHGAN-142. Перед правкой прочитайте task."
+)]
+impl ServerHandler for FtMcp {}
+
+fn to_result(outcome: ToolOutcome) -> CallToolResult {
+    let mut content = vec![ContentBlock::text(outcome.text)];
+    for image in outcome.images {
+        content.push(ContentBlock::image(BASE64.encode(&image.data), image.mime));
+    }
+    CallToolResult::success(content)
+}
+
+/// Проверка, что сервер поднимается и отдаёт список инструментов без сети.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::testing::FakeLink;
+    use crate::link::BoardView;
+    use ft_core::{Board, BoardColumn, EntityRef};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn link() -> Arc<FakeLink> {
+        let link = FakeLink::new();
+        *link.board.lock().expect("доска") = Some(BoardView {
+            board: Board {
+                id: 42,
+                name: "Разработка".into(),
+                columns: vec![BoardColumn {
+                    id: "1".into(),
+                    name: "Открыт".into(),
+                    statuses: vec![EntityRef::new("1", "open", "Открыт")],
+                }],
+                use_ranking: false,
+            },
+            loaded: 1,
+            has_more: false,
+        });
+        link
+    }
+
+    struct Response {
+        status: u16,
+        body: String,
+    }
+
+    fn post(addr: SocketAddr, token: Option<&str>, origin: Option<&str>, body: &str) -> Response {
+        let mut stream = TcpStream::connect(addr).expect("соединение");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("таймаут");
+
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n{authorization}{origin}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .expect("запрос отправлен");
+
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("ответ прочитан");
+        let status = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        Response { status, body: raw }
+    }
+
+    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    const LIST_TOOLS: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+
+    #[test]
+    fn server_lists_tools_with_token() {
+        let handle = start(
+            link(),
+            McpOptions {
+                port: 0,
+                token: "secret".into(),
+                read_only: false,
+                download_dir: std::env::temp_dir(),
+            },
+        )
+        .expect("сервер поднялся");
+
+        let initialized = post(handle.addr(), Some("secret"), None, INITIALIZE);
+        assert_eq!(initialized.status, 200, "{}", initialized.body);
+
+        let listed = post(handle.addr(), Some("secret"), None, LIST_TOOLS);
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        for tool in [
+            "board",
+            "tasks",
+            "task",
+            "image",
+            "file",
+            "update_text",
+            "move",
+            "comment",
+        ] {
+            assert!(
+                listed.body.contains(&format!("\"name\":\"{tool}\"")),
+                "в списке нет инструмента {tool}: {}",
+                listed.body
+            );
+        }
+
+        handle.stop();
+    }
+
+    #[test]
+    fn requests_without_token_are_rejected() {
+        let handle = start(
+            link(),
+            McpOptions {
+                port: 0,
+                token: "secret".into(),
+                read_only: false,
+                download_dir: std::env::temp_dir(),
+            },
+        )
+        .expect("сервер поднялся");
+
+        let response = post(handle.addr(), None, None, LIST_TOOLS);
+        assert_eq!(response.status, 401);
+
+        let response = post(handle.addr(), Some("other"), None, LIST_TOOLS);
+        assert_eq!(response.status, 401);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn browser_origin_is_rejected() {
+        let handle = start(
+            link(),
+            McpOptions {
+                port: 0,
+                token: "secret".into(),
+                read_only: false,
+                download_dir: std::env::temp_dir(),
+            },
+        )
+        .expect("сервер поднялся");
+
+        let response = post(
+            handle.addr(),
+            Some("secret"),
+            Some("https://evil.test"),
+            LIST_TOOLS,
+        );
+        assert_eq!(response.status, 403);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn stopped_server_frees_the_port() {
+        let handle = start(
+            link(),
+            McpOptions {
+                port: 0,
+                token: "secret".into(),
+                read_only: false,
+                download_dir: std::env::temp_dir(),
+            },
+        )
+        .expect("сервер поднялся");
+        let port = handle.addr().port();
+        handle.stop();
+
+        // Порт снова свободен: сервер действительно остановился.
+        let listener = TcpListener::bind(("127.0.0.1", port)).expect("порт освобождён");
+        drop(listener);
+    }
+}

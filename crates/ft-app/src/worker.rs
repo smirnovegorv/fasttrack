@@ -1395,7 +1395,7 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             };
 
             let writer = TrackerWriter::new(client, WriteAccess::allow());
-            match execute_transition(&writer, &key, &transition.id) {
+            match ft_api::write::execute_transition(&writer, &key, &transition.id) {
                 Ok(()) => emit(runtime, snapshot.epoch, Event::IssueMoved { key }),
                 Err(error) => emit(
                     runtime,
@@ -1801,36 +1801,6 @@ fn remember_issue(issues: &Mutex<IssueCache>, issue: &Issue) {
 
 fn issue_cache_len(issues: &Mutex<IssueCache>) -> usize {
     issues.lock().unwrap_or_else(PoisonError::into_inner).len()
-}
-
-/// Выполняет переход, подставляя резолюцию, если Трекер её требует.
-///
-/// Требование зависит от настроек рабочего процесса очереди, поэтому вместо
-/// угадывания пробуем обычный переход, а на отказе с упоминанием резолюции
-/// повторяем с полем. Лишний запрос бывает только при закрытии.
-fn execute_transition(
-    writer: &TrackerWriter<'_, UreqTransport>,
-    key: &IssueKey,
-    transition_id: &str,
-) -> Result<(), ft_api::ApiError> {
-    use ft_api::ApiError;
-
-    match writer.execute_transition(key, transition_id) {
-        Err(ApiError::Rejected {
-            status: 422,
-            message,
-        }) if mentions_resolution(&message) => writer.execute_transition_with(
-            key,
-            transition_id,
-            &serde_json::json!({ "resolution": "fixed" }),
-        ),
-        other => other,
-    }
-}
-
-fn mentions_resolution(message: &str) -> bool {
-    let lowered = message.to_lowercase();
-    lowered.contains("резолюц") || lowered.contains("resolution")
 }
 
 fn describe(error: &ft_api::ApiError) -> String {
