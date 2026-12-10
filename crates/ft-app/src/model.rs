@@ -242,12 +242,18 @@ pub struct Dictionaries {
     pub loaded: bool,
 }
 
-/// Сравнение моментов: задачи без даты уходят в конец в любом порядке.
+/// Сравнение моментов с учётом направления: задачи без даты всегда в конце.
+///
+/// Направление разворачивает только сами даты: «нет даты» — не значение,
+/// которое можно поставить выше или ниже, поэтому такие задачи не всплывают
+/// наверх при сортировке по убыванию.
 fn compare_moments(
     left: Option<chrono::DateTime<chrono::FixedOffset>>,
     right: Option<chrono::DateTime<chrono::FixedOffset>>,
+    descending: bool,
 ) -> std::cmp::Ordering {
     match (left, right) {
+        (Some(left), Some(right)) if descending => right.cmp(&left),
         (Some(left), Some(right)) => left.cmp(&right),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -1167,20 +1173,33 @@ impl BoardModel {
         let mut issues = self.issues.clone();
         let descending = self.sort.descending;
 
-        issues.sort_by(|left, right| {
-            let ordering = match self.sort.key {
-                SortKey::Created => compare_moments(left.created_at, right.created_at),
-                SortKey::Updated => compare_moments(left.updated_at, right.updated_at),
-                SortKey::Priority => priority_rank(left).cmp(&priority_rank(right)),
-            };
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
+        issues.sort_by(|left, right| match self.sort.key {
+            SortKey::Created => compare_moments(left.created_at, right.created_at, descending),
+            SortKey::Updated => compare_moments(left.updated_at, right.updated_at, descending),
+            SortKey::Priority => {
+                let ordering = priority_rank(left).cmp(&priority_rank(right));
+                if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
             }
         });
 
         issues
+    }
+
+    /// Задачи в том порядке, в каком они показываются на доске.
+    ///
+    /// Результаты поиска сохраняют порядок по важности совпадения: их
+    /// расставил поиск, и пересортировка по дате спрятала бы лучшее совпадение
+    /// в середину списка.
+    pub fn displayed_issues(&self) -> Vec<Issue> {
+        if self.searching {
+            self.issues.clone()
+        } else {
+            self.sorted_issues()
+        }
     }
 
     /// Сколько уведомлений ещё не прочитано.
@@ -3476,6 +3495,15 @@ mod sort_tests {
             .collect()
     }
 
+    /// Порядок карточек на экране: так доска показывает задачи в кадре.
+    fn displayed(model: &BoardModel) -> Vec<String> {
+        model
+            .displayed_issues()
+            .iter()
+            .map(|issue| issue.key.as_str().to_owned())
+            .collect()
+    }
+
     #[test]
     fn default_order_is_oldest_first() {
         let model = model();
@@ -3501,6 +3529,76 @@ mod sort_tests {
 
         model.set_sort(SortKey::Priority);
         assert_eq!(keys(&model), ["A-3", "A-1", "A-2"], "важные выше");
+    }
+
+    #[test]
+    fn board_shows_issues_in_the_chosen_order() {
+        let mut model = model();
+        assert_eq!(
+            displayed(&model),
+            ["A-1", "A-2", "A-3"],
+            "по умолчанию старые сверху"
+        );
+
+        model.toggle_sort_direction();
+        assert_eq!(displayed(&model), ["A-3", "A-2", "A-1"]);
+    }
+
+    #[test]
+    fn issues_without_a_date_stay_at_the_end() {
+        let mut model = model();
+        let mut undated = issue("A-9", 1, 1, None);
+        undated.created_at = None;
+
+        model.on_event(Event::Board {
+            board: Board {
+                id: 5,
+                name: "Пять".to_owned(),
+                columns: Vec::new(),
+                use_ranking: false,
+            },
+            issues: vec![undated, issue("A-1", 1, 1, None), issue("A-3", 3, 3, None)],
+            has_more: false,
+        });
+
+        assert_eq!(
+            displayed(&model),
+            ["A-1", "A-3", "A-9"],
+            "старые сверху, задача без даты в конце"
+        );
+
+        model.toggle_sort_direction();
+        assert_eq!(
+            displayed(&model),
+            ["A-3", "A-1", "A-9"],
+            "новые сверху, задача без даты всё равно в конце"
+        );
+    }
+
+    #[test]
+    fn search_results_keep_the_order_of_matches() {
+        let mut model = model();
+        // Сортировка включена, но к результатам поиска она не применяется:
+        // иначе лучшее совпадение утонуло бы среди прочих.
+        model.set_sort(SortKey::Priority);
+        model.search("рельеф");
+
+        let mut title_match = issue("A-4", 5, 1, Some("trivial"));
+        title_match.summary = "Рельеф участка".to_owned();
+        let mut text_match = issue("A-9", 1, 5, Some("critical"));
+        text_match.summary = "Другое".to_owned();
+        text_match.description = "Про рельеф участка".to_owned();
+
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            issues: vec![text_match, title_match],
+        });
+
+        assert_eq!(
+            displayed(&model),
+            ["A-4", "A-9"],
+            "первым идёт совпадение в заголовке, хотя по приоритету и дате оно хуже"
+        );
     }
 
     #[test]

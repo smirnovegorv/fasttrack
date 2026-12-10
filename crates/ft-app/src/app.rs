@@ -300,35 +300,68 @@ impl FastTrackerApp {
                         self.model.open_new_issue();
                     }
 
-                    // Сортировка доски: критерий и направление.
+                    // Сортировка доски: критерий и направление. Пока идёт
+                    // поиск, порядок задан совпадением, и сортировка к нему
+                    // не применяется — вместо кнопки говорим об этом прямо.
                     let sort = self.model.sort;
-                    ui.menu_button(
-                        RichText::new(format!("Сортировка: {}", sort.title())).font(regular(12.0)),
-                        |ui| {
-                            for key in [
-                                crate::model::SortKey::Created,
-                                crate::model::SortKey::Updated,
-                                crate::model::SortKey::Priority,
-                            ] {
-                                let picked = sort.key == key;
-                                if ui.selectable_label(picked, key.title()).clicked() {
-                                    self.model.set_sort(key);
+                    if self.model.is_searching() {
+                        ui.label(
+                            RichText::new("Порядок: по совпадению")
+                                .font(regular(12.0))
+                                .color(MUTED),
+                        )
+                        .on_hover_text("Сортировка доски снова подействует после сброса поиска");
+                    } else {
+                        ui.menu_button(
+                            RichText::new(format!("Сортировка: {}", sort.title()))
+                                .font(regular(12.0)),
+                            |ui| {
+                                for key in [
+                                    crate::model::SortKey::Created,
+                                    crate::model::SortKey::Updated,
+                                    crate::model::SortKey::Priority,
+                                ] {
+                                    let picked = sort.key == key;
+                                    // Стрелка у выбранного пункта показывает
+                                    // направление: повторный клик по нему
+                                    // направление меняет.
+                                    let label = if picked {
+                                        format!(
+                                            "{} {}",
+                                            key.title(),
+                                            if sort.descending { "↓" } else { "↑" }
+                                        )
+                                    } else {
+                                        key.title().to_owned()
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            picked,
+                                            RichText::new(label).font(regular(12.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.model.set_sort(key);
+                                        ui.close();
+                                    }
+                                }
+
+                                ui.separator();
+                                let direction = if sort.descending {
+                                    "Сортировать по возрастанию ↑"
+                                } else {
+                                    "Сортировать по убыванию ↓"
+                                };
+                                if ui
+                                    .button(RichText::new(direction).font(regular(12.0)))
+                                    .clicked()
+                                {
+                                    self.model.toggle_sort_direction();
                                     ui.close();
                                 }
-                            }
-
-                            ui.separator();
-                            let direction = if sort.descending {
-                                "по возрастанию"
-                            } else {
-                                "по убыванию"
-                            };
-                            if ui.button(direction).clicked() {
-                                self.model.toggle_sort_direction();
-                                ui.close();
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
                 });
             });
     }
@@ -658,7 +691,8 @@ impl FastTrackerApp {
 
         let organization = self.model.organization().unwrap_or_default().to_owned();
         // Задачи в выбранном порядке: колонки сохраняют его внутри себя.
-        let issues = self.model.sorted_issues();
+        // Результаты поиска идут своим порядком — по важности совпадения.
+        let issues = self.model.displayed_issues();
         let action = board_view::show(
             ui,
             &board,

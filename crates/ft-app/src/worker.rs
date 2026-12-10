@@ -46,10 +46,6 @@ fn board_query(board_id: u64) -> String {
     format!("Boards: {board_id}")
 }
 
-/// Поля задачи для доски: только то, что показывается на карточке.
-///
-/// `queue` нужен не для показа, а для проверки: в ответе на создание задачи
-/// списка досок нет, и принадлежность к доске определяется по очереди.
 /// Поля результата поиска: описание нужно для расстановки по важности.
 const SEARCH_FIELDS: [&str; 12] = [
     "key",
@@ -66,7 +62,14 @@ const SEARCH_FIELDS: [&str; 12] = [
     "sfDecoration",
 ];
 
-const BOARD_FIELDS: [&str; 11] = [
+/// Поля задачи для доски: только то, что показывается на карточке.
+///
+/// `queue` нужен не для показа, а для проверки: в ответе на создание задачи
+/// списка досок нет, и принадлежность к доске определяется по очереди.
+/// `createdAt` и `updatedAt` нужны сортировке: без них даты у всех задач
+/// пустые, сравнение считает их равными и сортировка по дате молча не меняет
+/// порядок карточек.
+const BOARD_FIELDS: [&str; 13] = [
     "key",
     "summary",
     "status",
@@ -77,6 +80,8 @@ const BOARD_FIELDS: [&str; 11] = [
     "type",
     "queue",
     "boards",
+    "createdAt",
+    "updatedAt",
     "sfDecoration",
 ];
 
@@ -1242,5 +1247,18 @@ mod tests {
     fn errors_carry_a_hint() {
         let message = describe(&ft_api::ApiError::Unauthorized);
         assert!(message.contains("Войдите"));
+    }
+
+    #[test]
+    fn board_request_asks_for_the_dates_sorting_needs() {
+        // Проекция полей отдаёт только запрошенное. Без дат сортировка по
+        // созданию и изменению считала бы все задачи одинаковыми и не меняла
+        // бы порядок — именно так кнопки сортировки «переставали работать».
+        assert!(BOARD_FIELDS.contains(&"createdAt"), "нужна дата создания");
+        assert!(BOARD_FIELDS.contains(&"updatedAt"), "нужна дата изменения");
+        assert!(
+            BOARD_FIELDS.contains(&"priority"),
+            "нужен приоритет: по нему тоже сортируют"
+        );
     }
 }
