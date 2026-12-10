@@ -12,7 +12,7 @@ use eframe::egui::{self, RichText};
 use crate::build_info;
 use crate::config::Config;
 use crate::theme::*;
-use crate::widgets::footnote;
+use crate::widgets::{footnote, github_button};
 
 /// Ссылка на исходники: единственный адрес, который пока есть в приложении.
 pub const REPOSITORY: &str = "https://github.com/smirnovegorv/fasttrack";
@@ -88,8 +88,13 @@ pub fn window(ctx: &egui::Context, open: &mut bool) -> Vec<AboutAction> {
 
     let mut actions = Vec::new();
 
+    // Отступ от краёв больше обычного: окно читают, а не пробегают глазами.
+    let style = ctx.style_of(ctx.theme());
+    let frame = egui::Frame::window(&style).inner_margin(egui::Margin::symmetric(24, 20));
+
     egui::Window::new("О программе")
         .open(open)
+        .frame(frame)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -155,16 +160,13 @@ pub fn window(ctx: &egui::Context, open: &mut bool) -> Vec<AboutAction> {
                 {
                     ui.ctx().copy_text(summary());
                 }
-                if ui
-                    .button(RichText::new("Исходники").font(regular(11.5)))
-                    .clicked()
-                {
+                if github_button(ui, "GitHub проекта") {
                     actions.push(AboutAction::OpenUrl(REPOSITORY.to_owned()));
                 }
             });
 
             ui.add_space(4.0);
-            footnote(ui, "© 2026 Rocket Group · лицензия MIT");
+            footnote(ui, "© 2026 Егор Смирнов · лицензия MIT");
         });
 
     actions

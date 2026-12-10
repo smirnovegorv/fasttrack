@@ -366,10 +366,73 @@ pub enum Icon {
     Copy,
     /// Перечитать данные: круговая стрелка.
     Reload,
+    /// Меню приложения: три горизонтальные полосы.
+    Menu,
 }
 
 /// Кнопка-значок размером со строку текста.
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
+    icon_response(ui, icon).on_hover_text(tooltip).clicked()
+}
+
+/// Кнопка с меню: значок рисуем сами, меню — стандартное всплывающее.
+///
+/// `Ui::menu_button` принимает только текст, а символа `⋯` может не быть в
+/// шрифтах: он и показывался квадратиком.
+pub fn menu_button(ui: &mut egui::Ui, tooltip: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let response = icon_response(ui, Icon::Menu).on_hover_text(tooltip);
+
+    let _ = egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(260.0);
+        add_contents(ui);
+    });
+}
+
+/// Значок GitHub: в шрифтах такого символа нет, поэтому картинка встроена.
+///
+/// Путь взят из simple-icons (CC0) и растрирован в `assets/github.png`:
+/// белый силуэт с прозрачным котом, цвет задаёт тонирование.
+const GITHUB_MARK: &[u8] = include_bytes!("../assets/github.png");
+
+/// Текстура значка GitHub: создаётся один раз на контекст.
+fn github_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("github-mark");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+
+    let image = ft_images::decode_bytes(GITHUB_MARK).expect("значок GitHub встроен в сборку");
+    let texture = ctx.load_texture(
+        "github-mark",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [image.width as usize, image.height as usize],
+            &image.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+
+    texture
+}
+
+/// Кнопка со значком GitHub: картинка тонируется цветом текста.
+pub fn github_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let texture = github_texture(ui.ctx());
+    let image = egui::Image::new(egui::load::SizedTexture::new(
+        texture.id(),
+        Vec2::splat(18.0),
+    ))
+    .tint(TEXT);
+
+    ui.add(egui::Button::image_and_text(
+        image,
+        egui::RichText::new(label).font(crate::theme::regular(11.5)),
+    ))
+    .clicked()
+}
+
+/// Значок с наведением: общая часть для кнопок-значков и меню.
+fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let hovered = response.hovered();
 
@@ -384,6 +447,16 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
     let inner = rect.shrink(5.0);
 
     match icon {
+        Icon::Menu => {
+            // Три полосы: нажатие открывает меню приложения.
+            for step in 0..3 {
+                let y = inner.top() + 2.0 + step as f32 * 4.0;
+                ui.painter().line_segment(
+                    [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
+                    egui::Stroke::new(1.6, color),
+                );
+            }
+        }
         Icon::ExternalLink => {
             // Рамка «окна» с вырезанным верхним правым углом и стрелка наружу.
             let window =
@@ -456,7 +529,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
         }
     }
 
-    response.on_hover_text(tooltip).clicked()
+    response
 }
 
 /// Размер файла по-человечески: «509 КБ», «2,2 МБ».

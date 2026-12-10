@@ -23,8 +23,8 @@ use crate::mcp::UiMcp;
 use crate::model::{BoardModel, Effect, Status};
 use crate::theme::*;
 use crate::widgets::{
-    avatar, brand, field, field_label, footnote, icon_button, mcp_button, notice, primary_button,
-    secondary_button, tab_button, Icon,
+    avatar, brand, field, field_label, footnote, icon_button, mcp_button, menu_button, notice,
+    primary_button, secondary_button, tab_button, Icon,
 };
 use crate::worker::{Command, Event, Worker};
 
@@ -456,31 +456,31 @@ impl FastTrackerApp {
                         // Меню приложения: журнал, «О программе», папки и выход.
                         // Отдельным значком, а не строкой меню: шапка и без
                         // него занята организацией, доской и поиском.
-                        let menu = ui.menu_button(RichText::new("⋯").font(regular(15.0)), |ui| {
-                            ui.set_min_width(260.0);
-
-                            if ui.button("Журнал · Ctrl+Shift+L").clicked() {
-                                self.open_journal(ui.ctx());
-                                ui.close();
-                            }
-                            if ui.button("О программе · F1").clicked() {
-                                self.open_about(ui.ctx());
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Открыть папку настроек").clicked() {
-                                open_settings_folder();
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Закрыть FastTracker").clicked() {
-                                self.quit(ui.ctx());
-                                ui.close();
-                            }
-                        });
-                        let _ = menu
-                            .response
-                            .on_hover_text("Меню: журнал, «О программе», выход");
+                        menu_button(
+                            ui,
+                            "Меню: журнал, «О программе», выход",
+                            |ui| {
+                                if ui.button("Журнал · Ctrl+Shift+L").clicked() {
+                                    self.open_journal(ui.ctx());
+                                    ui.close();
+                                }
+                                if ui.button("О программе · F1").clicked() {
+                                    self.open_about(ui.ctx());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Открыть папку настроек").clicked()
+                                {
+                                    open_settings_folder();
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Закрыть FastTracker").clicked() {
+                                    self.quit(ui.ctx());
+                                    ui.close();
+                                }
+                            },
+                        );
                     });
                 });
 

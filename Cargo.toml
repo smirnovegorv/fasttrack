@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
-authors = ["Rocket Group"]
+authors = ["Егор Смирнов"]
 
 [workspace.dependencies]
 # Домен
