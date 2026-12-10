@@ -141,6 +141,9 @@ pub fn task(view: &TaskView<'_>) -> String {
     if let Some(queue) = &issue.queue {
         fields.push(format!("Очередь: {}", queue.key));
     }
+    if let Some(deadline) = issue.deadline {
+        fields.push(format!("Срок: {}", deadline.format("%d.%m.%Y")));
+    }
     if !fields.is_empty() {
         text.push_str(&fields.join(" · "));
         text.push('\n');
@@ -578,6 +581,24 @@ mod tests {
             files: &[],
         });
         assert_eq!(text.matches("Закрыт (closed)").count(), 1);
+    }
+
+    #[test]
+    fn deadline_is_visible_in_the_card() {
+        // Срок меняется через update_task — его нужно видеть и при чтении.
+        let mut issue = issue();
+        issue.deadline = chrono::NaiveDate::from_ymd_opt(2026, 12, 31);
+        let text = task(&TaskView {
+            issue: &issue,
+            board: None,
+            comments: &[],
+            attachments: &[],
+            transitions: &[],
+            links: &[],
+            images: &[],
+            files: &[],
+        });
+        assert!(text.contains("Срок: 31.12.2026"));
     }
 
     #[test]

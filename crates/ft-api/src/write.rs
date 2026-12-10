@@ -345,9 +345,11 @@ pub struct IssuePatch {
     pub description: Option<String>,
     /// Исполнитель: логин сотрудника.
     pub assignee: Option<FieldValue<String>>,
-    /// Приоритет: ключ из справочника организации.
+    /// Приоритет: ключ из справочника организации. Снять нельзя: API
+    /// принимает `null` с ответом 200, но значение не меняет.
     pub priority: Option<String>,
-    /// Тип задачи: ключ из справочника организации.
+    /// Тип задачи: ключ из справочника организации. Снять нельзя по той же
+    /// причине, что и приоритет.
     pub issue_type: Option<String>,
     /// Срок в формате `ГГГГ-ММ-ДД`.
     pub deadline: Option<FieldValue<String>>,
@@ -465,6 +467,15 @@ mod tests {
             .to_value();
         assert_eq!(value["summary"], "Заголовок");
         assert_eq!(value["description"], "Описание");
+    }
+
+    #[test]
+    fn priority_and_type_are_sent_by_key() {
+        let value = IssuePatch::new()
+            .priority("critical")
+            .issue_type("bug")
+            .to_value();
+        assert_eq!(value, json!({ "priority": "critical", "type": "bug" }));
     }
 
     #[test]

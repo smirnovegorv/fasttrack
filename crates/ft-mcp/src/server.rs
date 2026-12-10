@@ -25,7 +25,7 @@ use crate::api::TrackerApi;
 use crate::link::AppLink;
 use crate::toolbox::{
     CallRecord, CommentArgs, MoveArgs, ReferenceArgs, Shared, TaskArgs, TasksArgs, ToolOptions,
-    ToolOutcome, Toolbox, UpdateTextArgs,
+    ToolOutcome, Toolbox, UpdateTaskArgs,
 };
 
 /// Настройки запуска сервера.
@@ -299,7 +299,7 @@ impl FtMcp {
         name = "task",
         description = "Задача целиком: описание в разметке YFM, комментарии, вложения, связи \
                        и доступные переходы. Отсюда берутся ссылки для image и file \
-                       и строка «Версия» для update_text.",
+                       и строка «Версия» для update_task.",
         annotations(read_only_hint = true)
     )]
     async fn task(
@@ -337,17 +337,19 @@ impl FtMcp {
     }
 
     #[tool(
-        name = "update_text",
-        description = "Меняет заголовок и/или описание задачи. Описание передаётся целиком \
-                       в разметке YFM. if_updated — строка «Версия» из task: защита от \
-                       затирания чужой правки.",
+        name = "update_task",
+        description = "Меняет любые поля задачи: заголовок, описание, исполнителя, приоритет, \
+                       тип и срок. Значения полей можно задавать ключом или названием \
+                       («Критичный», «Ошибка», «Егор Смирнов»); исполнитель и срок \
+                       снимаются пустой строкой, приоритет и тип — только задаются. \
+                       if_updated — строка «Версия» из task: защита от чужой правки.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    async fn update_text(
+    async fn update_task(
         &self,
-        Parameters(args): Parameters<UpdateTextArgs>,
+        Parameters(args): Parameters<UpdateTaskArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.run(move |toolbox| toolbox.update_text(&args)).await
+        self.run(move |toolbox| toolbox.update_task(&args)).await
     }
 
     #[tool(
@@ -488,7 +490,7 @@ mod tests {
             "task",
             "image",
             "file",
-            "update_text",
+            "update_task",
             "move",
             "comment",
         ] {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
 use ft_api::IssuePatch;
-use ft_core::{Attachment, Board, IssueKey, Transition};
+use ft_core::{Attachment, Board, EntityRef, IssueKey, Transition, User};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -55,15 +55,26 @@ pub struct ReferenceArgs {
     pub reference: String,
 }
 
-/// Параметры инструмента `update_text`.
+/// Параметры инструмента `update_task`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
-pub struct UpdateTextArgs {
+pub struct UpdateTaskArgs {
     /// Ключ задачи.
     pub key: String,
     /// Новый заголовок. Не передавайте, если заголовок менять не нужно.
     pub summary: Option<String>,
-    /// Новое описание целиком, в разметке YFM. Не передавайте, если описание не меняется.
+    /// Новое описание целиком, в разметке YFM. Пустая строка очищает описание.
     pub description: Option<String>,
+    /// Исполнитель: логин или отображаемое имя, например «Егор Смирнов».
+    /// Пустая строка снимает исполнителя.
+    pub assignee: Option<String>,
+    /// Приоритет: ключ или название, например «Критичный».
+    /// Снять приоритет нельзя: API такого не умеет.
+    pub priority: Option<String>,
+    /// Тип задачи: ключ или название, например «Ошибка».
+    /// Снять тип нельзя: API такого не умеет.
+    pub issue_type: Option<String>,
+    /// Срок в формате ГГГГ-ММ-ДД. Пустая строка снимает срок.
+    pub deadline: Option<String>,
     /// Значение строки «Версия» из task: защита от затирания чужой правки.
     pub if_updated: Option<String>,
 }
@@ -330,9 +341,10 @@ impl Toolbox {
     }
 
     /// Правка заголовка и описания.
-    pub fn update_text(&self, args: &UpdateTextArgs) -> Result<ToolOutcome, ToolError> {
+    /// Правка любых полей задачи: текст, исполнитель, приоритет, тип, срок.
+    pub fn update_task(&self, args: &UpdateTaskArgs) -> Result<ToolOutcome, ToolError> {
         let target = args.key.clone();
-        self.run("update_text", target, || self.update_text_impl(args))
+        self.run("update_task", target, || self.update_task_impl(args))
     }
 
     /// Перевод задачи в другую колонку.
@@ -519,7 +531,7 @@ impl Toolbox {
         )))
     }
 
-    fn update_text_impl(&self, args: &UpdateTextArgs) -> Result<ToolOutcome, ToolError> {
+    fn update_task_impl(&self, args: &UpdateTaskArgs) -> Result<ToolOutcome, ToolError> {
         self.require_write()?;
         let key = parse_key(&args.key)?;
         let issue = self.api.issue(&key)?;
@@ -553,15 +565,59 @@ impl Toolbox {
                 ));
             }
             patch = patch.summary(summary);
-            changed.push("заголовок");
+            changed.push("заголовок".to_owned());
         }
         if let Some(description) = args.description.as_deref() {
             patch = patch.description(description);
-            changed.push("описание");
+            changed.push("описание".to_owned());
+        }
+        if let Some(assignee) = args.assignee.as_deref() {
+            let assignee = assignee.trim();
+            if assignee.is_empty() {
+                patch = patch.clear_assignee();
+                changed.push("исполнитель снят".to_owned());
+            } else {
+                let (login, display) = resolve_user(&self.api.users()?, assignee)?;
+                patch = patch.assignee(login);
+                changed.push(format!("исполнитель → {display}"));
+            }
+        }
+        if let Some(priority) = args.priority.as_deref() {
+            let priority = priority.trim();
+            if priority.is_empty() {
+                return Err(ToolError::new(
+                    "приоритет нельзя снять через API: укажите значение, например «Критичный»",
+                ));
+            }
+            let found = resolve_entity("приоритет", &self.api.priorities()?, priority)?;
+            patch = patch.priority(found.key.clone());
+            changed.push(format!("приоритет → {}", found.display));
+        }
+        if let Some(issue_type) = args.issue_type.as_deref() {
+            let issue_type = issue_type.trim();
+            if issue_type.is_empty() {
+                return Err(ToolError::new(
+                    "тип задачи нельзя снять через API: укажите значение, например «Ошибка»",
+                ));
+            }
+            let found = resolve_entity("тип задачи", &self.api.issue_types()?, issue_type)?;
+            patch = patch.issue_type(found.key.clone());
+            changed.push(format!("тип → {}", found.display));
+        }
+        if let Some(deadline) = args.deadline.as_deref() {
+            let deadline = deadline.trim();
+            if deadline.is_empty() {
+                patch = patch.clear_deadline();
+                changed.push("срок снят".to_owned());
+            } else {
+                patch = patch.deadline(parse_deadline(deadline)?);
+                changed.push(format!("срок → {deadline}"));
+            }
         }
         if changed.is_empty() {
             return Err(ToolError::new(
-                "нечего менять: передайте summary и/или description",
+                "нечего менять: передайте хотя бы одно из полей summary, description, \
+                 assignee, priority, issue_type, deadline",
             ));
         }
 
@@ -574,16 +630,41 @@ impl Toolbox {
             self.api.update(&key, &patch)?
         };
 
+        let action = if args.summary.is_some() || args.description.is_some() {
+            "текст"
+        } else {
+            "поля"
+        };
         self.link.changed(Change {
             key: key.clone(),
-            action: "текст".to_owned(),
+            action: action.to_owned(),
         });
 
         Ok(ToolOutcome::text(format!(
-            "{key}: изменено — {}. Новый заголовок: «{}». Описание: {} символов.",
+            "{key}: изменено — {}.\nЗаголовок: «{}»\nОписание: {} символов.\n\
+             Исполнитель: {} · Приоритет: {} · Тип: {} · Срок: {}",
             changed.join(", "),
             updated.summary,
-            updated.description.chars().count()
+            updated.description.chars().count(),
+            updated
+                .assignee
+                .as_ref()
+                .map(|user| user.display.as_str())
+                .unwrap_or("не назначен"),
+            updated
+                .priority
+                .as_ref()
+                .map(|priority| priority.display.as_str())
+                .unwrap_or("—"),
+            updated
+                .issue_type
+                .as_ref()
+                .map(|issue_type| issue_type.display.as_str())
+                .unwrap_or("—"),
+            updated
+                .deadline
+                .map(|deadline| deadline.format("%d.%m.%Y").to_string())
+                .unwrap_or_else(|| "—".to_owned())
         )))
     }
 
@@ -760,6 +841,145 @@ fn parse_key(text: &str) -> Result<IssueKey, ToolError> {
             "некорректный ключ задачи «{text}»: нужен вид ARCHGAN-142"
         ))
     })
+}
+
+/// Ищет значение справочника по ключу, названию или его части.
+fn resolve_entity(kind: &str, items: &[EntityRef], input: &str) -> Result<EntityRef, ToolError> {
+    let needle = input.trim().to_lowercase();
+    if let Some(found) = items
+        .iter()
+        .find(|item| item.key.to_lowercase() == needle || item.display.to_lowercase() == needle)
+    {
+        return Ok(found.clone());
+    }
+
+    let partial: Vec<EntityRef> = items
+        .iter()
+        .filter(|item| item.display.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    match partial.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(ToolError::new(format!(
+            "{kind} «{input}» не найден. Есть: {}",
+            entity_options(items)
+        ))),
+        _ => Err(ToolError::new(format!(
+            "{kind} «{input}» подходит к нескольким: {}. Уточните название",
+            entity_options(&partial)
+        ))),
+    }
+}
+
+/// Ищет сотрудника по логину, имени, почте или части имени.
+///
+/// Возвращает логин для API и отображаемое имя для ответа.
+fn resolve_user(items: &[User], input: &str) -> Result<(String, String), ToolError> {
+    let needle = input.trim().to_lowercase();
+
+    let exact: Vec<&User> = items
+        .iter()
+        .filter(|user| {
+            user.login
+                .as_deref()
+                .is_some_and(|login| login.to_lowercase() == needle)
+                || user.display.to_lowercase() == needle
+                || user
+                    .email
+                    .as_deref()
+                    .is_some_and(|email| email.to_lowercase() == needle)
+        })
+        .collect();
+    match exact.as_slice() {
+        [one] => return login_of(one),
+        [] => {}
+        _ => {
+            return Err(ToolError::new(format!(
+                "сотрудник «{input}» подходит к нескольким: {}. Уточните имя или логин",
+                user_options_refs(&exact)
+            )));
+        }
+    }
+
+    let partial: Vec<&User> = items
+        .iter()
+        .filter(|user| {
+            user.display.to_lowercase().contains(&needle)
+                || user
+                    .login
+                    .as_deref()
+                    .is_some_and(|login| login.to_lowercase().contains(&needle))
+        })
+        .collect();
+    match partial.as_slice() {
+        [one] => login_of(one),
+        [] => Err(ToolError::new(format!(
+            "сотрудник «{input}» не найден. Есть: {}",
+            user_options(items)
+        ))),
+        _ => Err(ToolError::new(format!(
+            "сотрудник «{input}» подходит к нескольким: {}. Уточните имя или логин",
+            user_options_refs(&partial)
+        ))),
+    }
+}
+
+fn login_of(user: &User) -> Result<(String, String), ToolError> {
+    let login = user.login.clone().ok_or_else(|| {
+        ToolError::new(format!(
+            "у сотрудника «{}» нет логина: назначить его нельзя",
+            user.display
+        ))
+    })?;
+    Ok((login, user.display.clone()))
+}
+
+fn entity_options(items: &[EntityRef]) -> String {
+    let mut names: Vec<String> = items
+        .iter()
+        .take(10)
+        .map(|item| format!("{} ({})", item.display, item.key))
+        .collect();
+    if items.len() > names.len() {
+        names.push(format!("… всего {}", items.len()));
+    }
+    names.join(", ")
+}
+
+fn user_options(items: &[User]) -> String {
+    let mut names: Vec<String> = items
+        .iter()
+        .take(10)
+        .map(|user| match user.login.as_deref() {
+            Some(login) => format!("{} ({login})", user.display),
+            None => user.display.clone(),
+        })
+        .collect();
+    if items.len() > names.len() {
+        names.push(format!("… всего {}", items.len()));
+    }
+    names.join(", ")
+}
+
+fn user_options_refs(users: &[&User]) -> String {
+    let mut names: Vec<String> = users
+        .iter()
+        .map(|user| match user.login.as_deref() {
+            Some(login) => format!("{} ({login})", user.display),
+            None => user.display.clone(),
+        })
+        .collect();
+    if names.len() > 10 {
+        names.truncate(10);
+        names.push("…".to_owned());
+    }
+    names.join(", ")
+}
+
+fn parse_deadline(value: &str) -> Result<String, ToolError> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .map_err(|_| ToolError::new(format!("срок «{value}» не дата: нужен вид 2026-12-31")))
 }
 
 fn find_column<'a>(board: &'a Board, name: &str) -> Option<&'a ft_core::BoardColumn> {
@@ -1013,6 +1233,9 @@ mod tests {
         attachments: Vec<Attachment>,
         transitions: Vec<Transition>,
         links: Vec<Link>,
+        users: Vec<User>,
+        priorities: Vec<EntityRef>,
+        issue_types: Vec<EntityRef>,
         file: Vec<u8>,
         updates: Mutex<Vec<IssuePatch>>,
         comments_added: Mutex<Vec<String>>,
@@ -1050,6 +1273,18 @@ mod tests {
             Ok(self.file.clone())
         }
 
+        fn users(&self) -> Result<Vec<User>, String> {
+            Ok(self.users.clone())
+        }
+
+        fn priorities(&self) -> Result<Vec<EntityRef>, String> {
+            Ok(self.priorities.clone())
+        }
+
+        fn issue_types(&self) -> Result<Vec<EntityRef>, String> {
+            Ok(self.issue_types.clone())
+        }
+
         fn update(&self, _key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
             self.updates
                 .lock()
@@ -1061,6 +1296,38 @@ mod tests {
             }
             if let Some(description) = &patch.description {
                 issue.description = description.clone();
+            }
+            match &patch.assignee {
+                Some(ft_api::FieldValue::Set(login)) => {
+                    issue.assignee = self
+                        .users
+                        .iter()
+                        .find(|user| user.login.as_deref() == Some(login.as_str()))
+                        .cloned();
+                }
+                Some(ft_api::FieldValue::Clear) => issue.assignee = None,
+                None => {}
+            }
+            if let Some(key) = &patch.priority {
+                issue.priority = self
+                    .priorities
+                    .iter()
+                    .find(|priority| &priority.key == key)
+                    .cloned();
+            }
+            if let Some(key) = &patch.issue_type {
+                issue.issue_type = self
+                    .issue_types
+                    .iter()
+                    .find(|issue_type| &issue_type.key == key)
+                    .cloned();
+            }
+            match &patch.deadline {
+                Some(ft_api::FieldValue::Set(date)) => {
+                    issue.deadline = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
+                }
+                Some(ft_api::FieldValue::Clear) => issue.deadline = None,
+                None => {}
             }
             issue.updated_at = Some(Local::now().fixed_offset());
             Ok(issue)
@@ -1315,17 +1582,21 @@ mod tests {
     }
 
     #[test]
-    fn update_text_sends_only_given_fields_and_notifies() {
+    fn update_task_sends_only_given_fields_and_notifies() {
         let api = FakeApi {
             issue: Some(issue()),
             ..FakeApi::default()
         };
         let (toolbox, link, _) = toolbox(api, false);
         let outcome = toolbox
-            .update_text(&UpdateTextArgs {
+            .update_task(&UpdateTaskArgs {
                 key: "ARCHGAN-142".into(),
                 summary: Some("Новый заголовок".into()),
                 description: None,
+                assignee: None,
+                priority: None,
+                issue_type: None,
+                deadline: None,
                 if_updated: None,
             })
             .expect("текст изменён");
@@ -1334,21 +1605,186 @@ mod tests {
     }
 
     #[test]
-    fn update_text_rejects_stale_version() {
+    fn update_task_rejects_stale_version() {
         let api = FakeApi {
             issue: Some(issue()),
             ..FakeApi::default()
         };
         let (toolbox, _, _) = toolbox(api, false);
         let error = toolbox
-            .update_text(&UpdateTextArgs {
+            .update_task(&UpdateTaskArgs {
                 key: "ARCHGAN-142".into(),
                 summary: Some("Другой".into()),
                 description: None,
+                assignee: None,
+                priority: None,
+                issue_type: None,
+                deadline: None,
                 if_updated: Some("2026-12-09T10:00:00+03:00".into()),
             })
             .expect_err("версия устарела");
         assert!(error.message.contains("изменили"));
+    }
+
+    fn sample_user(display: &str, login: &str) -> User {
+        User {
+            id: login.to_owned(),
+            login: Some(login.to_owned()),
+            display: display.to_owned(),
+            email: None,
+            avatar_url: None,
+        }
+    }
+
+    fn update_args() -> UpdateTaskArgs {
+        UpdateTaskArgs {
+            key: "ARCHGAN-142".into(),
+            summary: None,
+            description: None,
+            assignee: None,
+            priority: None,
+            issue_type: None,
+            deadline: None,
+            if_updated: None,
+        }
+    }
+
+    #[test]
+    fn update_task_sets_assignee_by_display_name() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![
+                sample_user("Егор Смирнов", "smirnov"),
+                sample_user("Анна Петрова", "petrova"),
+            ],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.assignee = Some("егор смирнов".into());
+
+        let outcome = toolbox.update_task(&args).expect("исполнитель назначен");
+        assert!(outcome.text.contains("исполнитель → Егор Смирнов"));
+        assert!(outcome.text.contains("Исполнитель: Егор Смирнов"));
+    }
+
+    #[test]
+    fn update_task_assigns_assignee_by_login() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![sample_user("Егор Смирнов", "smirnov")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.assignee = Some("SMIRNOV".into());
+
+        let outcome = toolbox.update_task(&args).expect("исполнитель назначен");
+        assert!(outcome.text.contains("Егор Смирнов"));
+    }
+
+    #[test]
+    fn update_task_clears_assignee_with_empty_string() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.assignee = Some(String::new());
+
+        let outcome = toolbox.update_task(&args).expect("исполнитель снят");
+        assert!(outcome.text.contains("исполнитель снят"));
+        assert!(outcome.text.contains("Исполнитель: не назначен"));
+    }
+
+    #[test]
+    fn update_task_reports_unknown_assignee() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![sample_user("Егор Смирнов", "smirnov")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.assignee = Some("Иван".into());
+
+        let error = toolbox.update_task(&args).expect_err("сотрудника нет");
+        assert!(error.message.contains("не найден"));
+        assert!(error.message.contains("Егор Смирнов (smirnov)"));
+    }
+
+    #[test]
+    fn update_task_reports_ambiguous_assignee() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![
+                sample_user("Егор Смирнов", "smirnov"),
+                sample_user("Егор Петров", "petrov"),
+            ],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.assignee = Some("Егор".into());
+
+        let error = toolbox.update_task(&args).expect_err("двое подходят");
+        assert!(error.message.contains("нескольким"));
+    }
+
+    #[test]
+    fn update_task_resolves_priority_type_and_deadline() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            priorities: vec![EntityRef::new("1", "critical", "Критичный")],
+            issue_types: vec![EntityRef::new("2", "bug", "Ошибка")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.priority = Some("критичный".into());
+        args.issue_type = Some("bug".into());
+        args.deadline = Some("2026-12-31".into());
+
+        let outcome = toolbox.update_task(&args).expect("поля изменены");
+        assert!(outcome.text.contains("приоритет → Критичный"));
+        assert!(outcome.text.contains("тип → Ошибка"));
+        assert!(outcome.text.contains("31.12.2026"));
+    }
+
+    #[test]
+    fn update_task_refuses_to_clear_priority_and_type() {
+        // API принимает `null` с ответом 200, но значение не меняет:
+        // обещать агенту снятие нельзя.
+        let api = FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let mut priority = update_args();
+        priority.priority = Some(String::new());
+        let error = toolbox.update_task(&priority).expect_err("снять нельзя");
+        assert!(error.message.contains("нельзя снять"));
+
+        let mut issue_type = update_args();
+        issue_type.issue_type = Some(String::new());
+        let error = toolbox.update_task(&issue_type).expect_err("снять нельзя");
+        assert!(error.message.contains("нельзя снять"));
+    }
+
+    #[test]
+    fn update_task_rejects_malformed_deadline() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+        let mut args = update_args();
+        args.deadline = Some("31.12.2026".into());
+
+        let error = toolbox.update_task(&args).expect_err("формат неверный");
+        assert!(error.message.contains("не дата"));
     }
 
     #[test]

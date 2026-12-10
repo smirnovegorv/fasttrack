@@ -10,7 +10,7 @@ use ft_api::{
     ApiError, Credentials, IssuePatch, IssueQuery, TrackerClient, TrackerWriter, UreqTransport,
     WriteAccess,
 };
-use ft_core::{Attachment, Comment, Issue, IssueKey, Link, Transition};
+use ft_core::{Attachment, Comment, EntityRef, Issue, IssueKey, Link, Transition, User};
 
 use crate::link::AppLink;
 
@@ -52,6 +52,12 @@ pub trait Api: Send + Sync {
     fn transitions(&self, key: &IssueKey) -> Result<Vec<Transition>, String>;
     fn links(&self, key: &IssueKey) -> Result<Vec<Link>, String>;
     fn download(&self, url: &str) -> Result<Vec<u8>, String>;
+    /// Справочник сотрудников организации.
+    fn users(&self) -> Result<Vec<User>, String>;
+    /// Справочник приоритетов организации.
+    fn priorities(&self) -> Result<Vec<EntityRef>, String>;
+    /// Справочник типов задач организации.
+    fn issue_types(&self) -> Result<Vec<EntityRef>, String>;
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String>;
     fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, String>;
     fn execute_transition(&self, key: &IssueKey, transition_id: &str) -> Result<(), String>;
@@ -151,6 +157,21 @@ impl Api for TrackerApi {
     fn download(&self, url: &str) -> Result<Vec<u8>, String> {
         self.client()
             .and_then(|client| client.download(url).map_err(describe))
+    }
+
+    fn users(&self) -> Result<Vec<User>, String> {
+        self.client()
+            .and_then(|client| client.users().map_err(describe))
+    }
+
+    fn priorities(&self) -> Result<Vec<EntityRef>, String> {
+        self.client()
+            .and_then(|client| client.priorities().map_err(describe))
+    }
+
+    fn issue_types(&self) -> Result<Vec<EntityRef>, String> {
+        self.client()
+            .and_then(|client| client.issue_types().map_err(describe))
     }
 
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
