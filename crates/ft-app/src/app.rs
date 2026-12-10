@@ -8,13 +8,13 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
 use ft_api::OrgKind;
-use ft_core::Attachment;
+use ft_core::{Attachment, IssueKey};
 use ft_images::DecodedImage;
 
 use crate::about;
-use crate::board_view::{self, BoardAction};
+use crate::board_view::{self, BoardAction, CardMenuAction};
 use crate::build_info;
-use crate::config::{self, Config, SavedOrganization};
+use crate::config::{self, Config, SavedOrganization, WindowGeometry};
 use crate::diagnostics;
 use crate::issue_panel::{self, PanelAction};
 use crate::journal_window::{self, JournalAction, JournalUi};
@@ -88,6 +88,14 @@ pub struct FastTrackerApp {
     journal: JournalUi,
     /// Открыто окно «О программе».
     about_open: bool,
+    /// Положение и размер окна в этом кадре: сохраняются при выходе.
+    window_geometry: Option<WindowGeometry>,
+    /// Куда прокручена доска в этом кадре.
+    board_scroll: egui::Vec2,
+    /// Прокрутка из прошлого запуска: применяется в первом же кадре доски.
+    board_scroll_restore: Option<egui::Vec2>,
+    /// Задача, открытая в прошлый раз: открывается после загрузки доски.
+    restore_issue: Option<IssueKey>,
 }
 
 impl FastTrackerApp {
@@ -98,6 +106,17 @@ impl FastTrackerApp {
         // Поле заполняется сохранённым идентификатором: его нужно видеть, чтобы
         // заменить или забыть.
         let client_id = ClientId::new(config.oauth_client_id.clone(), config::client_id_from_env());
+
+        // Что вернуть на место после запуска: прокрутку доски и открытую
+        // задачу. Геометрию окна применяет `main` ещё до создания окна.
+        let restore_issue = config
+            .open_issue
+            .as_deref()
+            .and_then(|key| IssueKey::parse(key).ok());
+        let board_scroll_restore = config
+            .board_scroll
+            .map(|[x, y]| egui::Vec2::new(x, y))
+            .filter(|offset| offset.is_finite());
 
         let mut app = Self {
             model: BoardModel::new(config),
@@ -131,6 +150,10 @@ impl FastTrackerApp {
             tracker_token: None,
             journal: JournalUi::default(),
             about_open: false,
+            window_geometry: None,
+            board_scroll: egui::Vec2::ZERO,
+            board_scroll_restore,
+            restore_issue,
         };
 
         // Прошлый запуск не завершился: сказать об этом сразу, а не только
@@ -192,6 +215,50 @@ impl FastTrackerApp {
                 "config",
                 format!("настройки не сохранены ({}): {error}", path.display()),
             ),
+        }
+    }
+
+    /// Запоминает положение и размер окна: применяется при следующем запуске.
+    fn remember_geometry(&mut self, ctx: &egui::Context) {
+        let info = ctx.input(|input| input.viewport().clone());
+        if let Some(geometry) = geometry_of(&info) {
+            self.window_geometry = Some(geometry);
+        }
+    }
+
+    /// Сохраняет состояние сеанса: окно, прокрутку доски, открытую задачу.
+    ///
+    /// Вызывается и при выходе, и при сворачивании в трей: если приложение
+    /// просто закроют из трея, следующий запуск тоже должен всё помнить.
+    fn save_session(&mut self) {
+        if let Some(geometry) = self.window_geometry {
+            self.model.config_mut().window = Some(geometry);
+        }
+        self.model.config_mut().board_scroll = Some([self.board_scroll.x, self.board_scroll.y]);
+        self.persist();
+    }
+
+    /// Открывает задачу из прошлого запуска, когда доска уже загрузилась.
+    fn restore_open_issue(&mut self) {
+        let Some(key) = self.restore_issue.clone() else {
+            return;
+        };
+        if self.model.board.is_none() || self.model.open.is_some() {
+            return;
+        }
+
+        if self.model.issues.iter().any(|issue| issue.key == key) {
+            self.restore_issue = None;
+            ft_log::debug(
+                "app",
+                format!("открываю задачу из прошлого запуска: {}", key.as_str()),
+            );
+            let effects = self.model.open_issue(key);
+            self.apply(effects);
+        } else if self.model.status == Status::Ready && !self.model.has_more {
+            // Задачу закрыли или она ушла на другую доску: панель не открываем.
+            self.restore_issue = None;
+            ft_log::debug("app", "задача из прошлого запуска на доске не найдена");
         }
     }
 
@@ -453,6 +520,8 @@ impl FastTrackerApp {
                             self.logout_confirm = true;
                         }
 
+                        ui.add_space(6.0);
+
                         // Меню приложения: журнал, «О программе», папки и выход.
                         // Отдельным значком, а не строкой меню: шапка и без
                         // него занята организацией, доской и поиском.
@@ -616,7 +685,10 @@ impl FastTrackerApp {
             });
 
         match response.inner {
-            Some(PanelAction::Close) => self.model.close_issue(),
+            Some(PanelAction::Close) => {
+                let effects = self.model.close_issue();
+                self.apply(effects);
+            }
             Some(PanelAction::SaveTitle(summary)) => {
                 let effects = self.model.save_title(summary);
                 self.apply(effects);
@@ -915,7 +987,10 @@ impl FastTrackerApp {
         // Задачи в выбранном порядке: колонки сохраняют его внутри себя.
         // Результаты поиска идут своим порядком — по важности совпадения.
         let issues = self.model.displayed_issues();
-        let action = board_view::show(
+        // Прокрутку из прошлого запуска применяем один раз: дальше её ведёт
+        // пользователь, а не сохранённое значение.
+        let restore = self.board_scroll_restore.take();
+        let output = board_view::show(
             ui,
             &board,
             &issues,
@@ -925,9 +1000,11 @@ impl FastTrackerApp {
             self.model.myself.as_ref(),
             &mut self.widths,
             &mut self.board_height,
+            restore,
         );
+        self.board_scroll = output.offset;
 
-        match action {
+        match output.action {
             Some(BoardAction::Select(key)) => {
                 let effects = self.model.open_issue(key);
                 self.apply(effects);
@@ -936,8 +1013,37 @@ impl FastTrackerApp {
                 let effects = self.model.move_issue_to_status(&key, &status_key);
                 self.apply(effects);
             }
-            Some(BoardAction::Deselect) => self.model.close_issue(),
+            Some(BoardAction::Deselect) => {
+                let effects = self.model.close_issue();
+                self.apply(effects);
+            }
+            Some(BoardAction::CardMenu { key, action }) => self.card_menu(ui.ctx(), key, action),
             None => {}
+        }
+    }
+
+    /// Действие из меню карточки: ссылки, ключ, назначение себя.
+    fn card_menu(&mut self, ctx: &egui::Context, key: IssueKey, action: CardMenuAction) {
+        match action {
+            CardMenuAction::Open => {
+                let effects = self.model.open_issue(key);
+                self.apply(effects);
+            }
+            CardMenuAction::OpenInBrowser => {
+                ctx.open_url(egui::OpenUrl::new_tab(ft_core::issue_url(key.as_str())));
+            }
+            CardMenuAction::CopyLink => {
+                ctx.copy_text(ft_core::issue_url(key.as_str()));
+                self.model.notice = Some(format!("Ссылка на {} скопирована", key.as_str()));
+            }
+            CardMenuAction::CopyKey => {
+                ctx.copy_text(key.as_str().to_owned());
+                self.model.notice = Some(format!("Ключ {} скопирован", key.as_str()));
+            }
+            CardMenuAction::AssignToMe => {
+                let effects = self.model.assign_to_me(&key);
+                self.apply(effects);
+            }
         }
     }
 
@@ -1736,6 +1842,7 @@ impl FastTrackerApp {
                 crate::tray::TrayAction::About => {
                     self.open_about(ctx);
                 }
+                crate::tray::TrayAction::SettingsFolder => open_settings_folder(),
                 crate::tray::TrayAction::Quit => {
                     self.quit(ctx);
                 }
@@ -1858,6 +1965,7 @@ impl FastTrackerApp {
     fn keep_in_tray(&mut self, ctx: &egui::Context) {
         let closing = ctx.input(|input| input.viewport().close_requested());
         if close_action(closing, self.quitting, self.tray.is_some()) == CloseAction::Hide {
+            self.save_session();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -2437,6 +2545,29 @@ fn close_action(closing: bool, quitting: bool, has_tray: bool) -> CloseAction {
     }
 }
 
+/// Геометрия окна по сведениям о видовом экране.
+///
+/// `None` — окно свёрнуто, развёрнуто или размеры ещё не известны: такую
+/// геометрию сохранять нельзя, иначе следующий запуск откроет окно не таким,
+/// каким его оставили (развёрнутое — но не развёрнутым).
+fn geometry_of(info: &egui::ViewportInfo) -> Option<WindowGeometry> {
+    if info.maximized == Some(true) || info.minimized == Some(true) {
+        return None;
+    }
+
+    let (outer, inner) = (info.outer_rect?, info.inner_rect?);
+    if outer.width() < 200.0 || outer.height() < 200.0 {
+        return None;
+    }
+
+    Some(WindowGeometry {
+        x: outer.min.x,
+        y: outer.min.y,
+        width: inner.width(),
+        height: inner.height(),
+    })
+}
+
 /// Открывает каталог в проводнике.
 ///
 /// `ctx.open_url` для папки на Windows ненадёжен, а `cmd /C start` режет путь
@@ -2492,10 +2623,34 @@ fn open_settings_folder() {
 }
 
 impl eframe::App for FastTrackerApp {
+    /// Логика, которая работает и при спрятанном окне.
+    ///
+    /// eframe не рисует скрытое окно и не зовёт `ui`, но `logic` зовёт всегда,
+    /// когда попросили перерисовку. Именно здесь обрабатываются просьбы трея
+    /// («Открыть FastTracker») и второго экземпляра — иначе окно из трея было
+    /// бы не вернуть, — а также обновляются уведомления и MCP.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump_tray(ctx);
+        self.pump_show_request(ctx);
+        self.keep_in_tray(ctx);
+
+        if self.worker.is_none() {
+            return;
+        }
+
+        self.poll_events(ctx);
+        self.restore_open_issue();
+        self.sync_mcp();
+        self.poll_mcp_events(ctx);
+        self.poll_watch(ctx);
+
+        // Раз в минуту будим себя: уведомления и фоновая проверка доски
+        // должны работать, даже когда окно спрятано в трей.
+        ctx.request_repaint_after(std::time::Duration::from_secs(60));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.pump_tray(ui.ctx());
-        self.pump_show_request(ui.ctx());
-        self.keep_in_tray(ui.ctx());
+        self.remember_geometry(ui.ctx());
         self.handle_shortcuts(ui.ctx());
 
         // На экране входа доска недоступна, но журнал и «О программе» нужны:
@@ -2508,12 +2663,8 @@ impl eframe::App for FastTrackerApp {
             return;
         }
 
-        self.poll_events(ui.ctx());
-        self.sync_mcp();
-        self.poll_mcp_events(ui.ctx());
         self.poll_search(ui.ctx());
         self.poll_link_search(ui.ctx());
-        self.poll_watch(ui.ctx());
 
         // F5 — как в браузере: перечитываем всё, что сейчас на экране.
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
@@ -2542,9 +2693,10 @@ impl eframe::App for FastTrackerApp {
         self.about_window(ui.ctx());
     }
 
-    /// Штатное закрытие: снимаем отметку о запуске, иначе следующий старт
-    /// примет этот запуск за аварийный.
+    /// Штатное закрытие: сохраняем сеанс и снимаем отметку о запуске, иначе
+    /// следующий старт примет этот запуск за аварийный.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
         diagnostics::finish_run();
     }
 }
@@ -2559,7 +2711,7 @@ fn to_color_image(image: &DecodedImage) -> egui::ColorImage {
 mod tests {
     use eframe::egui;
 
-    use super::{close_action, take_shortcuts, CloseAction, Shortcuts};
+    use super::{close_action, geometry_of, take_shortcuts, CloseAction, Shortcuts};
 
     #[test]
     fn closing_hides_to_tray_unless_quitting() {
@@ -2644,5 +2796,63 @@ mod tests {
             !take_shortcuts(&ctx).about,
             "следующий кадр не открывает окно повторно"
         );
+    }
+
+    #[test]
+    fn geometry_keeps_outer_position_and_inner_size() {
+        let info = egui::ViewportInfo {
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(120.0, 64.0),
+                egui::vec2(1300.0, 840.0),
+            )),
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(128.0, 95.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            geometry_of(&info),
+            Some(crate::config::WindowGeometry {
+                x: 120.0,
+                y: 64.0,
+                width: 1280.0,
+                height: 800.0,
+            })
+        );
+    }
+
+    #[test]
+    fn maximized_and_tiny_windows_are_not_saved() {
+        let full = egui::ViewportInfo {
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1080.0),
+            )),
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(8.0, 31.0),
+                egui::vec2(1904.0, 1041.0),
+            )),
+            maximized: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(geometry_of(&full), None, "развёрнутое окно не запоминаем");
+
+        let tiny = egui::ViewportInfo {
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(120.0, 90.0),
+            )),
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(112.0, 60.0),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(geometry_of(&tiny), None, "свёрнутое окно не запоминаем");
+
+        let unknown = egui::ViewportInfo::default();
+        assert_eq!(geometry_of(&unknown), None);
     }
 }

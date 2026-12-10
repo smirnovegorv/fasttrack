@@ -72,7 +72,32 @@ impl SavedOrganization {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Положение и размер главного окна на экране.
+///
+/// Хранится в точках egui, как их отдаёт система: при следующем запуске окно
+/// встаёт туда же и того же размера, а не по центру.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WindowGeometry {
+    /// Годится ли сохранённое значение для запуска окна.
+    ///
+    /// Битый файл настроек или запись от другой системы могут дать нули и
+    /// `NaN` — тогда окно открывается размером по умолчанию.
+    pub fn is_usable(self) -> bool {
+        let finite = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite());
+        finite && self.width >= 320.0 && self.height >= 240.0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub organizations: Vec<SavedOrganization>,
@@ -110,6 +135,15 @@ pub struct Config {
     /// Отдавать ли через MCP только чтение: правка задач запрещена.
     #[serde(default)]
     pub mcp_read_only: bool,
+    /// Где стояло окно и какого размера было в прошлый раз.
+    #[serde(default)]
+    pub window: Option<WindowGeometry>,
+    /// Куда была прокручена доска: горизонталь и вертикаль в точках.
+    #[serde(default)]
+    pub board_scroll: Option<[f32; 2]>,
+    /// Задача, открытая в прошлый раз: её видно сразу после запуска.
+    #[serde(default)]
+    pub open_issue: Option<String>,
 }
 
 /// Идентификатор OAuth-приложения из переменной окружения.
@@ -382,5 +416,66 @@ mod tests {
         if let Some(path) = Config::log_file() {
             assert!(path.ends_with("FastTracker/logs/fasttracker.log"));
         }
+    }
+
+    #[test]
+    fn window_and_session_survive_restart() {
+        let path = temp_path("session");
+        let config = Config {
+            window: Some(WindowGeometry {
+                x: 120.0,
+                y: 64.0,
+                width: 1440.0,
+                height: 900.0,
+            }),
+            board_scroll: Some([320.0, 48.0]),
+            open_issue: Some("ARCHGAN-7".to_owned()),
+            ..Config::default()
+        };
+        config.save(&path).expect("сохранено");
+
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.window, config.window);
+        assert_eq!(loaded.board_scroll, Some([320.0, 48.0]));
+        assert_eq!(loaded.open_issue.as_deref(), Some("ARCHGAN-7"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn config_from_previous_version_still_loads() {
+        let path = temp_path("old");
+        std::fs::write(&path, r#"{"board":5,"board_name":"Доска"}"#).expect("файл записан");
+
+        let config = Config::load(&path);
+        assert_eq!(config.board, Some(5));
+        assert!(config.window.is_none(), "полей ещё не было");
+        assert!(config.board_scroll.is_none());
+        assert!(config.open_issue.is_none());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn unusable_geometry_is_rejected() {
+        assert!(!WindowGeometry::default().is_usable(), "нули не годятся");
+        assert!(
+            !WindowGeometry {
+                x: 0.0,
+                y: 0.0,
+                width: f32::NAN,
+                height: 800.0,
+            }
+            .is_usable(),
+            "NaN не годится"
+        );
+        assert!(
+            WindowGeometry {
+                x: -1200.0,
+                y: 40.0,
+                width: 1280.0,
+                height: 800.0,
+            }
+            .is_usable(),
+            "второй монитор слева — нормальное положение"
+        );
     }
 }

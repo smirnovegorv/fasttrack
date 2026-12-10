@@ -44,12 +44,40 @@ pub enum BoardAction {
     },
     /// Клик мимо карточек: выделение и панель задачи закрываются.
     Deselect,
+    /// Правая кнопка по карточке: выбрано действие из меню.
+    CardMenu {
+        key: IssueKey,
+        action: CardMenuAction,
+    },
+}
+
+/// Действия в меню карточки.
+///
+/// Только то, что не требует открывать задачу: открыть, перейти в браузер,
+/// скопировать адрес или ключ и назначить себя исполнителем.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardMenuAction {
+    Open,
+    OpenInBrowser,
+    CopyLink,
+    CopyKey,
+    AssignToMe,
+}
+
+/// Что доска вернула за кадр.
+#[derive(Debug, Default)]
+pub struct BoardOutput {
+    pub action: Option<BoardAction>,
+    /// Куда прокручена доска: приложение сохраняет это между запусками.
+    pub offset: Vec2,
 }
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
 ///
 /// `widths` хранит ширину колонок, изменённую пользователем: значение живёт
 /// между кадрами и переживает переключение доски в пределах сеанса.
+/// `restore_offset` — прокрутка из прошлого запуска: применяется один раз,
+/// в первом кадре после запуска.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -61,7 +89,8 @@ pub fn show(
     me: Option<&User>,
     widths: &mut HashMap<String, f32>,
     height_hint: &mut f32,
-) -> Option<BoardAction> {
+    restore_offset: Option<Vec2>,
+) -> BoardOutput {
     let mut action = None;
     // Колонки одинаковой высоты: фон самой длинной задаёт высоту всей доски.
     // Высоту узнаём по прошлому кадру — за кадр это незаметно.
@@ -69,55 +98,61 @@ pub fn show(
     let min_height = height_hint.max(viewport).max(240.0);
     let mut tallest: f32 = 0.0;
 
-    egui::ScrollArea::both()
+    let mut scroll = egui::ScrollArea::both()
         .auto_shrink([false, false])
         // Иначе перетаскивание карточки или края колонки прокручивает доску.
         .scroll_source(egui::scroll_area::ScrollSource {
             drag: egui::scroll_area::DragScroll::Never,
             ..Default::default()
-        })
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-
-                for column in &board.columns {
-                    let width = widths
-                        .get(&column.id)
-                        .copied()
-                        .unwrap_or(COLUMN_WIDTH_DEFAULT);
-
-                    let in_column: Vec<&Issue> = issues
-                        .iter()
-                        .filter(|issue| {
-                            column
-                                .statuses
-                                .iter()
-                                .any(|status| status.key == issue.status.key)
-                        })
-                        .collect();
-
-                    let (column_action, rendered) = column_view(
-                        ui,
-                        column,
-                        &in_column,
-                        images,
-                        organization,
-                        selected,
-                        me,
-                        width,
-                        min_height,
-                    );
-                    if let Some(next) = column_action {
-                        action = Some(next);
-                    }
-                    tallest = tallest.max(rendered);
-
-                    resize_handle(ui, column, width, widths, min_height);
-
-                    ui.add_space(COLUMN_GAP);
-                }
-            });
         });
+    if let Some(offset) = restore_offset {
+        scroll = scroll
+            .horizontal_scroll_offset(offset.x)
+            .vertical_scroll_offset(offset.y);
+    }
+
+    let area = scroll.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            for column in &board.columns {
+                let width = widths
+                    .get(&column.id)
+                    .copied()
+                    .unwrap_or(COLUMN_WIDTH_DEFAULT);
+
+                let in_column: Vec<&Issue> = issues
+                    .iter()
+                    .filter(|issue| {
+                        column
+                            .statuses
+                            .iter()
+                            .any(|status| status.key == issue.status.key)
+                    })
+                    .collect();
+
+                let (column_action, rendered) = column_view(
+                    ui,
+                    column,
+                    &in_column,
+                    images,
+                    organization,
+                    selected,
+                    me,
+                    width,
+                    min_height,
+                );
+                if let Some(next) = column_action {
+                    action = Some(next);
+                }
+                tallest = tallest.max(rendered);
+
+                resize_handle(ui, column, width, widths, min_height);
+
+                ui.add_space(COLUMN_GAP);
+            }
+        });
+    });
 
     // Высоту самой длинной колонки применяем на следующем кадре. Без просьбы
     // перерисовать этот кадр может не наступить: окно рисуется только на
@@ -133,9 +168,10 @@ pub fn show(
 
     // Клик по пустому месту доски закрывает панель задачи. Проверяем после
     // отрисовки: если ни карточка, ни зона приёма клик не забрали — значит он
-    // пришёлся на фон.
+    // пришёлся на фон. Только левая кнопка: правая открывает меню карточки
+    // и не должна закрывать открытую задачу.
     if action.is_none() {
-        let clicked = ui.input(|input| input.pointer.any_click());
+        let clicked = ui.input(|input| input.pointer.primary_clicked());
         let inside = ui
             .input(|input| input.pointer.interact_pos())
             .is_some_and(|position| ui.max_rect().contains(position));
@@ -144,7 +180,10 @@ pub fn show(
         }
     }
 
-    action
+    BoardOutput {
+        action,
+        offset: area.state.clamped_offset(),
+    }
 }
 
 /// Зона приёма карточек для одного статуса.
@@ -278,6 +317,7 @@ fn column_view(
                         );
                     }
 
+                    let mut card_menu = None;
                     let (clicked, dropped) =
                         drop_zone(ui, &status.key, !in_status.is_empty(), |ui| {
                             let mut clicked = None;
@@ -299,12 +339,22 @@ fn column_view(
                                     .and_then(|url| {
                                         images.get(&crate::attachments::avatar_key(url))
                                     });
-                                if card(ui, issue, cover, avatar, is_selected) {
+                                let (clicked_card, menu) =
+                                    card(ui, issue, cover, avatar, is_selected, me);
+                                if clicked_card {
                                     clicked = Some(issue.key.clone());
+                                }
+                                if let Some(menu) = menu {
+                                    card_menu = Some((issue.key.clone(), menu));
                                 }
                             }
                             clicked
                         });
+
+                    // Меню карточки важнее клика: правая кнопка не открывает задачу.
+                    if let Some((key, menu)) = card_menu {
+                        action = Some(BoardAction::CardMenu { key, action: menu });
+                    }
 
                     if let Some(payload) = dropped {
                         action = Some(BoardAction::Move {
@@ -331,7 +381,8 @@ fn card(
     cover: Option<&egui::TextureHandle>,
     avatar_texture: Option<&egui::TextureHandle>,
     selected: bool,
-) -> bool {
+    me: Option<&User>,
+) -> (bool, Option<CardMenuAction>) {
     let mut header = Rect::NOTHING;
     let mut full_rect = Rect::NOTHING;
 
@@ -449,8 +500,50 @@ fn card(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
+    // Правая кнопка открывает меню карточки. Действие возвращаем наверх:
+    // окно само решит, что делать с ссылкой или назначением.
+    let mut menu = None;
+    let _ = egui::Popup::context_menu(&body).show(|ui| {
+        ui.set_min_width(220.0);
+
+        if ui.button("Открыть").clicked() {
+            menu = Some(CardMenuAction::Open);
+            ui.close();
+        }
+        if ui.button("Открыть в браузере").clicked() {
+            menu = Some(CardMenuAction::OpenInBrowser);
+            ui.close();
+        }
+
+        ui.separator();
+        if ui.button("Скопировать ссылку").clicked() {
+            menu = Some(CardMenuAction::CopyLink);
+            ui.close();
+        }
+        if ui.button("Скопировать ключ").clicked() {
+            menu = Some(CardMenuAction::CopyKey);
+            ui.close();
+        }
+
+        // Назначить себя имеет смысл, только если я известен и ещё не исполнитель.
+        let me_login = me.and_then(|user| user.login.as_deref());
+        let assigned_to_me = me_login.is_some()
+            && issue
+                .assignee
+                .as_ref()
+                .and_then(|user| user.login.as_deref())
+                == me_login;
+        if me_login.is_some() && !assigned_to_me {
+            ui.separator();
+            if ui.button("Назначить на меня").clicked() {
+                menu = Some(CardMenuAction::AssignToMe);
+                ui.close();
+            }
+        }
+    });
+
     ui.add_space(CARD_GAP);
-    body.clicked()
+    (body.clicked(), menu)
 }
 
 /// Видимая часть картинки в кадре обложки.

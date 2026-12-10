@@ -33,6 +33,8 @@ mod write_test;
 
 use eframe::egui;
 
+use crate::config::Config;
+
 const USAGE: &str = "\
 FastTracker
 
@@ -83,12 +85,21 @@ fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Параметры окна: размеры, заголовок и значок приложения.
-fn viewport_builder() -> egui::ViewportBuilder {
-    let builder = egui::ViewportBuilder::default()
+/// Параметры окна: размеры, положение, заголовок и значок приложения.
+///
+/// Положение и размер берутся из настроек: окно должно открываться там, где
+/// его оставили, а не по центру каждый раз.
+fn viewport_builder(config: &Config) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([1000.0, 640.0])
         .with_title("FastTracker");
+
+    if let Some(window) = config.window.filter(|window| window.is_usable()) {
+        builder = builder
+            .with_inner_size([window.width, window.height])
+            .with_position([window.x, window.y]);
+    }
 
     match tray::window_icon() {
         Some(icon) => builder.with_icon(icon),
@@ -107,10 +118,14 @@ fn run_window() -> Result<(), Box<dyn std::error::Error>> {
     // скажет об этом в журнале и в строке состояния.
     diagnostics::begin_run();
 
+    let config = Config::default_path()
+        .as_deref()
+        .map(Config::load)
+        .unwrap_or_default();
     let options = eframe::NativeOptions {
         // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
         renderer: eframe::Renderer::Glow,
-        viewport: viewport_builder(),
+        viewport: viewport_builder(&config),
         ..Default::default()
     };
 

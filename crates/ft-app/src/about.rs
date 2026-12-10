@@ -97,7 +97,10 @@ pub fn window(ctx: &egui::Context, open: &mut bool) -> Vec<AboutAction> {
         .frame(frame)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        // Якорь запрещал бы перетаскивание: окно стоит по центру только при
+        // первом показе, дальше его можно двигать за заголовок.
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             ui.set_width(440.0);
 

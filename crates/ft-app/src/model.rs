@@ -1045,15 +1045,25 @@ impl BoardModel {
 
         let preview = self.issues.iter().find(|issue| issue.key == key).cloned();
 
+        // Открытая задача переживает перезапуск: её видно сразу, как вкладку
+        // в браузере.
+        self.config.open_issue = Some(key.as_str().to_owned());
         self.selected = Some(key.clone());
         self.open = Some(OpenIssue::new(key.clone(), preview));
 
-        vec![Effect::Worker(Command::LoadIssue { key })]
+        vec![Effect::Worker(Command::LoadIssue { key }), Effect::Persist]
     }
 
-    pub fn close_issue(&mut self) {
+    /// Закрывает панель задачи и забывает её в настройках.
+    pub fn close_issue(&mut self) -> Vec<Effect> {
         self.open = None;
         self.selected = None;
+
+        if self.config.open_issue.take().is_some() {
+            vec![Effect::Persist]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Начинает правку заголовка.
@@ -1677,6 +1687,26 @@ impl BoardModel {
         self.patch_open(IssuePatch::new().priority(key))
     }
 
+    /// Назначает текущего пользователя исполнителем, не открывая задачу.
+    ///
+    /// Так работает пункт меню карточки: панель не нужна, а карточка обновится
+    /// событием `IssueOpened` после ответа сервера.
+    pub fn assign_to_me(&mut self, key: &IssueKey) -> Vec<Effect> {
+        let login = self.myself.as_ref().and_then(|me| me.login.clone());
+
+        let Some(login) = login else {
+            self.notice = Some("Не известен свой логин: назначить не могу".to_owned());
+            return Vec::new();
+        };
+
+        self.notice = Some(format!("Назначаю себя на {}", key.as_str()));
+
+        vec![Effect::Worker(Command::PatchIssue {
+            key: key.clone(),
+            patch: IssuePatch::new().assignee(login),
+        })]
+    }
+
     pub fn set_issue_type(&mut self, key: String) -> Vec<Effect> {
         self.patch_open(IssuePatch::new().issue_type(key))
     }
@@ -2151,7 +2181,7 @@ mod tests {
         assert!(open.validating);
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::LoadIssue { .. })]
+            [Effect::Worker(Command::LoadIssue { .. }), Effect::Persist]
         ));
     }
 
@@ -2897,6 +2927,67 @@ mod field_tests {
         let effects = model.set_assignee(None);
 
         assert_eq!(patch_of(&effects).assignee, Some(FieldValue::Clear));
+    }
+
+    #[test]
+    fn assign_to_me_patches_the_card_by_login() {
+        let mut model = ready();
+        let mut me = User::new("42", "Егор");
+        me.login = Some("egor".to_owned());
+        model.myself = Some(me);
+
+        let effects = model.assign_to_me(&key("BACKEND-7"));
+
+        match effects.as_slice() {
+            [Effect::Worker(Command::PatchIssue {
+                key: patched,
+                patch,
+            })] => {
+                assert_eq!(patched.as_str(), "BACKEND-7");
+                assert_eq!(patch.assignee, Some(FieldValue::Set("egor".to_owned())));
+            }
+            other => panic!("ожидалась правка полей, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn assign_to_me_without_login_does_nothing() {
+        let mut model = ready();
+
+        let effects = model.assign_to_me(&key("BACKEND-7"));
+
+        assert!(effects.is_empty(), "запрос не отправляется");
+        assert!(matches!(&model.notice, Some(text) if text.contains("логин")));
+    }
+
+    #[test]
+    fn opening_an_issue_remembers_it_for_next_run() {
+        let mut model = ready();
+
+        let effects = model.open_issue(key("A-1"));
+
+        assert!(effects.contains(&Effect::Persist), "{effects:?}");
+        assert_eq!(model.config().open_issue.as_deref(), Some("A-1"));
+    }
+
+    #[test]
+    fn closing_an_issue_forgets_it() {
+        let mut model = ready();
+        assert_eq!(model.config().open_issue.as_deref(), Some("A-1"));
+
+        let effects = model.close_issue();
+
+        assert_eq!(effects, vec![Effect::Persist]);
+        assert!(model.config().open_issue.is_none());
+        assert!(model.open.is_none());
+    }
+
+    #[test]
+    fn closing_closed_panel_does_not_touch_settings() {
+        let mut model = ready();
+        model.close_issue();
+
+        assert!(model.close_issue().is_empty(), "нечего сохранять");
     }
 
     #[test]
