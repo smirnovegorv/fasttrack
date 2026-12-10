@@ -37,6 +37,7 @@ pub fn user(dto: &UserDto) -> User {
         login: dto.login.clone(),
         display: dto.display.clone().unwrap_or_default(),
         email: dto.email.clone(),
+        avatar_url: dto.avatar_url.clone(),
     }
 }
 
@@ -54,6 +55,7 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
     let issue_type = dto.issue_type.as_ref().map(entity);
     let queue = dto.queue.as_ref().map(entity);
     let assignee = dto.assignee.as_ref().map(user);
+    let parent = dto.parent.as_ref().map(entity);
     let created_at = dto.created_at.as_deref().and_then(dto::parse_datetime);
     let updated_at = dto.updated_at.as_deref().and_then(dto::parse_datetime);
     let board_ids = dto.boards.iter().map(|board| board.id).collect();
@@ -69,6 +71,7 @@ pub fn issue(dto: IssueDto) -> Result<Issue, ApiError> {
         issue_type,
         queue,
         assignee,
+        parent,
         created_at,
         updated_at,
         board_ids,
@@ -249,6 +252,26 @@ mod tests {
     }
 
     #[test]
+    fn issue_carries_parent() {
+        let dto: IssueDto = serde_json::from_str(
+            r#"{"key":"A-1","summary":"Подзадача",
+                "parent":{"self":"https://example/A-2","id":"10","key":"A-2",
+                    "display":"Генерация озеленения"}}"#,
+        )
+        .unwrap();
+        let issue = issue(dto).unwrap();
+        let parent = issue.parent.expect("родитель разобран");
+        assert_eq!(parent.key, "A-2");
+        assert_eq!(parent.display, "Генерация озеленения");
+    }
+
+    #[test]
+    fn issue_without_parent_has_none() {
+        let dto: IssueDto = serde_json::from_str(r#"{"key":"A-1"}"#).unwrap();
+        assert!(issue(dto).unwrap().parent.is_none());
+    }
+
+    #[test]
     fn rejects_issue_with_broken_key() {
         let dto: IssueDto = serde_json::from_str(r#"{"key":"сломано"}"#).unwrap();
         assert!(issue(dto).is_err());
@@ -326,8 +349,8 @@ mod tests {
 
         let cover = cover(Some(&dto)).expect("обложка разбирается");
         assert_eq!(
-            cover.preview_url(),
-            Some("https://s3.example/thumb?signature=abc")
+            cover.display_url(),
+            Some("https://s3.example/full?signature=abc")
         );
         assert!(cover.is_loadable());
     }

@@ -88,6 +88,9 @@ pub struct UserDto {
     pub display: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    /// Адрес аватарки, если ответ его содержит.
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: Option<String>,
     /// Уволен: аккаунт остался, но человек в организации больше не работает.
     #[serde(default)]
     pub dismissed: bool,
@@ -145,6 +148,9 @@ pub struct IssueDto {
     pub queue: Option<EntityDto>,
     #[serde(default)]
     pub assignee: Option<UserDto>,
+    /// Родительская задача: `self`, `id`, `key`, `display`.
+    #[serde(default)]
+    pub parent: Option<EntityDto>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]

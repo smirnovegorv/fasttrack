@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense,
-    Stroke, Vec2,
+    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
+    Vec2,
 };
-use ft_core::{Board, BoardColumn, Issue, IssueKey};
+use ft_core::{Board, BoardColumn, Issue, IssueKey, User};
 
 use crate::theme::*;
 use crate::widgets::{avatar, human_duration, priority_color, status_color};
@@ -23,9 +23,9 @@ pub const COLUMN_WIDTH_MAX: f32 = 640.0;
 const COLUMN_GAP: f32 = 12.0;
 const COLUMN_PADDING: f32 = 10.0;
 const CARD_GAP: f32 = 8.0;
-/// Пределы высоты превью на карточке: ниже — мелко, выше — карточка тонет.
-const COVER_HEIGHT_MIN: f32 = 90.0;
-const COVER_HEIGHT_MAX: f32 = 190.0;
+/// Пропорции обложки на карточке: кадр 3:1, как у Трекера. Картинка
+/// заполняет его целиком, лишнее обрезается по центру.
+const COVER_ASPECT: f32 = 3.0;
 /// Полоса, за которую тянут край колонки.
 const RESIZE_HANDLE: f32 = 8.0;
 
@@ -58,6 +58,7 @@ pub fn show(
     images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
+    me: Option<&User>,
     widths: &mut HashMap<String, f32>,
     height_hint: &mut f32,
 ) -> Option<BoardAction> {
@@ -102,6 +103,7 @@ pub fn show(
                         images,
                         organization,
                         selected,
+                        me,
                         width,
                         min_height,
                     );
@@ -228,6 +230,7 @@ fn column_view(
     images: &HashMap<String, egui::TextureHandle>,
     organization: &str,
     selected: Option<&IssueKey>,
+    me: Option<&User>,
     width: f32,
     min_height: f32,
 ) -> (Option<BoardAction>, f32) {
@@ -284,7 +287,19 @@ fn column_view(
                                     .as_ref()
                                     .and_then(|cover| images.get(&cover.cache_key(organization)));
                                 let is_selected = selected.is_some_and(|key| key == &issue.key);
-                                if card(ui, issue, cover, is_selected) {
+                                let avatar = issue
+                                    .assignee
+                                    .as_ref()
+                                    .and_then(|assignee| {
+                                        assignee.avatar_url.as_ref().or_else(|| {
+                                            me.filter(|me| me.id == assignee.id)
+                                                .and_then(|me| me.avatar_url.as_ref())
+                                        })
+                                    })
+                                    .and_then(|url| {
+                                        images.get(&crate::attachments::avatar_key(url))
+                                    });
+                                if card(ui, issue, cover, avatar, is_selected) {
                                     clicked = Some(issue.key.clone());
                                 }
                             }
@@ -314,49 +329,104 @@ fn card(
     ui: &mut egui::Ui,
     issue: &Issue,
     cover: Option<&egui::TextureHandle>,
+    avatar_texture: Option<&egui::TextureHandle>,
     selected: bool,
 ) -> bool {
-    let frame = Frame::NONE
-        .fill(if selected { CARD_DRAGGED } else { CARD })
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(
-            if selected { 1.5 } else { 1.0 },
-            if selected { ACCENT } else { BORDER },
-        ))
-        .inner_margin(Margin::same(0));
+    let mut header = Rect::NOTHING;
+    let mut full_rect = Rect::NOTHING;
 
-    let inner = frame.show(ui, |ui| {
-        // Карточка занимает всю ширину колонки, текст переносится по ней.
-        ui.set_width(ui.available_width());
+    ui.scope(|ui| {
+        // Полоса родителя и карточка — одно целое, без зазора между ними.
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        if let Some(texture) = cover {
-            let width = ui.available_width();
-            let native = texture.resolution_vec2();
-
-            // Превью масштабируется по ширине, высота — по пропорциям картинки
-            // в разумных пределах; что не влезло по высоте, обрезается по
-            // центру. Так изображение не растягивается.
-            let natural = width * native.y / native.x;
-            let height = natural.clamp(COVER_HEIGHT_MIN, COVER_HEIGHT_MAX);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-
-            let spare_y = ((natural - height) / natural).max(0.0) / 2.0;
-            let uv = Rect::from_min_max(egui::pos2(0.0, spare_y), egui::pos2(1.0, 1.0 - spare_y));
-
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        let parent = parent_caption(issue);
+        if let Some(caption) = parent {
+            let parent_key = issue
+                .parent
+                .as_ref()
+                .map_or("", |parent| parent.key.as_str());
+            let strip = Frame::NONE
+                .fill(PARENT)
+                .corner_radius(CornerRadius {
+                    nw: 10,
+                    ne: 10,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(RichText::new(caption).font(regular(11.5)).color(MUTED))
+                            .truncate(),
+                    )
+                    .on_hover_text(format!("Родительская задача: {parent_key}"));
+                });
+            full_rect = strip.response.rect;
         }
 
-        Frame::NONE
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| card_body(ui, issue))
-            .inner
-    });
+        // Верхние углы скруглены только у полосы родителя: карточка под ней
+        // выглядит приклеенной к ней.
+        let radius = if parent.is_some() {
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 10,
+                se: 10,
+            }
+        } else {
+            CornerRadius::same(10)
+        };
 
-    let header = inner.inner;
+        let frame = Frame::NONE
+            .fill(if selected { CARD_DRAGGED } else { CARD })
+            .corner_radius(radius)
+            .stroke(Stroke::new(
+                if selected { 1.5 } else { 1.0 },
+                if selected { ACCENT } else { BORDER },
+            ))
+            .inner_margin(Margin::same(0));
+
+        let inner = frame.show(ui, |ui| {
+            // Карточка занимает всю ширину колонки, текст переносится по ней.
+            ui.set_width(ui.available_width());
+
+            if let Some(texture) = cover {
+                let width = ui.available_width();
+                let height = width / COVER_ASPECT;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+
+                // Кадр обложки всегда 3:1. Картинка заполняет его целиком:
+                // что не совпало по пропорциям, обрезается по центру.
+                let uv = cover_uv(texture.resolution_vec2(), COVER_ASPECT);
+                egui::Image::new(texture)
+                    .uv(uv)
+                    .corner_radius(CornerRadius {
+                        nw: radius.nw,
+                        ne: radius.ne,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .paint_at(ui, rect);
+            }
+
+            Frame::NONE
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| card_body(ui, issue, avatar_texture))
+                .inner
+        });
+
+        header = inner.inner;
+        full_rect = if parent.is_some() {
+            full_rect.union(inner.response.rect)
+        } else {
+            inner.response.rect
+        };
+    });
 
     // Вся карточка — клик: курсор-рука, как у ссылки.
     let body = ui.interact(
-        inner.response.rect,
+        full_rect,
         ui.make_persistent_id(("card", issue.key.as_str())),
         Sense::click(),
     );
@@ -383,7 +453,49 @@ fn card(
     body.clicked()
 }
 
-fn card_body(ui: &mut egui::Ui, issue: &Issue) -> Rect {
+/// Видимая часть картинки в кадре обложки.
+///
+/// Картинка масштабируется так, чтобы заполнить кадр целиком, а излишек
+/// обрезается поровну с обеих сторон. Поэтому обложка не растягивается:
+/// у квадратной картинки видна средняя треть по высоте, у слишком широкой —
+/// середина по ширине.
+fn cover_uv(native: Vec2, frame_aspect: f32) -> Rect {
+    let native_aspect = native.x / native.y;
+    if !native_aspect.is_finite() || native_aspect <= 0.0 {
+        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+
+    let (fraction, horizontal) = if native_aspect > frame_aspect {
+        // Картинка шире кадра: лишнее по бокам.
+        (frame_aspect / native_aspect, true)
+    } else {
+        // Картинка выше кадра: лишнее сверху и снизу.
+        (native_aspect / frame_aspect, false)
+    };
+    let margin = (1.0 - fraction) / 2.0;
+    if horizontal {
+        Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
+    } else {
+        Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
+    }
+}
+
+/// Что написать на полосе родителя: его название, иначе ключ.
+fn parent_caption(issue: &Issue) -> Option<&str> {
+    let parent = issue.parent.as_ref()?;
+    let display = parent.display.trim();
+    Some(if display.is_empty() {
+        parent.key.as_str()
+    } else {
+        display
+    })
+}
+
+fn card_body(
+    ui: &mut egui::Ui,
+    issue: &Issue,
+    avatar_texture: Option<&egui::TextureHandle>,
+) -> Rect {
     let header = ui
         .horizontal(|ui| {
             ui.label(
@@ -394,6 +506,8 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) -> Rect {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 drag_grip(ui);
+                // Приоритет не должен липнуть к значку перетаскивания.
+                ui.add_space(5.0);
                 if let Some(priority) = &issue.priority {
                     ui.label(
                         RichText::new(&priority.display)
@@ -440,7 +554,7 @@ fn card_body(ui: &mut egui::Ui, issue: &Issue) -> Rect {
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(assignee) = &issue.assignee {
-                avatar(ui, assignee, 22.0);
+                avatar(ui, assignee, 22.0, avatar_texture);
             }
             if issue.comments_count > 0 {
                 ui.label(
@@ -505,12 +619,86 @@ fn drag_ghost(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    use ft_core::EntityRef;
+
     use super::*;
+
+    fn issue_with_parent(parent: Option<EntityRef>) -> Issue {
+        Issue {
+            key: IssueKey::parse("A-1").unwrap(),
+            summary: "Задача".to_owned(),
+            description: String::new(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            priority: None,
+            issue_type: None,
+            queue: None,
+            assignee: None,
+            parent,
+            created_at: None,
+            updated_at: None,
+            board_ids: Vec::new(),
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            cover: None,
+        }
+    }
+
+    #[test]
+    fn parent_strip_shows_summary() {
+        let issue = issue_with_parent(Some(EntityRef::new("10", "A-2", "Генерация озеленения")));
+        assert_eq!(parent_caption(&issue), Some("Генерация озеленения"));
+    }
+
+    #[test]
+    fn parent_strip_falls_back_to_key() {
+        let issue = issue_with_parent(Some(EntityRef::new("10", "A-2", "  ")));
+        assert_eq!(parent_caption(&issue), Some("A-2"));
+    }
+
+    #[test]
+    fn card_without_parent_has_no_strip() {
+        assert_eq!(parent_caption(&issue_with_parent(None)), None);
+    }
 
     #[test]
     fn width_is_clamped_to_readable_range() {
         assert_eq!(clamp_width(100.0), COLUMN_WIDTH_MIN);
         assert_eq!(clamp_width(400.0), 400.0);
         assert_eq!(clamp_width(2000.0), COLUMN_WIDTH_MAX);
+    }
+
+    #[test]
+    fn square_cover_shows_middle_third() {
+        let uv = cover_uv(Vec2::new(140.0, 140.0), COVER_ASPECT);
+
+        assert!((uv.width() - 1.0).abs() < 1e-6, "по ширине видно всё");
+        assert!(
+            (uv.height() - 1.0 / 3.0).abs() < 1e-6,
+            "в кадре 3:1 от квадрата видна треть по высоте"
+        );
+        assert!((uv.center().y - 0.5).abs() < 1e-6, "обрезаем по центру");
+    }
+
+    #[test]
+    fn wide_cover_is_cropped_at_the_sides() {
+        let uv = cover_uv(Vec2::new(400.0, 100.0), COVER_ASPECT);
+
+        assert!((uv.height() - 1.0).abs() < 1e-6, "по высоте видно всё");
+        assert!(
+            (uv.width() - 3.0 / 4.0).abs() < 1e-6,
+            "от картинки 4:1 в кадре 3:1 остаются три четверти ширины"
+        );
+        assert!((uv.center().x - 0.5).abs() < 1e-6, "обрезаем по центру");
+    }
+
+    #[test]
+    fn cover_with_native_three_to_one_is_not_cropped() {
+        let uv = cover_uv(Vec2::new(600.0, 200.0), COVER_ASPECT);
+
+        assert!((uv.width() - 1.0).abs() < 1e-6);
+        assert!((uv.height() - 1.0).abs() < 1e-6);
     }
 }

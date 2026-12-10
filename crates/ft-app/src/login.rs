@@ -1,8 +1,12 @@
-//! Вход через Яндекса: браузер, локальный адрес возврата, обмен кода на токен.
+//! Вход через Яндекс: браузер, локальный адрес возврата, обмен кода на токен.
 //!
 //! Поток входа отдельный: пока пользователь подтверждает доступ в браузере,
 //! интерфейс остаётся живым. Результат приходит одним сообщением — токеном
 //! или текстом ошибки.
+//!
+//! Здесь же состояние экрана входа, у которого нет ввода-вывода:
+//! [`LoginTab`] (способ входа) и [`ClientId`] (поле ClientID). Поэтому правила
+//! экрана проверяются тестами без окна.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -14,6 +18,93 @@ use ft_api::{Token, UreqTransport};
 
 /// Сколько ждём возврата браузера.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Способ входа: вкладки экрана входа.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoginTab {
+    /// Готовым токеном со страницы Яндекса: резервный путь.
+    Token,
+    /// Через браузер: приложение получает токен само.
+    #[default]
+    Browser,
+}
+
+impl LoginTab {
+    /// Вкладки в порядке показа на экране входа.
+    pub const ALL: [Self; 2] = [Self::Token, Self::Browser];
+
+    /// Надпись на вкладке.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Token => "По токену",
+            Self::Browser => "Через браузер",
+        }
+    }
+}
+
+/// Поле ClientID на экране входа.
+///
+/// Поле есть на обеих вкладках и всегда доступно для правки: сохранённый
+/// идентификатор виден целиком и его можно заменить или забыть. Значение из
+/// переменной окружения только заполняет поле при запуске; дальше вход идёт
+/// по тому, что в поле, иначе сохранённый идентификатор было бы не заменить.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientId {
+    /// Что видит и правит пользователь.
+    pub draft: String,
+    /// Что записано в настройках на момент последнего сохранения.
+    saved: Option<String>,
+    /// Поле заполнено переменной окружения, а не настройками.
+    from_env: bool,
+}
+
+impl ClientId {
+    /// Начальное состояние: в поле — значение из окружения, иначе из настроек.
+    pub fn new(saved: Option<String>, env: Option<String>) -> Self {
+        let draft = env.clone().or_else(|| saved.clone()).unwrap_or_default();
+
+        Self {
+            draft,
+            saved,
+            from_env: env.is_some(),
+        }
+    }
+
+    /// Значение для входа. Пустое поле — идентификатора нет.
+    pub fn value(&self) -> Option<String> {
+        let value = self.draft.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// Поле разошлось с настройками: значение пора записать.
+    pub fn is_dirty(&self) -> bool {
+        self.value() != self.saved
+    }
+
+    /// В настройках что-то записано: есть что забывать.
+    pub fn is_saved(&self) -> bool {
+        self.saved.is_some()
+    }
+
+    /// Поле заполнено переменной окружения.
+    pub fn is_from_env(&self) -> bool {
+        self.from_env
+    }
+
+    /// Очищает поле: сохранённое значение уйдёт из настроек при сохранении.
+    ///
+    /// Настройки меняет не эта функция, а вызывающий: после неё поле
+    /// расходится с настройками, и [`Self::is_dirty`] это показывает.
+    pub fn forget(&mut self) {
+        self.draft.clear();
+        self.from_env = false;
+    }
+
+    /// Запоминает записанное значение: после сохранения настроек.
+    pub fn remember(&mut self) {
+        self.saved = self.value();
+    }
+}
 
 /// Один вход: пока не закончится, показывает «ждём браузер».
 #[derive(Debug)]
@@ -85,5 +176,59 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn saved_client_id_is_shown_in_the_field() {
+        // Именно это ломалось: сохранённый идентификатор прятал поле, и
+        // заменить его было нечем.
+        let mut client = ClientId::new(Some("старый".to_owned()), None);
+        assert_eq!(client.draft, "старый");
+        assert!(!client.is_dirty());
+
+        client.draft = "новый".to_owned();
+        assert_eq!(client.value().as_deref(), Some("новый"));
+        assert!(client.is_dirty(), "правку пора сохранить в настройки");
+    }
+
+    #[test]
+    fn forgetting_removes_both_field_and_setting() {
+        let mut client = ClientId::new(Some("старый".to_owned()), None);
+        client.forget();
+
+        assert!(client.draft.is_empty());
+        assert!(client.value().is_none());
+        assert!(client.is_dirty(), "настройку тоже нужно стереть");
+
+        client.remember();
+        assert!(!client.is_dirty());
+        assert!(!client.is_saved());
+    }
+
+    #[test]
+    fn blank_field_means_no_client_id() {
+        let client = ClientId::new(None, None);
+        assert!(client.value().is_none());
+
+        let mut client = ClientId::new(Some("старый".to_owned()), None);
+        client.draft = "   ".to_owned();
+        assert!(client.value().is_none(), "пробелы — это пустое поле");
+    }
+
+    #[test]
+    fn env_value_fills_the_field() {
+        let client = ClientId::new(
+            Some("из-настроек".to_owned()),
+            Some("из-окружения".to_owned()),
+        );
+        assert_eq!(client.draft, "из-окружения");
+        assert!(client.is_from_env());
+    }
+
+    #[test]
+    fn tabs_have_distinct_titles() {
+        assert_eq!(LoginTab::ALL.len(), 2);
+        assert_ne!(LoginTab::Token.title(), LoginTab::Browser.title());
+        assert_eq!(LoginTab::default(), LoginTab::Browser);
     }
 }

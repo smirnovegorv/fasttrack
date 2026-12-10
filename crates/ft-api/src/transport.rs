@@ -32,11 +32,14 @@ impl Method {
 /// Класс запроса с точки зрения лимитов Трекера.
 ///
 /// У поиска, подсчёта и массовых операций лимит строже: 5 запросов в секунду
-/// против 10 у остальных методов.
+/// против 10 у остальных методов. Картинки и вложения лежат на S3, а не на
+/// API Трекера, поэтому их скачивание в лимит API не входит: иначе обложки
+/// доски занимали бы очередь пользовательских запросов.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RequestClass {
     General,
     Search,
+    Media,
 }
 
 #[derive(Clone, Debug)]
@@ -77,11 +80,13 @@ pub trait HttpTransport: fmt::Debug + Send + Sync {
 pub struct RateLimiter {
     general: Duration,
     search: Duration,
+    media: Duration,
     next_allowed: Mutex<HashMap<RequestClass, Instant>>,
 }
 
 impl RateLimiter {
     /// Лимиты Трекера: 10 запросов в секунду на общие методы, 5 — на поиск.
+    /// Скачивание файлов с S3 не ограничиваем: это другой хост.
     pub fn tracker_defaults() -> Self {
         Self::new(Duration::from_millis(100), Duration::from_millis(200))
     }
@@ -95,6 +100,7 @@ impl RateLimiter {
         Self {
             general,
             search,
+            media: Duration::ZERO,
             next_allowed: Mutex::new(HashMap::new()),
         }
     }
@@ -106,6 +112,7 @@ impl RateLimiter {
         let interval = match class {
             RequestClass::General => self.general,
             RequestClass::Search => self.search,
+            RequestClass::Media => self.media,
         };
 
         let mut guard = self
@@ -196,6 +203,16 @@ mod tests {
         let limiter = RateLimiter::unlimited();
         assert_eq!(limiter.reserve(RequestClass::Search, now), None);
         assert_eq!(limiter.reserve(RequestClass::Search, now), None);
+    }
+
+    #[test]
+    fn media_downloads_are_not_limited() {
+        let now = Instant::now();
+        let limiter = limiter();
+        limiter.reserve(RequestClass::Media, now);
+        assert_eq!(limiter.reserve(RequestClass::Media, now), None);
+        // И не занимают слот общего класса.
+        assert_eq!(limiter.reserve(RequestClass::General, now), None);
     }
 
     #[test]

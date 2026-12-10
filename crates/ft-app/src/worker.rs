@@ -1,26 +1,32 @@
-//! Фоновый поток: сеть и кеш картинок не должны останавливать интерфейс.
+//! Фоновые потоки: сеть и кеш картинок не должны останавливать интерфейс.
 //!
-//! Общение одностороннее: интерфейс отправляет команды, поток возвращает
-//! события и просит перерисовать окно. Так UI-поток никогда не ждёт сеть.
+//! Команды разделены на два потока. Пользовательские (открыть задачу, поиск,
+//! запись) выполняет диспетчер: он читает очередь и не ждёт предзагрузку,
+//! картинки или обновление доски. Фоновая работа (предзагрузка, догрузка
+//! страниц, обновление доски, справочники) идёт в отдельном потоке, картинки —
+//! в своём пуле, комментарии и вложения — в ещё одном. Поэтому клик по задаче
+//! не стоит в очереди за чужими запросами.
 //!
-//! Открытие задачи устроено в два шага: сначала отдаётся то, что уже есть в
-//! кеше (текст появляется в тот же кадр), затем в фоне запрашивается свежая
-//! версия — задачу могут править другие люди.
+//! Открытие задачи устроено в два шага: сначала её текст (сразу из кеша, если
+//! он есть), затем комментарии, вложения и связи в фоновом потоке. Пока они
+//! едут, панель уже показывает описание и принимает следующие клики.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ft_api::{
-    Credentials, IssuePatch, IssueQuery, NewIssue, Token, TrackerClient, TrackerWriter,
-    UreqTransport, WriteAccess,
+    Credentials, DirectoryClient, DirectoryOrganization, IssuePatch, IssueQuery, NewIssue, Token,
+    TrackerClient, TrackerWriter, UreqTransport, WriteAccess,
 };
 use ft_core::{Attachment, Board, Comment, Issue, IssueKey, Link};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
 
 use crate::config::SavedOrganization;
-use crate::issue_cache::{CachedIssue, IssueCache};
+use crate::issue_cache::IssueCache;
 
 /// Сколько результатов поиска запрашиваем: больше всё равно не покажем.
 const SEARCH_PAGE_SIZE: u32 = 50;
@@ -47,7 +53,7 @@ fn board_query(board_id: u64) -> String {
 }
 
 /// Поля результата поиска: описание нужно для расстановки по важности.
-const SEARCH_FIELDS: [&str; 12] = [
+const SEARCH_FIELDS: [&str; 13] = [
     "key",
     "summary",
     "description",
@@ -55,6 +61,7 @@ const SEARCH_FIELDS: [&str; 12] = [
     "statusType",
     "statusStartTime",
     "assignee",
+    "parent",
     "priority",
     "type",
     "queue",
@@ -69,13 +76,14 @@ const SEARCH_FIELDS: [&str; 12] = [
 /// `createdAt` и `updatedAt` нужны сортировке: без них даты у всех задач
 /// пустые, сравнение считает их равными и сортировка по дате молча не меняет
 /// порядок карточек.
-const BOARD_FIELDS: [&str; 13] = [
+const BOARD_FIELDS: [&str; 14] = [
     "key",
     "summary",
     "status",
     "statusType",
     "statusStartTime",
     "assignee",
+    "parent",
     "priority",
     "type",
     "queue",
@@ -92,8 +100,11 @@ const PAGE_SIZE: u32 = 100;
 const CACHE_CAPACITY: usize = 64;
 
 /// Сколько задач предзагружаем заранее и по сколько одновременно.
+///
+/// Параллельность ниже, чем у пользовательских запросов: предзагрузка не
+/// должна занимать все слоты лимитера.
 const PREFETCH_LIMIT: usize = 24;
-const PREFETCH_CONCURRENCY: usize = 3;
+const PREFETCH_CONCURRENCY: usize = 2;
 
 /// Сколько страниц доски грузим автоматически: 10 × 100 = 1000 задач.
 ///
@@ -106,10 +117,28 @@ const BOARD_PAGES_LIMIT: u32 = 10;
 /// ручного нажатия «Показать».
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Сколько потоков качают картинки одновременно.
+///
+/// Картинки идут с S3, лимит API на них не распространяется, поэтому их
+/// можно качать параллельно и не задерживать открытие задачи.
+const IMAGE_WORKERS: usize = 3;
+
+/// Сколько задач одновременно догружаем комментарии и вложения.
+///
+/// Один поток: внутри задачи три запроса и так идут параллельно, а второй
+/// поток только конкурировал бы за лимитер с пользовательскими запросами.
+const EXTRAS_WORKERS: usize = 1;
+
+/// Как часто фоновый поток просыпается, чтобы проверить флаг завершения.
+const BACKGROUND_TICK: Duration = Duration::from_secs(1);
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     /// Переключить организацию: пересоздать клиент и кеш картинок.
     SwitchOrganization(SavedOrganization),
+    /// Спросить у Directory API, в каких организациях Яндекс 360 состоит
+    /// пользователь. От выбранной организации не зависит.
+    LoadOrganizations,
     LoadBoards,
     LoadBoard {
         board_id: u64,
@@ -120,9 +149,12 @@ pub enum Command {
     SearchBoard {
         board_id: u64,
         text: String,
+        /// Номер запроса: ответ на устаревший поиск модель отбрасывает.
+        request_id: u64,
     },
     /// Догрузить следующую страницу задач доски.
     LoadMore {
+        board_id: u64,
         page: u32,
     },
     /// Удалить связь задачи.
@@ -224,12 +256,23 @@ pub enum Command {
         key: String,
         url: String,
     },
+    /// Остановить фоновые потоки при закрытии окна.
+    ///
+    /// Команда служебная: модель её не отправляет.
+    Shutdown,
 }
 
 #[derive(Debug)]
 pub enum Event {
     /// Кто мы: нужно для подписи в шапке.
     Myself(Box<ft_core::User>),
+    /// Аватарка текущего пользователя из Яндекс ID.
+    MyAvatar(Option<String>),
+    /// Организации Яндекс 360, в которых состоит пользователь.
+    Organizations(Vec<DirectoryOrganization>),
+    /// Список организаций не пришёл: чаще всего у приложения нет доступа
+    /// `directory:read_organization`.
+    OrganizationsError(String),
     Boards(Vec<Board>),
     Board {
         board: Board,
@@ -271,14 +314,16 @@ pub enum Event {
         name: String,
         path: std::path::PathBuf,
     },
-    /// Результаты поиска по доске.
+    /// Результаты поиска по доске. `request_id` отсекает устаревшие ответы.
     BoardSearch {
         board_id: u64,
+        request_id: u64,
         issues: Vec<Issue>,
     },
     /// Догруженная страница задач.
     BoardPage {
         board_id: u64,
+        page: u32,
         issues: Vec<Issue>,
         has_more: bool,
     },
@@ -289,6 +334,7 @@ pub enum Event {
     },
     /// Доска обновилась сама: меняются только задачи, колонки остаются.
     BoardRefreshed {
+        board_id: u64,
         issues: Vec<Issue>,
     },
     /// Задача открыта. `cached` — данные из памяти, свежие ещё едут.
@@ -336,6 +382,7 @@ pub enum Event {
 pub struct Worker {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -348,16 +395,55 @@ impl Worker {
     pub fn spawn(token: Token, cache_dir: PathBuf, ctx: egui::Context) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let (background_tx, background_rx) = mpsc::channel();
+        let (image_tx, image_rx) = mpsc::channel();
+        let (extras_tx, extras_rx) = mpsc::channel();
 
-        // Копия отправителя нужна потоку, чтобы планировать отложенные дела:
-        // сверку доски после создания задачи.
-        let self_tx = command_tx.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runtime = Arc::new(Runtime::new(
+            token,
+            cache_dir,
+            event_tx,
+            ctx.clone(),
+            Arc::clone(&shutdown),
+            command_tx.clone(),
+            extras_tx,
+        ));
 
-        std::thread::spawn(move || run(command_rx, self_tx, event_tx, token, cache_dir, ctx));
+        // Пользовательские команды: диспетчер только раскладывает их, поэтому
+        // фоновая работа не задерживает клик.
+        let background_sender = background_tx.clone();
+        let dispatcher_runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            run_dispatcher(command_rx, background_tx, image_tx, dispatcher_runtime);
+        });
+
+        // Фоновая работа: предзагрузка, догрузка страниц, обновление доски.
+        let background_runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            run_background(background_rx, background_sender, background_runtime);
+        });
+
+        // Картинки: качаются параллельно и не занимают очередь команд.
+        let image_receiver = Arc::new(Mutex::new(image_rx));
+        for _ in 0..IMAGE_WORKERS {
+            let receiver = Arc::clone(&image_receiver);
+            let worker_runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || run_image_worker(receiver, worker_runtime));
+        }
+
+        // Комментарии, вложения и связи открытой задачи.
+        let extras_receiver = Arc::new(Mutex::new(extras_rx));
+        for _ in 0..EXTRAS_WORKERS {
+            let receiver = Arc::clone(&extras_receiver);
+            let worker_runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || run_extras_worker(receiver, worker_runtime));
+        }
 
         Self {
             commands: command_tx,
             events: event_rx,
+            shutdown,
         }
     }
 
@@ -372,6 +458,15 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Диспетчер ждёт команду, поэтому будим его явно: одно только
+        // закрытие канала не сработает — отправитель есть и в Runtime.
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Shutdown);
+    }
+}
+
 use eframe::egui;
 
 /// Скачивание картинок через клиент Трекера.
@@ -382,686 +477,13 @@ struct TrackerFetcher {
 
 impl ImageFetcher for TrackerFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        self.client
-            .download(url)
-            .map_err(|error| FetchError::new(url, error.to_string()))
-    }
-}
-
-fn run(
-    commands: Receiver<Command>,
-    self_tx: Sender<Command>,
-    events: Sender<Event>,
-    token: Token,
-    cache_dir: PathBuf,
-    ctx: egui::Context,
-) {
-    let mut client: Option<Arc<TrackerClient<UreqTransport>>> = None;
-    let mut cache: Option<ImageCache<TrackerFetcher>> = None;
-
-    // Кеш задач переживает смену доски, но не смену организации: ключи задач
-    // уникальны только внутри организации.
-    let mut issues = IssueCache::new(CACHE_CAPACITY);
-
-    // Последняя показанная доска: по ней идёт догрузка и фоновое обновление.
-    let mut last_board: Option<BoardSpec> = None;
-
-    loop {
-        let command = match commands.recv_timeout(REFRESH_INTERVAL) {
-            Ok(command) => command,
-            Err(RecvTimeoutError::Timeout) => {
-                if let (Some(client), Some(board)) = (&client, &last_board) {
-                    refresh_board(client, board, &events, &ctx);
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+        // Аватарки Яндекс ID публичные: токен Трекера на чужой хост не шлём.
+        let result = if url.starts_with("https://avatars.yandex.net/") {
+            self.client.download_public(url)
+        } else {
+            self.client.download(url)
         };
-
-        match command {
-            Command::SwitchOrganization(organization) => {
-                let credentials = Credentials::new(token.clone(), organization.organization());
-                let new_client = Arc::new(TrackerClient::new(UreqTransport::new(), credentials));
-                let fetcher = TrackerFetcher {
-                    client: Arc::clone(&new_client),
-                };
-                cache = Some(ImageCache::new(
-                    fetcher,
-                    cache_dir.clone(),
-                    CacheConfig::default(),
-                ));
-                client = Some(new_client);
-                issues.clear();
-            }
-
-            Command::LoadBoards => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                // Список досок и сведения о себе независимы — запрашиваем
-                // одновременно, чтобы первый экран появлялся быстрее.
-                let (boards, myself) = std::thread::scope(|scope| {
-                    let boards = scope.spawn(|| client.boards());
-                    let myself = scope.spawn(|| client.myself());
-                    (boards.join().ok(), myself.join().ok())
-                });
-
-                if let Some(Ok(user)) = myself {
-                    emit(&events, &ctx, Event::Myself(Box::new(user)));
-                }
-
-                match boards {
-                    Some(Ok(boards)) => emit(&events, &ctx, Event::Boards(boards)),
-                    Some(Err(error)) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                    None => emit(
-                        &events,
-                        &ctx,
-                        Event::Failed("запрос досок прерван".to_owned()),
-                    ),
-                }
-            }
-
-            Command::LoadBoard { board_id, name } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                last_board = Some(BoardSpec { id: board_id });
-
-                let search = IssueQuery::new(board_query(board_id))
-                    .per_page(PAGE_SIZE)
-                    .fields(BOARD_FIELDS)
-                    .expand(["sfDecoration"]);
-
-                // Колонки и задачи друг от друга не зависят — грузим разом.
-                let (columns, found) = std::thread::scope(|scope| {
-                    let columns = scope.spawn(|| client.board_columns(board_id));
-                    let found = scope.spawn(|| client.search(&search));
-                    (columns.join().ok(), found.join().ok())
-                });
-
-                match (columns, found) {
-                    (Some(Ok(columns)), Some(Ok(issues))) => {
-                        let board = Board {
-                            id: board_id,
-                            name,
-                            columns,
-                            use_ranking: false,
-                        };
-                        // Запрос можно написать как угодно, но доска не должна
-                        // показывать задачи, которых на ней нет.
-                        let issues = board.keep_members(issues);
-                        // Полная страница означает, что дальше может быть ещё.
-                        let has_more = issues.len() as u32 == PAGE_SIZE;
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::Board {
-                                board,
-                                issues,
-                                has_more,
-                            },
-                        );
-
-                        // Остальные страницы догружаем сразу: веб-клиент
-                        // показывает доску целиком, без кнопок.
-                        if has_more {
-                            load_remaining_pages(
-                                Arc::clone(client),
-                                events.clone(),
-                                ctx.clone(),
-                                BoardSpec { id: board_id },
-                                2,
-                            );
-                        }
-                    }
-                    (Some(Err(error)), _) | (_, Some(Err(error))) => {
-                        emit(&events, &ctx, Event::Failed(describe(&error)));
-                    }
-                    _ => emit(
-                        &events,
-                        &ctx,
-                        Event::Failed("запрос доски прерван".to_owned()),
-                    ),
-                }
-            }
-
-            Command::LoadIssue { key } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                // Сначала то, что уже известно: текст важнее свежести на доли
-                // секунды.
-                if let Some(cached) = issues.get(&key) {
-                    emit(
-                        &events,
-                        &ctx,
-                        Event::IssueOpened {
-                            issue: Box::new(cached.issue.clone()),
-                            cached: true,
-                        },
-                    );
-                    if let Some((comments, attachments)) = &cached.extras {
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::IssueExtras {
-                                key: key.clone(),
-                                comments: comments.clone(),
-                                attachments: attachments.clone(),
-                                cached: true,
-                            },
-                        );
-                    }
-                }
-
-                // Затем проверяем, не изменил ли кто-то задачу.
-                let issue = match client.issue(&key) {
-                    Ok(issue) => issue,
-                    Err(error) => {
-                        emit(&events, &ctx, Event::Failed(describe(&error)));
-                        continue;
-                    }
-                };
-                emit(
-                    &events,
-                    &ctx,
-                    Event::IssueOpened {
-                        issue: Box::new(issue.clone()),
-                        cached: false,
-                    },
-                );
-
-                // Комментарии, вложения и связи независимы: грузим одновременно.
-                let (comments, attachments, links) = std::thread::scope(|scope| {
-                    let comments = scope.spawn(|| client.comments(&key));
-                    let attachments = scope.spawn(|| client.attachments(&key));
-                    let links = scope.spawn(|| client.links(&key));
-                    (
-                        comments.join().unwrap_or_else(|_| Ok(Vec::new())),
-                        attachments.join().unwrap_or_else(|_| Ok(Vec::new())),
-                        links.join().unwrap_or_else(|_| Ok(Vec::new())),
-                    )
-                });
-                let comments = comments.unwrap_or_default();
-                let attachments = attachments.unwrap_or_default();
-
-                issues.put(
-                    key.clone(),
-                    CachedIssue::full(issue, comments.clone(), attachments.clone()),
-                );
-                emit(
-                    &events,
-                    &ctx,
-                    Event::Links {
-                        key: key.clone(),
-                        links: links.unwrap_or_default(),
-                    },
-                );
-                emit(
-                    &events,
-                    &ctx,
-                    Event::IssueExtras {
-                        key,
-                        comments,
-                        attachments,
-                        cached: false,
-                    },
-                );
-            }
-
-            Command::Prefetch { keys } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                // Кеш заполнен — предзагрузка только вытеснила бы нужное.
-                if issues.len() >= CACHE_CAPACITY {
-                    continue;
-                }
-
-                let pending: Vec<IssueKey> = keys
-                    .into_iter()
-                    .filter(|key| !issues.contains(key))
-                    .take(PREFETCH_LIMIT)
-                    .collect();
-
-                for chunk in pending.chunks(PREFETCH_CONCURRENCY) {
-                    let fetched: Vec<(IssueKey, Option<Issue>)> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = chunk
-                            .iter()
-                            .map(|key| (key.clone(), scope.spawn(|| client.issue(key).ok())))
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|(key, handle)| (key, handle.join().unwrap_or(None)))
-                            .collect()
-                    });
-
-                    for (key, issue) in fetched {
-                        if let Some(issue) = issue {
-                            issues.put(key, CachedIssue::text_only(issue));
-                        }
-                    }
-                }
-            }
-
-            Command::SetSummary { key, summary } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.update_issue(&key, &IssuePatch::new().summary(summary)) {
-                    Ok(issue) => {
-                        // Кеш приводим к новому состоянию, чтобы следующий
-                        // клик не показал старый заголовок.
-                        remember_issue(&mut issues, &issue);
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::IssueOpened {
-                                issue: Box::new(issue),
-                                cached: false,
-                            },
-                        );
-                    }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::SetDescription { key, description } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.update_issue(&key, &IssuePatch::new().description(description)) {
-                    Ok(issue) => {
-                        remember_issue(&mut issues, &issue);
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::IssueOpened {
-                                issue: Box::new(issue),
-                                cached: false,
-                            },
-                        );
-                    }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::CreateIssue { draft } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-
-                match writer.create_issue(&draft) {
-                    Ok(issue) => {
-                        remember_issue(&mut issues, &issue);
-                        schedule_reconcile(&self_tx, last_board.as_ref());
-                        emit(&events, &ctx, Event::IssueCreated(Some(Box::new(issue))));
-                    }
-                    // Запрос прошёл, а ответ разобрать не вышло: задача уже
-                    // создана, поэтому доску всё равно нужно перечитать.
-                    Err(ft_api::ApiError::Decode { .. }) => {
-                        schedule_reconcile(&self_tx, last_board.as_ref());
-                        emit(&events, &ctx, Event::IssueCreated(None));
-                    }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::ReconcileBoard { board_id } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-                // Доска могла смениться, пока ждали: тогда сверять нечего.
-                let Some(spec) = last_board.as_ref().filter(|spec| spec.id == board_id) else {
-                    continue;
-                };
-                refresh_board(client, spec, &events, &ctx);
-            }
-
-            Command::SearchBoard { board_id, text } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let quoted = text.replace('"', "");
-                let query = format!(
-                    "Boards: {board_id} AND (Summary: \"{quoted}\" \
-                     OR Description: \"{quoted}\" OR Comment: \"{quoted}\" \
-                     OR Assignee: \"{quoted}\")"
-                );
-
-                let search = IssueQuery::new(query)
-                    .per_page(SEARCH_PAGE_SIZE)
-                    .fields(SEARCH_FIELDS)
-                    .expand(["sfDecoration"]);
-
-                match client.search(&search) {
-                    // Описание нужно, чтобы понять, где нашлось совпадение,
-                    // и расставить результаты по важности.
-                    Ok(issues) => emit(&events, &ctx, Event::BoardSearch { board_id, issues }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::LoadMore { page } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-                let Some(spec) = last_board.clone() else {
-                    continue;
-                };
-
-                load_remaining_pages(Arc::clone(client), events.clone(), ctx.clone(), spec, page);
-            }
-
-            Command::RemoveLink { key, link_id } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.remove_link(&key, &link_id) {
-                    Ok(()) => match client.links(&key) {
-                        Ok(links) => emit(&events, &ctx, Event::Links { key, links }),
-                        Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                    },
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::PatchIssue { key, patch } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.update_issue(&key, &patch) {
-                    Ok(issue) => {
-                        remember_issue(&mut issues, &issue);
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::IssueOpened {
-                                issue: Box::new(issue),
-                                cached: false,
-                            },
-                        );
-                    }
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::LoadDictionaries => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                // Три независимых справочника — запрашиваем одновременно.
-                let (users, priorities, issue_types) = std::thread::scope(|scope| {
-                    let users = scope.spawn(|| client.users());
-                    let priorities = scope.spawn(|| client.priorities());
-                    let types = scope.spawn(|| client.issue_types());
-                    (
-                        users.join().ok().and_then(Result::ok),
-                        priorities.join().ok().and_then(Result::ok),
-                        types.join().ok().and_then(Result::ok),
-                    )
-                });
-
-                emit(
-                    &events,
-                    &ctx,
-                    Event::Dictionaries {
-                        users: users.unwrap_or_default(),
-                        priorities: priorities.unwrap_or_default(),
-                        issue_types: issue_types.unwrap_or_default(),
-                    },
-                );
-            }
-
-            Command::AddComment { key, text } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.add_comment(&key, &text) {
-                    Ok(comment) => emit(&events, &ctx, Event::CommentAdded { key, comment }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::EditComment {
-                key,
-                comment_id,
-                text,
-            } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.update_comment(&key, &comment_id, &text) {
-                    Ok(comment) => emit(&events, &ctx, Event::CommentUpdated { key, comment }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::AddLink {
-                key,
-                relationship,
-                target,
-            } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.add_link(&key, &relationship, &target) {
-                    Ok(link) => emit(&events, &ctx, Event::LinkAdded { key, link }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::ChangeLinkType {
-                key,
-                link_id,
-                target,
-                relationship,
-            } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                if let Err(error) = writer.remove_link(&key, &link_id) {
-                    emit(&events, &ctx, Event::Failed(describe(&error)));
-                    continue;
-                }
-
-                match writer.add_link(&key, &relationship, &target) {
-                    Ok(link) => emit(
-                        &events,
-                        &ctx,
-                        Event::LinkReplaced {
-                            key,
-                            old_id: link_id,
-                            link,
-                        },
-                    ),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::CreateLinkedIssue {
-                key,
-                queue,
-                summary,
-                relationship,
-            } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                let draft = NewIssue::new(queue, summary);
-
-                let created = match writer.create_issue(&draft) {
-                    Ok(issue) => issue,
-                    Err(error) => {
-                        emit(&events, &ctx, Event::Failed(describe(&error)));
-                        continue;
-                    }
-                };
-
-                remember_issue(&mut issues, &created);
-
-                match writer.add_link(&key, &relationship, created.key.as_str()) {
-                    Ok(link) => emit(&events, &ctx, Event::LinkAdded { key, link }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-
-                schedule_reconcile(&self_tx, last_board.as_ref());
-            }
-
-            Command::SearchIssues { text } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let quoted = text.replace('"', "");
-                let query = format!("Summary: \"{quoted}\" OR Key: \"{quoted}\"");
-                let search = IssueQuery::new(query)
-                    .per_page(LINK_SEARCH_PAGE_SIZE)
-                    .fields(SEARCH_FIELDS);
-
-                match client.search(&search) {
-                    Ok(issues) => emit(&events, &ctx, Event::IssueSearch { issues }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::RemoveAttachment { key, attachment_id } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match writer.remove_attachment(&key, &attachment_id) {
-                    Ok(()) => emit(
-                        &events,
-                        &ctx,
-                        Event::AttachmentRemoved { key, attachment_id },
-                    ),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::DownloadAttachment { name, url, path } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                match client.download(&url).and_then(|bytes| {
-                    std::fs::write(&path, bytes).map_err(|error| ft_api::ApiError::Rejected {
-                        status: 0,
-                        message: format!("не удалось записать файл: {error}"),
-                    })
-                }) {
-                    Ok(()) => emit(&events, &ctx, Event::AttachmentSaved { name, path }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::CheckWatch { since } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let query =
-                    format!("(Assignee: me() OR Followers: me()) AND Updated: >\"{since}\"");
-                let search = IssueQuery::new(query)
-                    .per_page(WATCH_PAGE_SIZE)
-                    .fields(WATCH_FIELDS);
-
-                match client.search(&search) {
-                    Ok(issues) => emit(&events, &ctx, Event::WatchUpdate { issues }),
-                    Err(error) => emit(&events, &ctx, Event::Failed(describe(&error))),
-                }
-            }
-
-            Command::MoveIssue { key, to_status } => {
-                let Some(client) = &client else {
-                    continue;
-                };
-
-                let transitions = match client.transitions(&key) {
-                    Ok(transitions) => transitions,
-                    Err(error) => {
-                        emit(
-                            &events,
-                            &ctx,
-                            Event::MoveFailed {
-                                key,
-                                message: describe(&error),
-                            },
-                        );
-                        continue;
-                    }
-                };
-
-                let Some(transition) = transitions
-                    .iter()
-                    .find(|transition| transition.to_status_key == to_status)
-                else {
-                    emit(
-                        &events,
-                        &ctx,
-                        Event::MoveFailed {
-                            key,
-                            message: format!("в этот статус перевести нельзя ({to_status})"),
-                        },
-                    );
-                    continue;
-                };
-
-                let writer = TrackerWriter::new(client, WriteAccess::allow());
-                match execute_transition(&writer, &key, &transition.id) {
-                    Ok(()) => emit(&events, &ctx, Event::IssueMoved { key }),
-                    Err(error) => emit(
-                        &events,
-                        &ctx,
-                        Event::MoveFailed {
-                            key,
-                            message: describe(&error),
-                        },
-                    ),
-                }
-            }
-
-            Command::LoadImage { key, url } => {
-                let Some(cache) = &cache else {
-                    continue;
-                };
-                match cache.load_keyed(&key, &url) {
-                    Ok(image) => emit(&events, &ctx, Event::Cover { key, image }),
-                    Err(error) => {
-                        // Картинка — украшение: без неё карточка показывается.
-                        eprintln!("обложка {key}: {error}");
-                    }
-                }
-            }
-        }
+        result.map_err(|error| FetchError::new(url, error.to_string()))
     }
 }
 
@@ -1071,12 +493,1223 @@ struct BoardSpec {
     id: u64,
 }
 
-/// Через сколько после создания задачи сверить доску с сервером.
+/// Текущая сессия: организация, клиент, кеши и выбранная доска.
 ///
-/// Новая задача появляется в выборке доски не мгновенно: индекс обновляется
-/// пару секунд (замерено ~3 с). Сверка идёт с запасом; если сервер всё ещё не
-/// показал задачу, приложение оставит её на доске до следующего раза.
-const RECONCILE_DELAY: Duration = Duration::from_secs(5);
+/// Смена организации заменяет сессию целиком и увеличивает `epoch`; старые
+/// фоновые задачи видят чужой номер и не трогают новые данные.
+struct Session {
+    epoch: u64,
+    client: Option<Arc<TrackerClient<UreqTransport>>>,
+    images: Option<Arc<ImageCache<TrackerFetcher>>>,
+    issues: Arc<Mutex<IssueCache>>,
+    board: Option<BoardSpec>,
+}
+
+/// Снимок сессии для одного обработчика: клиент и кеши не меняются, пока
+/// задача работает; смену организации ловит проверка `epoch`.
+#[derive(Clone)]
+struct Snapshot {
+    epoch: u64,
+    client: Arc<TrackerClient<UreqTransport>>,
+    images: Arc<ImageCache<TrackerFetcher>>,
+    issues: Arc<Mutex<IssueCache>>,
+    board: Option<BoardSpec>,
+}
+
+struct Runtime {
+    session: Mutex<Session>,
+    events: Sender<Event>,
+    ctx: egui::Context,
+    token: Token,
+    cache_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    /// Отправитель команд: нужен, чтобы запланировать сверку доски после
+    /// создания задачи.
+    commands: Sender<Command>,
+    /// Очередь комментариев и вложений открытой задачи.
+    extras: Sender<ExtrasJob>,
+    /// Какие задачи уже стоят в очереди на комментарии: повторно не просим.
+    pending_extras: Mutex<HashSet<(u64, IssueKey)>>,
+    /// Счётчик записей: фоновое обновление, начатое до записи, устарело.
+    mutations: AtomicU64,
+}
+
+impl Runtime {
+    fn new(
+        token: Token,
+        cache_dir: PathBuf,
+        events: Sender<Event>,
+        ctx: egui::Context,
+        shutdown: Arc<AtomicBool>,
+        commands: Sender<Command>,
+        extras: Sender<ExtrasJob>,
+    ) -> Self {
+        Self {
+            session: Mutex::new(Session {
+                epoch: 0,
+                client: None,
+                images: None,
+                issues: Arc::new(Mutex::new(IssueCache::new(CACHE_CAPACITY))),
+                board: None,
+            }),
+            events,
+            ctx,
+            token,
+            cache_dir,
+            shutdown,
+            commands,
+            extras,
+            pending_extras: Mutex::new(HashSet::new()),
+            mutations: AtomicU64::new(0),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.lock_session().epoch
+    }
+
+    fn is_current(&self, epoch: u64) -> bool {
+        self.lock_session().epoch == epoch
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    fn mutations(&self) -> u64 {
+        self.mutations.load(Ordering::Relaxed)
+    }
+
+    fn note_mutation(&self) {
+        self.mutations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn lock_session(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        let session = self.lock_session();
+        Some(Snapshot {
+            epoch: session.epoch,
+            client: session.client.clone()?,
+            images: session.images.clone()?,
+            issues: Arc::clone(&session.issues),
+            board: session.board.clone(),
+        })
+    }
+
+    fn board_id(&self) -> Option<u64> {
+        self.lock_session().board.as_ref().map(|board| board.id)
+    }
+
+    fn set_board(&self, board: BoardSpec) {
+        self.lock_session().board = Some(board);
+    }
+
+    fn switch_organization(&self, organization: SavedOrganization) {
+        let credentials = Credentials::new(self.token.clone(), organization.organization());
+        let client = Arc::new(TrackerClient::new(UreqTransport::new(), credentials));
+        let fetcher = TrackerFetcher {
+            client: Arc::clone(&client),
+        };
+        let images = Arc::new(ImageCache::new(
+            fetcher,
+            self.cache_dir.clone(),
+            CacheConfig::default(),
+        ));
+
+        let mut session = self.lock_session();
+        session.epoch = session.epoch.wrapping_add(1);
+        session.client = Some(client);
+        session.images = Some(images);
+        session.issues = Arc::new(Mutex::new(IssueCache::new(CACHE_CAPACITY)));
+        session.board = None;
+        drop(session);
+
+        // Очередь старой сессии больше не нужна: ответы всё равно отбросятся
+        // проверкой epoch, а места они занимают.
+        self.pending_extras
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Ставит задачу в очередь на комментарии и вложения.
+    ///
+    /// Повторный клик по той же задаче не создаёт вторую загрузку.
+    fn enqueue_extras(&self, epoch: u64, key: IssueKey) {
+        let mut pending = self
+            .pending_extras
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !pending.insert((epoch, key.clone())) {
+            return;
+        }
+        drop(pending);
+
+        let _ = self.extras.send(ExtrasJob { epoch, key });
+    }
+
+    fn remove_pending_extras(&self, epoch: u64, key: &IssueKey) {
+        self.pending_extras
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(epoch, key.clone()));
+    }
+}
+
+/// Кладёт событие в очередь интерфейса, только если сессия ещё та же.
+///
+/// Проверка идёт под замком сессии, поэтому событие из старой организации
+/// не может проскочить уже после переключения.
+fn emit(runtime: &Runtime, epoch: u64, event: Event) {
+    let session = runtime.lock_session();
+    if session.epoch != epoch {
+        return;
+    }
+
+    if runtime.events.send(event).is_ok() {
+        drop(session);
+        runtime.ctx.request_repaint();
+    }
+}
+
+/// Спрашивает Directory API об организациях Яндекс 360.
+///
+/// Отдельный поток: ответ не нужен в этом же кадре, а диспетчер
+/// пользовательских команд не должен его ждать.
+fn request_organizations(runtime: &Arc<Runtime>) {
+    let runtime = Arc::clone(runtime);
+    std::thread::spawn(move || {
+        let client = DirectoryClient::new(UreqTransport::new(), runtime.token.clone());
+        let event = match client.organizations() {
+            Ok(organizations) => Event::Organizations(organizations),
+            Err(error) => Event::OrganizationsError(describe(&error)),
+        };
+
+        // Список не зависит от выбранной организации, поэтому номер сессии
+        // не проверяем: событие не может «опоздать» к другой организации.
+        if runtime.events.send(event).is_ok() {
+            runtime.ctx.request_repaint();
+        }
+    });
+}
+
+#[derive(Clone)]
+struct ImageJob {
+    epoch: u64,
+    key: String,
+    url: String,
+    cache: Arc<ImageCache<TrackerFetcher>>,
+}
+
+#[derive(Clone)]
+struct ExtrasJob {
+    epoch: u64,
+    key: IssueKey,
+}
+
+enum Job {
+    Command(Command),
+    /// Догрузить страницы доски начиная с указанной.
+    LoadPages {
+        board_id: u64,
+        from: u32,
+    },
+}
+
+struct BackgroundJob {
+    epoch: u64,
+    job: Job,
+}
+
+/// Команды, которым не нужно занимать диспетчер пользовательских запросов.
+fn is_background(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Prefetch { .. }
+            | Command::LoadBoards
+            | Command::LoadDictionaries
+            | Command::CheckWatch { .. }
+            | Command::ReconcileBoard { .. }
+            | Command::LoadMore { .. }
+            | Command::DownloadAttachment { .. }
+    )
+}
+
+/// Команды, меняющие данные Трекера.
+///
+/// Фоновое обновление, начатое до записи, может вернуть старое состояние и
+/// затереть только что сохранённое. Поэтому запись увеличивает счётчик, и
+/// такое обновление отбрасывается.
+fn is_write(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SetSummary { .. }
+            | Command::SetDescription { .. }
+            | Command::CreateIssue { .. }
+            | Command::PatchIssue { .. }
+            | Command::AddComment { .. }
+            | Command::EditComment { .. }
+            | Command::AddLink { .. }
+            | Command::ChangeLinkType { .. }
+            | Command::CreateLinkedIssue { .. }
+            | Command::RemoveLink { .. }
+            | Command::RemoveAttachment { .. }
+            | Command::MoveIssue { .. }
+    )
+}
+
+fn run_dispatcher(
+    commands: Receiver<Command>,
+    background: Sender<BackgroundJob>,
+    images: Sender<ImageJob>,
+    runtime: Arc<Runtime>,
+) {
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Shutdown => break,
+            Command::SwitchOrganization(organization) => {
+                runtime.switch_organization(organization);
+            }
+            Command::LoadOrganizations => request_organizations(&runtime),
+            Command::LoadImage { key, url } => {
+                let Some(snapshot) = runtime.snapshot() else {
+                    continue;
+                };
+                let _ = images.send(ImageJob {
+                    epoch: snapshot.epoch,
+                    key,
+                    url,
+                    cache: snapshot.images,
+                });
+            }
+            other if is_background(&other) => {
+                let _ = background.send(BackgroundJob {
+                    epoch: runtime.epoch(),
+                    job: Job::Command(other),
+                });
+            }
+            other => execute(other, &runtime, &background),
+        }
+    }
+}
+
+fn run_background(
+    receiver: Receiver<BackgroundJob>,
+    background: Sender<BackgroundJob>,
+    runtime: Arc<Runtime>,
+) {
+    let mut last_refresh = Instant::now();
+
+    loop {
+        if runtime.is_shutdown() {
+            break;
+        }
+
+        // Обновление доски проверяем по времени, а не только по таймауту
+        // канала: иначе поток занятой предзагрузкой никогда до него не дойдёт.
+        if last_refresh.elapsed() >= REFRESH_INTERVAL {
+            if let Some(snapshot) = runtime.snapshot() {
+                if let Some(board) = &snapshot.board {
+                    refresh_board(&runtime, &snapshot, board.id);
+                }
+            }
+            last_refresh = Instant::now();
+        }
+
+        match receiver.recv_timeout(BACKGROUND_TICK) {
+            Ok(job) => {
+                if job.epoch != runtime.epoch() {
+                    continue;
+                }
+                match job.job {
+                    Job::Command(command) => execute(command, &runtime, &background),
+                    Job::LoadPages { board_id, from } => {
+                        load_pages(&runtime, job.epoch, board_id, from);
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn run_image_worker(receiver: Arc<Mutex<Receiver<ImageJob>>>, runtime: Arc<Runtime>) {
+    loop {
+        let job = {
+            let receiver = receiver.lock().unwrap_or_else(PoisonError::into_inner);
+            receiver.recv_timeout(BACKGROUND_TICK)
+        };
+
+        match job {
+            Ok(job) => {
+                if runtime.is_shutdown() {
+                    break;
+                }
+                if !runtime.is_current(job.epoch) {
+                    continue;
+                }
+
+                match job.cache.load_keyed(&job.key, &job.url) {
+                    Ok(image) => emit(
+                        &runtime,
+                        job.epoch,
+                        Event::Cover {
+                            key: job.key,
+                            image,
+                        },
+                    ),
+                    Err(error) => {
+                        // Картинка — украшение: без неё карточка показывается.
+                        eprintln!("обложка {}: {error}", job.key);
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if runtime.is_shutdown() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn run_extras_worker(receiver: Arc<Mutex<Receiver<ExtrasJob>>>, runtime: Arc<Runtime>) {
+    loop {
+        let job = {
+            let receiver = receiver.lock().unwrap_or_else(PoisonError::into_inner);
+            receiver.recv_timeout(BACKGROUND_TICK)
+        };
+
+        match job {
+            Ok(job) => {
+                if runtime.is_shutdown() {
+                    break;
+                }
+                if runtime.is_current(job.epoch) {
+                    load_extras(&runtime, job.epoch, &job.key);
+                }
+                runtime.remove_pending_extras(job.epoch, &job.key);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if runtime.is_shutdown() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Выполняет команду, у которой есть клиент и сессия.
+fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJob>) {
+    if is_write(&command) {
+        runtime.note_mutation();
+    }
+
+    let Some(snapshot) = runtime.snapshot() else {
+        return;
+    };
+    let client = &snapshot.client;
+
+    match command {
+        Command::Shutdown
+        | Command::SwitchOrganization(_)
+        | Command::LoadOrganizations
+        | Command::LoadImage { .. } => {}
+
+        Command::LoadBoards => {
+            // Список досок и сведения о себе независимы — запрашиваем
+            // одновременно, чтобы первый экран появлялся быстрее.
+            let (boards, myself) = std::thread::scope(|scope| {
+                let boards = scope.spawn(|| client.boards());
+                let myself = scope.spawn(|| client.myself());
+                (boards.join().ok(), myself.join().ok())
+            });
+
+            let has_myself = matches!(myself, Some(Ok(_)));
+            if let Some(Ok(user)) = myself {
+                emit(runtime, snapshot.epoch, Event::Myself(Box::new(user)));
+            }
+
+            match boards {
+                Some(Ok(boards)) => emit(runtime, snapshot.epoch, Event::Boards(boards)),
+                Some(Err(error)) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                None => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::Failed("запрос досок прерван".to_owned()),
+                ),
+            }
+
+            // Аватарку просим уже после доски и пользователя: она не должна
+            // задерживать первый экран, а до её прихода видны инициалы.
+            if has_myself {
+                if let Ok(Some(url)) = client.my_avatar_url() {
+                    emit(runtime, snapshot.epoch, Event::MyAvatar(Some(url)));
+                }
+            }
+        }
+
+        Command::LoadBoard { board_id, name } => {
+            let search = IssueQuery::new(board_query(board_id))
+                .per_page(PAGE_SIZE)
+                .fields(BOARD_FIELDS)
+                .expand(["sfDecoration"]);
+
+            // Колонки и задачи друг от друга не зависят — грузим разом.
+            let (columns, found) = std::thread::scope(|scope| {
+                let columns = scope.spawn(|| client.board_columns(board_id));
+                let found = scope.spawn(|| client.search(&search));
+                (columns.join().ok(), found.join().ok())
+            });
+
+            match (columns, found) {
+                (Some(Ok(columns)), Some(Ok(found))) => {
+                    let board = Board {
+                        id: board_id,
+                        name,
+                        columns,
+                        use_ranking: false,
+                    };
+                    // Запрос можно написать как угодно, но доска не должна
+                    // показывать задачи, которых на ней нет.
+                    let raw_len = found.len() as u32;
+                    let issues = board.keep_members(found);
+                    // Полная страница означает, что дальше может быть ещё.
+                    // Считаем по ответу сервера, а не по числу своих задач:
+                    // чужие записи не должны обрывать догрузку.
+                    let has_more = raw_len == PAGE_SIZE;
+
+                    // Доску запоминаем только после успеха: иначе фоновое
+                    // обновление начнёт перечитывать её, пока идёт загрузка.
+                    runtime.set_board(BoardSpec { id: board_id });
+
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::Board {
+                            board,
+                            issues,
+                            has_more,
+                        },
+                    );
+
+                    // Остальные страницы догружаем сразу: веб-клиент
+                    // показывает доску целиком, без кнопок.
+                    if has_more {
+                        let _ = background.send(BackgroundJob {
+                            epoch: snapshot.epoch,
+                            job: Job::LoadPages { board_id, from: 2 },
+                        });
+                    }
+                }
+                (Some(Err(error)), _) | (_, Some(Err(error))) => {
+                    emit(runtime, snapshot.epoch, Event::Failed(describe(&error)));
+                }
+                _ => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::Failed("запрос доски прерван".to_owned()),
+                ),
+            }
+        }
+
+        Command::LoadIssue { key } => load_issue(runtime, &snapshot, key),
+
+        Command::Prefetch { keys } => prefetch(runtime, &snapshot, keys),
+
+        Command::SetSummary { key, summary } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.update_issue(&key, &IssuePatch::new().summary(summary)) {
+                Ok(issue) => {
+                    // Кеш приводим к новому состоянию, чтобы следующий
+                    // клик не показал старый заголовок.
+                    remember_issue(&snapshot.issues, &issue);
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::IssueOpened {
+                            issue: Box::new(issue),
+                            cached: false,
+                        },
+                    );
+                }
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::SetDescription { key, description } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.update_issue(&key, &IssuePatch::new().description(description)) {
+                Ok(issue) => {
+                    remember_issue(&snapshot.issues, &issue);
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::IssueOpened {
+                            issue: Box::new(issue),
+                            cached: false,
+                        },
+                    );
+                }
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::CreateIssue { draft } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+
+            match writer.create_issue(&draft) {
+                Ok(issue) => {
+                    remember_issue(&snapshot.issues, &issue);
+                    schedule_reconcile(&runtime.commands, runtime.board_id());
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::IssueCreated(Some(Box::new(issue))),
+                    );
+                }
+                // Запрос прошёл, а ответ разобрать не вышло: задача уже
+                // создана, поэтому доску всё равно нужно перечитать.
+                Err(ft_api::ApiError::Decode { .. }) => {
+                    schedule_reconcile(&runtime.commands, runtime.board_id());
+                    emit(runtime, snapshot.epoch, Event::IssueCreated(None));
+                }
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::ReconcileBoard { board_id } => {
+            // Доска могла смениться, пока ждали: тогда сверять нечего.
+            if runtime.board_id() != Some(board_id) {
+                return;
+            }
+            refresh_board(runtime, &snapshot, board_id);
+        }
+
+        Command::SearchBoard {
+            board_id,
+            text,
+            request_id,
+        } => {
+            if snapshot.board.as_ref().map(|board| board.id) != Some(board_id) {
+                return;
+            }
+
+            let quoted = text.replace('"', "");
+            let query = format!(
+                "Boards: {board_id} AND (Summary: \"{quoted}\" \
+                 OR Description: \"{quoted}\" OR Comment: \"{quoted}\" \
+                 OR Assignee: \"{quoted}\")"
+            );
+
+            let search = IssueQuery::new(query)
+                .per_page(SEARCH_PAGE_SIZE)
+                .fields(SEARCH_FIELDS)
+                .expand(["sfDecoration"]);
+
+            match client.search(&search) {
+                // Описание нужно, чтобы понять, где нашлось совпадение,
+                // и расставить результаты по важности.
+                Ok(issues) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::BoardSearch {
+                        board_id,
+                        request_id,
+                        issues,
+                    },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::LoadMore { board_id, page } => {
+            if snapshot.board.as_ref().map(|board| board.id) != Some(board_id)
+                || page > BOARD_PAGES_LIMIT
+            {
+                return;
+            }
+
+            let search = IssueQuery::new(board_query(board_id))
+                .per_page(PAGE_SIZE)
+                .page(page)
+                .fields(BOARD_FIELDS)
+                .expand(["sfDecoration"]);
+
+            match client.search(&search) {
+                Ok(found) => {
+                    let full_page = found.len() as u32 == PAGE_SIZE;
+                    let issues = found
+                        .into_iter()
+                        .filter(|issue| issue.is_on_board(board_id))
+                        .collect();
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::BoardPage {
+                            board_id,
+                            page,
+                            issues,
+                            has_more: full_page && page < BOARD_PAGES_LIMIT,
+                        },
+                    );
+                }
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::RemoveLink { key, link_id } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.remove_link(&key, &link_id) {
+                Ok(()) => match client.links(&key) {
+                    Ok(links) => emit(runtime, snapshot.epoch, Event::Links { key, links }),
+                    Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                },
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::PatchIssue { key, patch } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.update_issue(&key, &patch) {
+                Ok(issue) => {
+                    remember_issue(&snapshot.issues, &issue);
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::IssueOpened {
+                            issue: Box::new(issue),
+                            cached: false,
+                        },
+                    );
+                }
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::LoadDictionaries => {
+            // Три независимых справочника — запрашиваем одновременно.
+            let (users, priorities, issue_types) = std::thread::scope(|scope| {
+                let users = scope.spawn(|| client.users());
+                let priorities = scope.spawn(|| client.priorities());
+                let types = scope.spawn(|| client.issue_types());
+                (
+                    users.join().ok().and_then(Result::ok),
+                    priorities.join().ok().and_then(Result::ok),
+                    types.join().ok().and_then(Result::ok),
+                )
+            });
+
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::Dictionaries {
+                    users: users.unwrap_or_default(),
+                    priorities: priorities.unwrap_or_default(),
+                    issue_types: issue_types.unwrap_or_default(),
+                },
+            );
+        }
+
+        Command::AddComment { key, text } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.add_comment(&key, &text) {
+                Ok(comment) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::CommentAdded { key, comment },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::EditComment {
+            key,
+            comment_id,
+            text,
+        } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.update_comment(&key, &comment_id, &text) {
+                Ok(comment) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::CommentUpdated { key, comment },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::AddLink {
+            key,
+            relationship,
+            target,
+        } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.add_link(&key, &relationship, &target) {
+                Ok(link) => emit(runtime, snapshot.epoch, Event::LinkAdded { key, link }),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::ChangeLinkType {
+            key,
+            link_id,
+            target,
+            relationship,
+        } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            if let Err(error) = writer.remove_link(&key, &link_id) {
+                emit(runtime, snapshot.epoch, Event::Failed(describe(&error)));
+                return;
+            }
+
+            match writer.add_link(&key, &relationship, &target) {
+                Ok(link) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::LinkReplaced {
+                        key,
+                        old_id: link_id,
+                        link,
+                    },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::CreateLinkedIssue {
+            key,
+            queue,
+            summary,
+            relationship,
+        } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            let draft = NewIssue::new(queue, summary);
+
+            let created = match writer.create_issue(&draft) {
+                Ok(issue) => issue,
+                Err(error) => {
+                    emit(runtime, snapshot.epoch, Event::Failed(describe(&error)));
+                    return;
+                }
+            };
+
+            remember_issue(&snapshot.issues, &created);
+
+            match writer.add_link(&key, &relationship, created.key.as_str()) {
+                Ok(link) => emit(runtime, snapshot.epoch, Event::LinkAdded { key, link }),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+
+            schedule_reconcile(&runtime.commands, runtime.board_id());
+        }
+
+        Command::SearchIssues { text } => {
+            let quoted = text.replace('"', "");
+            let query = format!("Summary: \"{quoted}\" OR Key: \"{quoted}\"");
+            let search = IssueQuery::new(query)
+                .per_page(LINK_SEARCH_PAGE_SIZE)
+                .fields(SEARCH_FIELDS);
+
+            match client.search(&search) {
+                Ok(issues) => emit(runtime, snapshot.epoch, Event::IssueSearch { issues }),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::RemoveAttachment { key, attachment_id } => {
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match writer.remove_attachment(&key, &attachment_id) {
+                Ok(()) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::AttachmentRemoved { key, attachment_id },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::DownloadAttachment { name, url, path } => {
+            match client.download(&url).and_then(|bytes| {
+                std::fs::write(&path, bytes).map_err(|error| ft_api::ApiError::Rejected {
+                    status: 0,
+                    message: format!("не удалось записать файл: {error}"),
+                })
+            }) {
+                Ok(()) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::AttachmentSaved { name, path },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::CheckWatch { since } => {
+            let query = format!("(Assignee: me() OR Followers: me()) AND Updated: >\"{since}\"");
+            let search = IssueQuery::new(query)
+                .per_page(WATCH_PAGE_SIZE)
+                .fields(WATCH_FIELDS);
+
+            match client.search(&search) {
+                Ok(issues) => emit(runtime, snapshot.epoch, Event::WatchUpdate { issues }),
+                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+            }
+        }
+
+        Command::MoveIssue { key, to_status } => {
+            let transitions = match client.transitions(&key) {
+                Ok(transitions) => transitions,
+                Err(error) => {
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::MoveFailed {
+                            key,
+                            message: describe(&error),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let Some(transition) = transitions
+                .iter()
+                .find(|transition| transition.to_status_key == to_status)
+            else {
+                emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::MoveFailed {
+                        key,
+                        message: format!("в этот статус перевести нельзя ({to_status})"),
+                    },
+                );
+                return;
+            };
+
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            match execute_transition(&writer, &key, &transition.id) {
+                Ok(()) => emit(runtime, snapshot.epoch, Event::IssueMoved { key }),
+                Err(error) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::MoveFailed {
+                        key,
+                        message: describe(&error),
+                    },
+                ),
+            }
+        }
+    }
+}
+
+/// Открывает задачу: текст сразу, комментарии и вложения — отдельным потоком.
+fn load_issue(runtime: &Runtime, snapshot: &Snapshot, key: IssueKey) {
+    // Сначала то, что уже известно: текст важнее свежести на доли секунды.
+    let cached = {
+        let mut cache = snapshot
+            .issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.get(&key).cloned()
+    };
+
+    if let Some(cached) = &cached {
+        emit(
+            runtime,
+            snapshot.epoch,
+            Event::IssueOpened {
+                issue: Box::new(cached.issue.clone()),
+                cached: true,
+            },
+        );
+        if let Some((comments, attachments)) = &cached.extras {
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::IssueExtras {
+                    key: key.clone(),
+                    comments: comments.clone(),
+                    attachments: attachments.clone(),
+                    cached: true,
+                },
+            );
+        }
+    }
+
+    // Затем проверяем, не изменил ли кто-то задачу.
+    let issue = match snapshot.client.issue(&key) {
+        Ok(issue) => issue,
+        Err(error) => {
+            emit(runtime, snapshot.epoch, Event::Failed(describe(&error)));
+            return;
+        }
+    };
+
+    remember_issue(&snapshot.issues, &issue);
+    emit(
+        runtime,
+        snapshot.epoch,
+        Event::IssueOpened {
+            issue: Box::new(issue),
+            cached: false,
+        },
+    );
+
+    // Комментарии, вложения и связи — уже не в диспетчере: описание
+    // показывается сразу, а панель не блокирует следующие клики.
+    runtime.enqueue_extras(snapshot.epoch, key);
+}
+
+/// Комментарии, вложения и связи открытой задачи.
+///
+/// Ошибка загрузки не превращается в «пустые комментарии» в кеше: пустой
+/// список показали бы как «комментариев нет» и на следующем открытии.
+fn load_extras(runtime: &Runtime, epoch: u64, key: &IssueKey) {
+    let Some(snapshot) = runtime.snapshot() else {
+        return;
+    };
+    if snapshot.epoch != epoch {
+        return;
+    }
+
+    // Комментарии, вложения и связи независимы: грузим одновременно.
+    let (comments, attachments, links) = std::thread::scope(|scope| {
+        let comments = scope.spawn(|| snapshot.client.comments(key));
+        let attachments = scope.spawn(|| snapshot.client.attachments(key));
+        let links = scope.spawn(|| snapshot.client.links(key));
+        (comments.join(), attachments.join(), links.join())
+    });
+
+    if !runtime.is_current(epoch) {
+        return;
+    }
+
+    let comments = match comments {
+        Ok(Ok(comments)) => Some(comments),
+        Ok(Err(error)) => {
+            emit(runtime, epoch, Event::Failed(describe(&error)));
+            None
+        }
+        Err(_) => {
+            emit(
+                runtime,
+                epoch,
+                Event::Failed("загрузка комментариев прервана".to_owned()),
+            );
+            None
+        }
+    };
+
+    let attachments = match attachments {
+        Ok(Ok(attachments)) => Some(attachments),
+        Ok(Err(error)) => {
+            emit(runtime, epoch, Event::Failed(describe(&error)));
+            None
+        }
+        Err(_) => {
+            emit(
+                runtime,
+                epoch,
+                Event::Failed("загрузка вложений прервана".to_owned()),
+            );
+            None
+        }
+    };
+
+    // Если в кеше уже были комментарии, ошибка обновления не должна стереть
+    // их с экрана: пустой список показали бы как «комментариев нет».
+    let had_cached_extras = {
+        let mut cache = snapshot
+            .issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.get(key).is_some_and(|entry| entry.extras.is_some())
+    };
+
+    match (comments, attachments) {
+        (Some(comments), Some(attachments)) => {
+            {
+                let mut cache = snapshot
+                    .issues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.set_extras(key, comments.clone(), attachments.clone());
+            }
+            emit(
+                runtime,
+                epoch,
+                Event::IssueExtras {
+                    key: key.clone(),
+                    comments,
+                    attachments,
+                    cached: false,
+                },
+            );
+        }
+        _ if had_cached_extras => {}
+        _ => {
+            // Пустые списки не кешируем: при повторном открытии задача
+            // попробует загрузить их снова.
+            emit(
+                runtime,
+                epoch,
+                Event::IssueExtras {
+                    key: key.clone(),
+                    comments: Vec::new(),
+                    attachments: Vec::new(),
+                    cached: false,
+                },
+            );
+        }
+    }
+
+    match links {
+        Ok(Ok(links)) => emit(
+            runtime,
+            epoch,
+            Event::Links {
+                key: key.clone(),
+                links,
+            },
+        ),
+        Ok(Err(error)) => {
+            emit(runtime, epoch, Event::Failed(describe(&error)));
+            // Пустой список снимает «загружаю…»: ошибка уже в нижней строке.
+            emit(
+                runtime,
+                epoch,
+                Event::Links {
+                    key: key.clone(),
+                    links: Vec::new(),
+                },
+            );
+        }
+        Err(_) => {
+            emit(
+                runtime,
+                epoch,
+                Event::Failed("загрузка связей прервана".to_owned()),
+            );
+            emit(
+                runtime,
+                epoch,
+                Event::Links {
+                    key: key.clone(),
+                    links: Vec::new(),
+                },
+            );
+        }
+    }
+}
+
+/// Предзагрузка текстов: выполняется в фоне и не задерживает пользователя.
+fn prefetch(runtime: &Runtime, snapshot: &Snapshot, keys: Vec<IssueKey>) {
+    if issue_cache_len(&snapshot.issues) >= CACHE_CAPACITY {
+        return;
+    }
+
+    let pending: Vec<IssueKey> = {
+        let cache = snapshot
+            .issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        keys.into_iter()
+            .filter(|key| !cache.contains(key))
+            .take(PREFETCH_LIMIT)
+            .collect()
+    };
+
+    for chunk in pending.chunks(PREFETCH_CONCURRENCY) {
+        if runtime.is_shutdown() || !runtime.is_current(snapshot.epoch) {
+            return;
+        }
+
+        let fetched: Vec<(IssueKey, Option<Issue>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|key| (key.clone(), scope.spawn(|| snapshot.client.issue(key).ok())))
+                .collect();
+            handles
+                .into_iter()
+                .map(|(key, handle)| (key, handle.join().unwrap_or(None)))
+                .collect()
+        });
+
+        for (_, issue) in fetched {
+            if let Some(issue) = issue {
+                let mut cache = snapshot
+                    .issues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                // Текст обновляем, а уже загруженные комментарии сохраняем.
+                // Если задачу успели открыть или изменить, пока шёл запрос,
+                // её свежую версию не затираем: предзагрузка — только
+                // заполнение пустого места.
+                if !cache.contains(&issue.key) {
+                    cache.put_text(issue);
+                }
+            }
+        }
+    }
+}
+
+/// Догружает страницы доски в фоне, пока они приходят полными.
+fn load_pages(runtime: &Runtime, epoch: u64, board_id: u64, from: u32) {
+    let Some(snapshot) = runtime.snapshot() else {
+        return;
+    };
+    if snapshot.epoch != epoch || snapshot.board.as_ref().map(|board| board.id) != Some(board_id) {
+        return;
+    }
+
+    for page in from..=BOARD_PAGES_LIMIT {
+        if runtime.is_shutdown()
+            || !runtime.is_current(epoch)
+            || runtime.board_id() != Some(board_id)
+        {
+            return;
+        }
+
+        let search = IssueQuery::new(board_query(board_id))
+            .per_page(PAGE_SIZE)
+            .page(page)
+            .fields(BOARD_FIELDS)
+            .expand(["sfDecoration"]);
+
+        let Ok(found) = snapshot.client.search(&search) else {
+            return;
+        };
+
+        let full_page = found.len() as u32 == PAGE_SIZE;
+        let issues: Vec<Issue> = found
+            .into_iter()
+            .filter(|issue| issue.is_on_board(board_id))
+            .collect();
+
+        emit(
+            runtime,
+            epoch,
+            Event::BoardPage {
+                board_id,
+                page,
+                issues,
+                has_more: full_page && page < BOARD_PAGES_LIMIT,
+            },
+        );
+
+        if !full_page {
+            return;
+        }
+    }
+}
 
 /// Фоновое обновление доски: перезапрашиваются задачи, колонки уже загружены
 /// и меняются редко. Обходим страницы, пока они приходят полными, — так
@@ -1084,28 +1717,31 @@ const RECONCILE_DELAY: Duration = Duration::from_secs(5);
 ///
 /// Ошибки намеренно не показываются: фоновое обновление не должно перебивать
 /// сообщение о том, что пользователь сделал сам.
-fn refresh_board(
-    client: &TrackerClient<UreqTransport>,
-    spec: &BoardSpec,
-    events: &Sender<Event>,
-    ctx: &egui::Context,
-) {
+fn refresh_board(runtime: &Runtime, snapshot: &Snapshot, board_id: u64) {
+    let mutations = runtime.mutations();
     let mut collected = Vec::new();
 
     for page in 1..=BOARD_PAGES_LIMIT {
-        let search = IssueQuery::new(board_query(spec.id))
+        if runtime.is_shutdown()
+            || !runtime.is_current(snapshot.epoch)
+            || runtime.board_id() != Some(board_id)
+        {
+            return;
+        }
+
+        let search = IssueQuery::new(board_query(board_id))
             .per_page(PAGE_SIZE)
             .page(page)
             .fields(BOARD_FIELDS)
             .expand(["sfDecoration"]);
 
-        match client.search(&search) {
+        match snapshot.client.search(&search) {
             Ok(issues) => {
                 let found = issues.len() as u32;
                 collected.extend(
                     issues
                         .into_iter()
-                        .filter(|issue| issue.is_on_board(spec.id)),
+                        .filter(|issue| issue.is_on_board(board_id)),
                 );
                 if found < PAGE_SIZE {
                     break;
@@ -1118,60 +1754,60 @@ fn refresh_board(
         }
     }
 
-    emit(events, ctx, Event::BoardRefreshed { issues: collected });
+    // Доска могла смениться, пока шли страницы; и запись, сделанная за это
+    // время, важнее старого снимка.
+    if runtime.board_id() != Some(board_id) || runtime.mutations() != mutations {
+        return;
+    }
+
+    emit(
+        runtime,
+        snapshot.epoch,
+        Event::BoardRefreshed {
+            board_id,
+            issues: collected,
+        },
+    );
 }
 
-/// Догружает остальные страницы доски в отдельном потоке.
+/// Через сколько после создания задачи сверить доску с сервером.
 ///
-/// Веб-клиент показывает доску целиком; здесь так же, но без ожидания:
-/// пока грузятся страницы, интерфейс уже работает с первой.
-fn load_remaining_pages(
-    client: Arc<TrackerClient<UreqTransport>>,
-    events: Sender<Event>,
-    ctx: egui::Context,
-    spec: BoardSpec,
-    from: u32,
-) {
+/// Новая задача появляется в выборке доски не мгновенно: индекс обновляется
+/// пару секунд (замерено ~3 с). Сверка идёт с запасом; если сервер всё ещё не
+/// показал задачу, приложение оставит её на доске до следующего раза.
+const RECONCILE_DELAY: Duration = Duration::from_secs(5);
+
+/// Планирует сверку доски чуть позже: сразу после создания задачи её ещё нет
+/// в выборке доски, индекс обновляется пару секунд.
+fn schedule_reconcile(commands: &Sender<Command>, board_id: Option<u64>) {
+    let Some(board_id) = board_id else {
+        return;
+    };
+
+    let command = Command::ReconcileBoard { board_id };
+    let sender = commands.clone();
+
     std::thread::spawn(move || {
-        for page in from..=BOARD_PAGES_LIMIT {
-            let search = IssueQuery::new(board_query(spec.id))
-                .per_page(PAGE_SIZE)
-                .page(page)
-                .fields(BOARD_FIELDS)
-                .expand(["sfDecoration"]);
-
-            let Ok(issues) = client.search(&search) else {
-                return;
-            };
-
-            let full_page = issues.len() as u32 == PAGE_SIZE;
-            let issues: Vec<Issue> = issues
-                .into_iter()
-                .filter(|issue| issue.is_on_board(spec.id))
-                .collect();
-
-            emit(
-                &events,
-                &ctx,
-                Event::BoardPage {
-                    board_id: spec.id,
-                    issues,
-                    has_more: full_page && page < BOARD_PAGES_LIMIT,
-                },
-            );
-
-            if !full_page {
-                return;
-            }
-        }
+        std::thread::sleep(RECONCILE_DELAY);
+        let _ = sender.send(command);
     });
+}
+
+/// Кладёт задачу в кеш после записи: следующий клик покажет свежие данные.
+fn remember_issue(issues: &Mutex<IssueCache>, issue: &Issue) {
+    let mut cache = issues.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.put_text(issue.clone());
+}
+
+fn issue_cache_len(issues: &Mutex<IssueCache>) -> usize {
+    issues.lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
 /// Выполняет переход, подставляя резолюцию, если Трекер её требует.
 ///
 /// Требование зависит от настроек рабочего процесса очереди, поэтому вместо
 /// угадывания пробуем обычный переход, а на отказе с упоминанием резолюции
-/// повторяем с полем. Лишний запрос бывает только при закрытии задачи.
+/// повторяем с полем. Лишний запрос бывает только при закрытии.
 fn execute_transition(
     writer: &TrackerWriter<'_, UreqTransport>,
     key: &IssueKey,
@@ -1197,44 +1833,6 @@ fn mentions_resolution(message: &str) -> bool {
     lowered.contains("резолюц") || lowered.contains("resolution")
 }
 
-/// Планирует сверку доски чуть позже: сразу после создания задачи её ещё нет
-/// в выборке доски, индекс обновляется пару секунд.
-fn schedule_reconcile(commands: &Sender<Command>, spec: Option<&BoardSpec>) {
-    let Some(spec) = spec else {
-        return;
-    };
-
-    let command = Command::ReconcileBoard { board_id: spec.id };
-    let sender = commands.clone();
-
-    std::thread::spawn(move || {
-        std::thread::sleep(RECONCILE_DELAY);
-        let _ = sender.send(command);
-    });
-}
-
-/// Кладёт задачу в кеш после записи: следующий клик покажет свежие данные.
-fn remember_issue(issues: &mut IssueCache, issue: &Issue) {
-    let extras = issues
-        .get(&issue.key)
-        .and_then(|entry| entry.extras.clone());
-    issues.put(
-        issue.key.clone(),
-        match extras {
-            Some((comments, attachments)) => {
-                CachedIssue::full(issue.clone(), comments, attachments)
-            }
-            None => CachedIssue::text_only(issue.clone()),
-        },
-    );
-}
-
-fn emit(events: &Sender<Event>, ctx: &egui::Context, event: Event) {
-    if events.send(event).is_ok() {
-        ctx.request_repaint();
-    }
-}
-
 fn describe(error: &ft_api::ApiError) -> String {
     format!("{}. {}", error, error.user_hint())
 }
@@ -1243,10 +1841,51 @@ fn describe(error: &ft_api::ApiError) -> String {
 mod tests {
     use super::*;
 
+    fn key() -> IssueKey {
+        IssueKey::parse("A-1").expect("ключ корректен")
+    }
+
     #[test]
     fn errors_carry_a_hint() {
         let message = describe(&ft_api::ApiError::Unauthorized);
         assert!(message.contains("Войдите"));
+    }
+
+    #[test]
+    fn user_requests_are_not_routed_to_background() {
+        assert!(!is_background(&Command::LoadIssue { key: key() }));
+        assert!(!is_background(&Command::SearchBoard {
+            board_id: 1,
+            text: "рельеф".to_owned(),
+            request_id: 1,
+        }));
+        assert!(!is_background(&Command::SetSummary {
+            key: key(),
+            summary: "Новое".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn heavy_work_is_routed_to_background() {
+        assert!(is_background(&Command::Prefetch { keys: vec![key()] }));
+        assert!(is_background(&Command::LoadMore {
+            board_id: 1,
+            page: 2,
+        }));
+        assert!(is_background(&Command::LoadBoards));
+    }
+
+    #[test]
+    fn writes_are_marked_as_mutations() {
+        assert!(is_write(&Command::SetSummary {
+            key: key(),
+            summary: "Новое".to_owned(),
+        }));
+        assert!(is_write(&Command::MoveIssue {
+            key: key(),
+            to_status: "open".to_owned(),
+        }));
+        assert!(!is_write(&Command::LoadIssue { key: key() }));
     }
 
     #[test]

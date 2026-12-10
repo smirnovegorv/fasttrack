@@ -84,6 +84,11 @@ pub struct Issue {
     pub issue_type: Option<EntityRef>,
     pub queue: Option<EntityRef>,
     pub assignee: Option<User>,
+    /// Родительская задача, если она есть.
+    ///
+    /// Трекер отдаёт её отдельным полем `parent`, а не связью: на карточке
+    /// она показывается полосой над заголовком.
+    pub parent: Option<EntityRef>,
     pub created_at: Option<DateTime<FixedOffset>>,
     pub updated_at: Option<DateTime<FixedOffset>>,
     /// Доски, на которых показывается задача.
@@ -258,6 +263,7 @@ mod tests {
             issue_type: None,
             queue: None,
             assignee: None,
+            parent: None,
             created_at: Some(at),
             updated_at: None,
             board_ids: vec![63],

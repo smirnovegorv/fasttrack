@@ -164,7 +164,9 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> bool {
     let (fill, hover, color) = if enabled {
         (ACCENT, ACCENT_HOVER, Color32::WHITE)
     } else {
-        (GHOST, GHOST, MUTED)
+        // egui гасит недоступные виджеты наполовину: сероватая подпись на
+        // светлой подложке пропадала бы совсем, поэтому берём цвет текста.
+        (GHOST, GHOST, TEXT)
     };
 
     ui.scope(|ui| {
@@ -208,6 +210,47 @@ pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
     ui.add(button).clicked()
 }
 
+/// Кнопка вкладки: выбранная залита акцентом, остальные — светлые.
+///
+/// Фон рисуем сами: у кнопки egui он берётся из состояния виджета, и
+/// выбранная вкладка теряла бы цвет при наведении.
+pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str, width: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let hovered = response.hovered();
+
+    let (fill, color, stroke) = match (selected, hovered) {
+        (true, true) => (ACCENT_HOVER, Color32::WHITE, egui::Stroke::NONE),
+        (true, false) => (ACCENT, Color32::WHITE, egui::Stroke::NONE),
+        (false, true) => (
+            Color32::from_rgb(0xF3, 0xF7, 0xFF),
+            ACCENT,
+            egui::Stroke::new(1.0, ACCENT),
+        ),
+        (false, false) => (GHOST, MUTED, egui::Stroke::new(1.0, BORDER)),
+    };
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        crate::theme::regular(13.0),
+        color,
+    );
+
+    response.clicked()
+}
+
 /// Подпись над полем ввода.
 pub fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
@@ -227,44 +270,6 @@ pub fn field(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) 
             .font(egui::FontId::proportional(13.0))
             .margin(egui::Margin::symmetric(10, 8)),
     )
-}
-
-/// Разделитель с подписью посередине: «──── или ────».
-pub fn divider(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(6.0);
-    let height = 18.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let line = egui::Stroke::new(1.0, BORDER);
-    let center = rect.center();
-
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.5), MUTED);
-    let width = galley.size().x + 16.0;
-
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left(), center.y),
-            egui::pos2(center.x - width / 2.0, center.y),
-        ],
-        line,
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(center.x + width / 2.0, center.y),
-            egui::pos2(rect.right(), center.y),
-        ],
-        line,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            center.x - galley.size().x / 2.0,
-            center.y - galley.size().y / 2.0,
-        ),
-        galley,
-        MUTED,
-    );
-    ui.add_space(6.0);
 }
 
 /// Плашка с сообщением: ошибка или пояснение.
@@ -312,9 +317,22 @@ fn color_for(name: &str) -> Color32 {
     PALETTE[(sum as usize) % PALETTE.len()]
 }
 
-/// Кружок с инициалами.
-pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32) {
+/// Кружок с аватаркой, а без неё — с инициалами.
+///
+/// `texture` приходит из кеша картинок; пока её нет, показываем инициалы,
+/// чтобы карточка не ждала загрузку.
+pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32, texture: Option<&egui::TextureHandle>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+
+    if let Some(texture) = texture {
+        let image =
+            egui::Image::from_texture(egui::load::SizedTexture::new(texture.id(), rect.size()))
+                .corner_radius(egui::CornerRadius::same((size / 2.0).round() as u8))
+                .fit_to_exact_size(rect.size());
+        image.paint_at(ui, rect);
+        return;
+    }
+
     ui.painter()
         .circle_filled(rect.center(), size / 2.0, color_for(&user.display));
     ui.painter().text(
@@ -346,6 +364,8 @@ pub enum Icon {
     ExternalLink,
     /// Скопировать: два наложенных прямоугольника.
     Copy,
+    /// Перечитать данные: круговая стрелка.
+    Reload,
 }
 
 /// Кнопка-значок размером со строку текста.
@@ -404,6 +424,35 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
                 stroke,
                 egui::StrokeKind::Inside,
             );
+        }
+        Icon::Reload => {
+            // Круг с разрывом сверху и треугольным наконечником: символ
+            // стрелки есть не в любом шрифте, а рисование одинаково везде.
+            let center = inner.center();
+            let radius = inner.width().min(inner.height()) * 0.46;
+            let start = -0.55_f32;
+            let sweep = 5.1_f32;
+            let steps = 24;
+
+            let points: Vec<egui::Pos2> = (0..=steps)
+                .map(|step| {
+                    let angle = start + sweep * step as f32 / steps as f32;
+                    center + Vec2::new(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(points, stroke));
+
+            // Наконечник в начале дуги: направление движения по часовой.
+            // Заливка читается лучше двух штрихов на плитке 22 пикселя.
+            let tip = center + Vec2::new(start.cos(), start.sin()) * (radius + 0.8);
+            let direction = Vec2::new(-start.sin(), start.cos());
+            let back = tip - direction * 4.4;
+            let side = Vec2::new(-direction.y, direction.x) * 2.2;
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![tip, back + side, back - side],
+                color,
+                egui::Stroke::NONE,
+            ));
         }
     }
 

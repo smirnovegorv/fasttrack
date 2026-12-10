@@ -14,11 +14,12 @@ use ft_images::DecodedImage;
 use crate::board_view::{self, BoardAction};
 use crate::config::{self, Config, SavedOrganization};
 use crate::issue_panel::{self, PanelAction};
-use crate::login::LoginFlow;
+use crate::login::{ClientId, LoginFlow, LoginTab};
 use crate::model::{BoardModel, Effect, Status};
 use crate::theme::*;
 use crate::widgets::{
-    avatar, brand, divider, field, field_label, footnote, notice, primary_button, secondary_button,
+    avatar, brand, field, field_label, footnote, icon_button, notice, primary_button,
+    secondary_button, tab_button, Icon,
 };
 use crate::worker::{Event, Worker};
 
@@ -44,8 +45,10 @@ pub struct FastTrackerApp {
     login: Option<LoginFlow>,
     /// Чем закончился прошлый вход.
     login_error: Option<String>,
-    /// Идентификатор OAuth-приложения, если он ещё не сохранён.
-    client_id_draft: String,
+    /// Какая вкладка экрана входа открыта.
+    login_tab: LoginTab,
+    /// Идентификатор OAuth-приложения: поле на обеих вкладках входа.
+    client_id: ClientId,
     /// Токен, вставленный со страницы Яндекса.
     token_draft: String,
     /// Когда последний раз правили строку поиска: ищем после паузы.
@@ -62,8 +65,12 @@ pub struct FastTrackerApp {
     last_unread: usize,
     /// Пользователь нажал «Выйти»: ждём подтверждения.
     logout_confirm: bool,
-    /// Раскрыта ли форма ручного ввода токена.
-    token_form_open: bool,
+    /// Открыто окно добавления организации по идентификатору.
+    organization_window_open: bool,
+    /// Масштаб картинки в окне просмотра вложения.
+    preview_zoom: f32,
+    /// Какое вложение открыто: при смене масштаб сбрасывается.
+    preview_shown: Option<String>,
     /// Значок в трее: пока он есть, закрытие окна сворачивает приложение.
     tray: Option<crate::tray::Tray>,
     /// Пользователь выбрал «Выход»: закрытию окна больше не мешаем.
@@ -74,6 +81,10 @@ impl FastTrackerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config_path = Config::default_path();
         let config = config_path.as_deref().map(Config::load).unwrap_or_default();
+
+        // Поле заполняется сохранённым идентификатором: его нужно видеть, чтобы
+        // заменить или забыть.
+        let client_id = ClientId::new(config.oauth_client_id.clone(), config::client_id_from_env());
 
         let mut app = Self {
             model: BoardModel::new(config),
@@ -88,7 +99,8 @@ impl FastTrackerApp {
             new_org_title: String::new(),
             login: None,
             login_error: None,
-            client_id_draft: String::new(),
+            login_tab: LoginTab::default(),
+            client_id,
             token_draft: String::new(),
             search_edited_at: None,
             search_sent: String::new(),
@@ -97,7 +109,9 @@ impl FastTrackerApp {
             last_watch_at: None,
             last_unread: 0,
             logout_confirm: false,
-            token_form_open: false,
+            organization_window_open: false,
+            preview_zoom: 1.0,
+            preview_shown: None,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
         };
@@ -191,6 +205,24 @@ impl FastTrackerApp {
                                     chosen = Some(organization.clone());
                                 }
                             }
+
+                            if let Some(error) = &self.model.organizations_error {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Список Яндекс 360 не получен")
+                                        .font(regular(10.0))
+                                        .color(MUTED),
+                                )
+                                .on_hover_text(error);
+                            }
+
+                            ui.separator();
+                            if ui
+                                .selectable_label(false, "+ добавить по идентификатору…")
+                                .clicked()
+                            {
+                                self.organization_window_open = true;
+                            }
                         });
                     if let Some(organization) = chosen {
                         let effects = self.model.switch_organization(organization);
@@ -226,9 +258,19 @@ impl FastTrackerApp {
                         self.apply(effects);
                     }
 
+                    // Перезагрузка рядом с названием доски: то же место, где
+                    // браузер держит F5. Перечитывает доску целиком.
+                    if icon_button(ui, Icon::Reload, "Перезагрузить доску (F5)") {
+                        let effects = self.model.reload();
+                        self.apply(effects);
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(user) = &self.model.myself {
-                            avatar(ui, user, 26.0);
+                            let texture = user.avatar_url.as_ref().and_then(|url| {
+                                self.images.get(&crate::attachments::avatar_key(url))
+                            });
+                            avatar(ui, user, 26.0, texture);
                             ui.label(RichText::new(&user.display).font(regular(12.5)).color(TEXT));
                         }
                         // Уведомления: что изменилось в моих задачах.
@@ -281,15 +323,6 @@ impl FastTrackerApp {
                         self.model.search_text.clear();
                         self.search_edited_at = Some(std::time::Instant::now());
                         let effects = self.model.search("");
-                        self.apply(effects);
-                    }
-
-                    if ui
-                        .button(RichText::new("Обновить").font(regular(12.0)))
-                        .on_hover_text("Перечитать доску")
-                        .clicked()
-                    {
-                        let effects = self.model.reload();
                         self.apply(effects);
                     }
 
@@ -681,11 +714,18 @@ impl FastTrackerApp {
         }
 
         let Some(board) = self.model.board.clone() else {
-            ui.label(
-                RichText::new("Доска не выбрана")
-                    .font(regular(13.0))
-                    .color(MUTED),
-            );
+            match &self.model.status {
+                // Без доски ошибка в нижней строке теряется, а пустой экран
+                // выглядит как «досок нет». Показываем причину на месте доски.
+                Status::Failed(message) => notice(ui, message, true),
+                _ => {
+                    ui.label(
+                        RichText::new("Доска не выбрана")
+                            .font(regular(13.0))
+                            .color(MUTED),
+                    );
+                }
+            }
             return;
         };
 
@@ -700,6 +740,7 @@ impl FastTrackerApp {
             &self.images,
             &organization,
             self.model.selected.as_ref(),
+            self.model.myself.as_ref(),
             &mut self.widths,
             &mut self.board_height,
         );
@@ -824,30 +865,98 @@ impl FastTrackerApp {
         }
     }
 
-    /// Окно просмотра вложения: картинка целиком или заглушка для прочих
-    /// форматов, рядом — «Скачать» и «Закрыть».
+    /// Окно просмотра вложения: картинку можно увеличивать, окно — двигать
+    /// и растягивать. Для прочих форматов показывается заглушка.
     fn preview_window(&mut self, ctx: &egui::Context) {
         let Some(preview) = self.model.preview.clone() else {
+            self.preview_shown = None;
             return;
         };
+
+        let preview_id = format!("{}:{}", preview.issue, preview.attachment.id);
+        if self.preview_shown.as_deref() != Some(preview_id.as_str()) {
+            self.preview_shown = Some(preview_id);
+            self.preview_zoom = 1.0;
+        }
 
         let mut keep_open = true;
         let mut close = false;
         let mut download = false;
+        let mut zoom = self.preview_zoom;
+        let screen = ctx.content_rect();
+        let default_size = egui::Vec2::new(
+            (screen.width() * 0.8).min(900.0),
+            (screen.height() * 0.78).min(560.0),
+        );
 
         egui::Window::new(if preview.attachment.name.is_empty() {
             "Вложение".to_owned()
         } else {
             preview.attachment.name.clone()
         })
+        // Постоянный id: заголовок меняется от вложения к вложению, а место
+        // и размер окна должны запоминаться.
+        .id(egui::Id::unique("attachment_preview"))
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(screen.center())
+        .default_size(default_size)
+        .min_size(egui::Vec2::new(420.0, 320.0))
         .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .resizable(true)
         .open(&mut keep_open)
         .show(ctx, |ui| {
-            ui.set_max_width(760.0);
+            let image = preview.attachment.is_image();
 
-            if preview.attachment.is_image() {
+            ui.horizontal(|ui| {
+                // Кнопки в верхней строке: при большом изображении нижний
+                // край окна уходит за экран, и до них было бы не добраться.
+                if ui
+                    .button(RichText::new("Скачать").font(regular(12.5)))
+                    .clicked()
+                {
+                    download = true;
+                }
+                if ui
+                    .button(RichText::new("Закрыть").font(regular(12.5)))
+                    .clicked()
+                {
+                    close = true;
+                }
+
+                if image {
+                    ui.separator();
+                    if ui
+                        .small_button("−")
+                        .on_hover_text("Уменьшить")
+                        .clicked()
+                    {
+                        zoom = (zoom / 1.25).clamp(0.1, 8.0);
+                    }
+                    if ui.small_button("+").on_hover_text("Увеличить").clicked() {
+                        zoom = (zoom * 1.25).clamp(0.1, 8.0);
+                    }
+                    if ui
+                        .small_button("1:1")
+                        .on_hover_text("Масштаб 100%")
+                        .clicked()
+                    {
+                        zoom = 1.0;
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.0}%", zoom * 100.0))
+                            .font(regular(11.5))
+                            .color(MUTED),
+                    );
+                    ui.label(
+                        RichText::new("Ctrl+колесо — масштаб")
+                            .font(regular(10.5))
+                            .color(MUTED),
+                    );
+                }
+            });
+            ui.separator();
+
+            if image {
                 let full =
                     crate::attachments::full_image_key(&preview.issue, &preview.attachment.id);
                 let thumb = crate::attachments::image_key(&preview.issue, &preview.attachment.id);
@@ -856,9 +965,31 @@ impl FastTrackerApp {
                 match texture {
                     Some(texture) => {
                         let native = texture.resolution_vec2();
-                        let limit = egui::Vec2::new(720.0, 540.0);
-                        let scale = (limit.x / native.x).min(limit.y / native.y).min(1.0);
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+
+                        // Картинка живёт в прокручиваемой области: при
+                        // увеличении её можно рассмотреть по частям, а не
+                        // упираться в край окна. Высоту ограничиваем, чтобы
+                        // окно не растягивалось на весь экран.
+                        let viewport = (ui.available_height() - 16.0).clamp(160.0, 560.0);
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .max_height(viewport)
+                            .scroll_source(egui::scroll_area::ScrollSource {
+                                drag: egui::scroll_area::DragScroll::Always,
+                                ..Default::default()
+                            })
+                            .show(ui, |ui| {
+                                let response = ui.add(
+                                    egui::Image::new(texture)
+                                        .fit_to_exact_size(native * zoom),
+                                );
+                                if response.hovered() {
+                                    let delta = ui.input(|input| input.zoom_delta());
+                                    if delta != 1.0 {
+                                        zoom = (zoom * delta).clamp(0.1, 8.0);
+                                    }
+                                }
+                            });
                     }
                     None => {
                         ui.horizontal(|ui| {
@@ -892,24 +1023,9 @@ impl FastTrackerApp {
                 });
                 ui.add_space(24.0);
             }
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new("Скачать").font(regular(12.5)))
-                    .clicked()
-                {
-                    download = true;
-                }
-                if ui
-                    .button(RichText::new("Закрыть").font(regular(12.5)))
-                    .clicked()
-                {
-                    close = true;
-                }
-            });
         });
+
+        self.preview_zoom = zoom;
 
         if download {
             self.save_attachment(&preview.attachment);
@@ -917,6 +1033,8 @@ impl FastTrackerApp {
 
         if close || !keep_open {
             self.model.close_preview();
+            self.preview_shown = None;
+            self.preview_zoom = 1.0;
         }
     }
 
@@ -1392,7 +1510,7 @@ impl FastTrackerApp {
             });
     }
 
-    /// Содержимое карточки входа.
+    /// Содержимое карточки входа: две вкладки — токен и браузер.
     fn login_card(&mut self, ui: &mut egui::Ui) {
         brand(ui);
         ui.add_space(18.0);
@@ -1407,98 +1525,187 @@ impl FastTrackerApp {
             return;
         }
 
+        self.login_tabs(ui);
+        ui.add_space(16.0);
+
+        match self.login_tab {
+            LoginTab::Token => self.token_login(ui),
+            LoginTab::Browser => self.browser_login(ui),
+        }
+    }
+
+    /// Две вкладки способа входа: по токену и через браузер.
+    fn login_tabs(&mut self, ui: &mut egui::Ui) {
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+
+        ui.horizontal(|ui| {
+            for tab in LoginTab::ALL {
+                if tab_button(ui, self.login_tab == tab, tab.title(), width) {
+                    self.login_tab = tab;
+                    self.login_error = None;
+                }
+            }
+        });
+    }
+
+    /// Поле ClientID: одно и то же на обеих вкладках.
+    ///
+    /// Поле показывается всегда, даже когда идентификатор уже сохранён:
+    /// иначе старый ClientID не заменить.
+    fn client_id_block(&mut self, ui: &mut egui::Ui) {
+        let mut forget = false;
+
+        ui.horizontal(|ui| {
+            field_label(ui, "ClientID приложения");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_forget = self.client_id.is_saved() || self.client_id.value().is_some();
+                if can_forget
+                    && ui
+                        .small_button(RichText::new("забыть").font(regular(11.0)))
+                        .on_hover_text("Очистить поле и удалить сохранённый идентификатор")
+                        .clicked()
+                {
+                    forget = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let response = field(
+            ui,
+            &mut self.client_id.draft,
+            "например, 1a2b3c4d5e6f7g8h9i0jkl",
+            false,
+        );
+        if response.lost_focus() {
+            self.save_client_id();
+        }
+
+        ui.add_space(8.0);
+        login_permissions(ui);
+
+        if self.client_id.is_from_env() {
+            footnote(
+                ui,
+                "Значение задано переменной окружения FASTTRACKER_OAUTH_CLIENT_ID: \
+                 правка в поле действует до перезапуска.",
+            );
+        }
+
+        if forget {
+            self.client_id.forget();
+            self.save_client_id();
+        }
+    }
+
+    /// Вкладка входа через браузер.
+    fn browser_login(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
-                "Войдите через Яндекс — приложение откроет браузер и получит доступ \
-                 к Трекеру. Пароль никуда не передаётся.",
+                "Приложение откроет браузер и получит доступ к Трекеру после \
+                 подтверждения. Пароль никуда не передаётся.",
             )
             .font(regular(13.0))
             .color(TEXT),
         );
         ui.add_space(16.0);
 
-        let saved_client = self.model.config().oauth_client_id();
-        if saved_client.is_none() {
-            field_label(ui, "Идентификатор OAuth-приложения (ClientID)");
-            ui.add_space(4.0);
-            field(
-                ui,
-                &mut self.client_id_draft,
-                "например, 1a2b3c4d5e6f7g8h9i0jkl",
-                false,
-            );
-            ui.add_space(10.0);
-        }
+        self.client_id_block(ui);
+        ui.add_space(12.0);
 
-        let typed = self.client_id_draft.trim().to_owned();
-        let ready = saved_client.is_some() || !typed.is_empty();
-
-        if ui
+        let ready = self.client_id.value().is_some();
+        let start = ui
             .add_enabled_ui(ready, |ui| primary_button(ui, "Войти через Яндекс"))
-            .inner
-        {
-            let client_id = saved_client.unwrap_or_else(|| typed.clone());
-            if self.model.config().oauth_client_id().is_none() {
-                self.model.config_mut().oauth_client_id = Some(client_id.clone());
-                self.persist();
-            }
-            self.login_error = None;
-            let context = ui.ctx().clone();
-            let redirect = self.model.config().oauth_redirect();
-            self.login = Some(LoginFlow::start(client_id, redirect, move |url: &str| {
-                context.open_url(egui::OpenUrl::new_tab(url.to_owned()));
-            }));
-        }
-
+            .inner;
         ui.add_space(10.0);
         self.redirect_hint(ui);
 
-        ui.add_space(6.0);
-        divider(ui, "или");
+        if start {
+            self.start_browser_login(ui.ctx());
+        }
+    }
 
-        if self.token_form_open {
-            field_label(ui, "Токен со страницы Яндекса");
-            ui.add_space(4.0);
-            field(ui, &mut self.token_draft, "вставьте токен", true);
-            ui.add_space(10.0);
+    /// Вкладка входа готовым токеном.
+    fn token_login(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Скопируйте токен со страницы Яндекса и вставьте его сюда. \
+                 Этот путь нужен, если браузер не открывается.",
+            )
+            .font(regular(13.0))
+            .color(TEXT),
+        );
+        ui.add_space(14.0);
 
-            let ready = !self.token_draft.trim().is_empty();
-            if ui
-                .add_enabled_ui(ready, |ui| primary_button(ui, "Войти"))
-                .inner
-            {
-                self.accept_token(ui.ctx());
-            }
+        self.client_id_block(ui);
+        ui.add_space(12.0);
 
-            ui.add_space(6.0);
-            if ui
-                .link(RichText::new("Отмена").font(regular(12.0)).color(MUTED))
-                .clicked()
-            {
-                self.token_form_open = false;
-                self.token_draft.clear();
-            }
-        } else {
-            if secondary_button(ui, "У меня есть токен") {
-                self.token_form_open = true;
-                let client_id = self
-                    .model
-                    .config()
-                    .oauth_client_id()
-                    .unwrap_or_else(|| self.client_id_draft.trim().to_owned());
-                if !client_id.is_empty() {
-                    let url = ft_api::auth::token_page_url(&client_id);
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
+        // Страница с токеном — ссылкой рядом с подписью поля: кнопка во всю
+        // ширину делала карточку выше окна.
+        let mut open_page = false;
+        ui.horizontal(|ui| {
+            field_label(ui, "Токен");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ready = self.client_id.value().is_some();
+                open_page = ui
+                    .add_enabled_ui(ready, |ui| {
+                        ui.link(RichText::new("открыть страницу с токеном").font(regular(11.0)))
+                    })
+                    .inner
+                    .clicked();
+            });
+        });
+        ui.add_space(4.0);
+
+        let response = field(ui, &mut self.token_draft, "вставьте токен", true);
+        let ready = !self.token_draft.trim().is_empty();
+        let by_enter =
+            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        ui.add_space(10.0);
+
+        let submit = ui
+            .add_enabled_ui(ready, |ui| primary_button(ui, "Войти"))
+            .inner;
+
+        if open_page {
+            if let Some(client_id) = self.client_id.value() {
+                self.save_client_id();
+                let url = ft_api::auth::token_page_url(&client_id);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
 
-        ui.add_space(16.0);
-        footnote(
-            ui,
-            "Токен хранится в «Хранилище учётных данных» Windows. \
-             Для запуска из консоли годится FASTTRACKER_TOKEN.",
-        );
+        if ready && (submit || by_enter) {
+            self.accept_token(ui.ctx());
+        }
+    }
+
+    /// Начинает вход через браузер с ClientID из поля.
+    fn start_browser_login(&mut self, ctx: &egui::Context) {
+        let Some(client_id) = self.client_id.value() else {
+            return;
+        };
+
+        self.save_client_id();
+        self.login_error = None;
+
+        let context = ctx.clone();
+        let redirect = self.model.config().oauth_redirect();
+        self.login = Some(LoginFlow::start(client_id, redirect, move |url: &str| {
+            context.open_url(egui::OpenUrl::new_tab(url.to_owned()));
+        }));
+        ctx.request_repaint();
+    }
+
+    /// Запоминает ClientID из поля в настройках.
+    fn save_client_id(&mut self) {
+        if !self.client_id.is_dirty() {
+            return;
+        }
+
+        self.model.config_mut().oauth_client_id = self.client_id.value();
+        self.client_id.remember();
+        self.persist();
     }
 
     /// Ожидание возврата браузера.
@@ -1603,6 +1810,76 @@ impl FastTrackerApp {
         );
     }
 
+    /// Окно добавления организации по идентификатору.
+    ///
+    /// Список Яндекс 360 приложение получает само; здесь вводят организации,
+    /// которых в нём нет, — в первую очередь Yandex Cloud (`bpf…`).
+    fn organization_window(&mut self, ctx: &egui::Context) {
+        if !self.organization_window_open {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new("Добавить организацию")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+
+                ui.label(
+                    RichText::new(
+                        "Организации Яндекс 360 находятся сами, если у приложения есть \
+                         доступ directory:read_organization. Здесь вводят идентификатор \
+                         вручную — например, для Yandex Cloud (bpf…).",
+                    )
+                    .font(regular(12.0))
+                    .color(MUTED),
+                );
+                ui.add_space(12.0);
+
+                field_label(ui, "Идентификатор");
+                ui.add_space(4.0);
+                field(ui, &mut self.new_org_id, "7730273 или bpf…", false);
+                ui.add_space(8.0);
+
+                field_label(ui, "Название в списке");
+                ui.add_space(4.0);
+                field(
+                    ui,
+                    &mut self.new_org_title,
+                    "как показывать в списке",
+                    false,
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    let ready = !self.new_org_id.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Добавить"))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if submit {
+            self.save_new_organization(ctx);
+        } else if cancel || !keep_open {
+            self.organization_window_open = false;
+            self.new_org_id.clear();
+            self.new_org_title.clear();
+        }
+    }
+
     /// Забывает токен и возвращает экран входа.
     fn logout(&mut self, ctx: &egui::Context) {
         let _ = config::clear_token();
@@ -1644,15 +1921,60 @@ impl FastTrackerApp {
             OrgKind::Yandex360
         };
 
-        let effects = self
-            .model
-            .add_organization(SavedOrganization::new(id, kind, title));
+        let organization = SavedOrganization::new(id, kind, title);
+        let effects = self.model.add_organization(organization.clone());
         self.apply(effects);
 
         self.new_org_id.clear();
         self.new_org_title.clear();
-        self.start_worker(ctx);
+        self.organization_window_open = false;
+
+        if self.worker.is_none() {
+            // Экран входа: работника ещё нет, он сам подхватит организацию.
+            self.start_worker(ctx);
+        } else {
+            // Приложение уже работает: переключаемся на новую организацию.
+            let effects = self.model.switch_organization(organization);
+            self.images.clear();
+            self.apply(effects);
+        }
+        ctx.request_repaint();
     }
+}
+
+/// Права, которые нужны приложению на oauth.yandex.ru.
+///
+/// Без `tracker:read` Трекер отвечает 403 и доски не приходят; без
+/// `directory:read_organization` не находится список организаций.
+fn login_permissions(ui: &mut egui::Ui) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            RichText::new("Права приложения на oauth.yandex.ru:")
+                .font(regular(11.0))
+                .color(MUTED),
+        );
+        permission_row(ui, "tracker:read", "читать доски и задачи");
+        permission_row(
+            ui,
+            "tracker:write",
+            "создавать и править задачи, комментарии",
+        );
+        permission_row(ui, "directory:read_organization", "организации Яндекс 360");
+    });
+}
+
+/// Одна строка списка прав: ключ доступа и что он разрешает.
+fn permission_row(ui: &mut egui::Ui, scope: &str, what: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(scope).font(mono(10.5)).color(TEXT));
+        ui.label(
+            RichText::new(format!("— {what}"))
+                .font(regular(10.5))
+                .color(MUTED),
+        );
+    });
 }
 
 /// Что делать с просьбой закрыть окно.
@@ -1691,19 +2013,29 @@ impl eframe::App for FastTrackerApp {
         self.poll_search(ui.ctx());
         self.poll_link_search(ui.ctx());
         self.poll_watch(ui.ctx());
+
+        // F5 — как в браузере: перечитываем всё, что сейчас на экране.
+        if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
+            let effects = self.model.reload();
+            self.apply(effects);
+        }
+
         self.top_bar(ui);
         self.details_panel(ui);
         self.bottom_bar(ui);
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))
+            .show(ui, |ui| self.board_area(ui));
+
+        // Окна рисуем после панелей: иначе они могут оказаться под доской.
         self.new_issue_window(ui.ctx());
         self.link_window(ui.ctx());
         self.notifications_window(ui.ctx());
         self.preview_window(ui.ctx());
         self.remove_attachment_window(ui.ctx());
         self.logout_window(ui.ctx());
-
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))
-            .show(ui, |ui| self.board_area(ui));
+        self.organization_window(ui.ctx());
     }
 }
 

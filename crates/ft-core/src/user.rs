@@ -10,6 +10,8 @@ pub struct User {
     pub login: Option<String>,
     pub display: String,
     pub email: Option<String>,
+    /// Адрес настоящей аватарки. `None` — рисуем инициалы.
+    pub avatar_url: Option<String>,
 }
 
 impl User {
@@ -19,6 +21,7 @@ impl User {
             login: None,
             display: display.into(),
             email: None,
+            avatar_url: None,
         }
     }
 

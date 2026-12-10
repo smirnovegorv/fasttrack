@@ -119,6 +119,64 @@ fn token_is_never_printed_in_debug() {
     assert!(!format!("{client:?}").contains("secret-token"));
 }
 
+#[test]
+fn reads_own_avatar_from_passport() {
+    let transport = FakeTransport::raw(
+        200,
+        r#"{"id":"536055922","default_avatar_id":"37154/kOXH-1","is_avatar_empty":false}"#,
+    );
+    let probe = transport.clone();
+
+    let avatar = cloud_client(transport)
+        .my_avatar_url()
+        .expect("ответ Passport разбирается")
+        .expect("аватарка есть");
+
+    assert_eq!(
+        avatar,
+        "https://avatars.yandex.net/get-yapic/37154/kOXH-1/islands-200"
+    );
+    let request = probe.last_request();
+    assert!(request.url.starts_with("https://login.yandex.ru/info"));
+    assert!(request
+        .headers
+        .contains(&("Authorization".into(), "OAuth secret-token".into())));
+}
+
+#[test]
+fn empty_avatar_is_none() {
+    let transport = FakeTransport::raw(
+        200,
+        r#"{"default_avatar_id":"0/0-0","is_avatar_empty":true}"#,
+    );
+    assert_eq!(
+        cloud_client(transport)
+            .my_avatar_url()
+            .expect("ответ разбирается"),
+        None
+    );
+}
+
+#[test]
+fn public_download_does_not_send_the_token() {
+    let transport = FakeTransport::raw(200, "image-bytes");
+    let probe = transport.clone();
+
+    let bytes = cloud_client(transport)
+        .download_public("https://avatars.yandex.net/get-yapic/1/islands-200")
+        .expect("картинка скачалась");
+
+    assert_eq!(bytes, b"image-bytes");
+    let request = probe.last_request();
+    assert!(
+        request
+            .headers
+            .iter()
+            .all(|(name, _)| name != "Authorization"),
+        "токен Трекера на публичный хост не отправляется"
+    );
+}
+
 // --- чтение -----------------------------------------------------------------
 
 #[test]

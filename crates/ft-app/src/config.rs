@@ -100,23 +100,18 @@ pub struct Config {
     pub oauth_redirect: Option<String>,
 }
 
+/// Идентификатор OAuth-приложения из переменной окружения.
+///
+/// Экран входа заполняет им поле ClientID: правка в поле действует до
+/// перезапуска, потому что переменная по-прежнему важнее настроек.
+pub fn client_id_from_env() -> Option<String> {
+    std::env::var(OAUTH_CLIENT_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl Config {
-    /// Идентификатор OAuth-приложения: переменная окружения важнее настроек.
-    pub fn oauth_client_id(&self) -> Option<String> {
-        let from_env = std::env::var(OAUTH_CLIENT_ENV)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
-
-        from_env.or_else(|| {
-            self.oauth_client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        })
-    }
-
     /// Адрес возврата: переменная окружения важнее настроек, иначе — адрес
     /// по умолчанию с первым из портов CLI Трекера.
     pub fn oauth_redirect(&self) -> Option<String> {

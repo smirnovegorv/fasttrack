@@ -14,6 +14,12 @@ use crate::theme::*;
 /// Сторона плитки вложения.
 const TILE: f32 = 46.0;
 
+/// Ширина колонки с кнопками справа от плитки.
+///
+/// Место резервируется всегда: иначе при наведении плитка прыгала бы, а
+/// кнопки, нарисованные поверх картинки, перекрывали её и мерцали.
+const ACTIONS: f32 = 22.0;
+
 /// Ключ миниатюры: она же показывается в тексте задачи и в списке вложений.
 pub fn image_key(issue: &IssueKey, attachment_id: &str) -> String {
     format!("inline:{issue}:{attachment_id}")
@@ -22,6 +28,12 @@ pub fn image_key(issue: &IssueKey, attachment_id: &str) -> String {
 /// Ключ полной картинки для окна просмотра.
 pub fn full_image_key(issue: &IssueKey, attachment_id: &str) -> String {
     format!("full:{issue}:{attachment_id}")
+}
+
+/// Ключ аватарки. В ключ входит адрес: новая фотография — новый ключ,
+/// поэтому старый кеш не приходится сбрасывать вручную.
+pub fn avatar_key(url: &str) -> String {
+    format!("avatar:{url}")
 }
 
 /// Номер вложения из адреса картинки в тексте.
@@ -51,16 +63,18 @@ pub enum AttachmentAction {
 
 /// Плитка вложения: для картинки — миниатюра, для остального — значок файла.
 ///
-/// При наведении поверх плитки появляются кнопки «скачать» и «удалить».
+/// Справа от плитки зарезервировано место под «скачать» и «удалить»; кнопки
+/// появляются при наведении, но картинку не перекрывают.
 pub fn tile(
     ui: &mut Ui,
     attachment: &Attachment,
     texture: Option<&TextureHandle>,
 ) -> Option<AttachmentAction> {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(TILE + ACTIONS, TILE), Sense::click());
+    let tile_rect = Rect::from_min_size(rect.min, Vec2::splat(TILE));
     let painter = ui.painter().clone();
 
-    painter.rect_filled(rect, CornerRadius::same(9), BG);
+    painter.rect_filled(tile_rect, CornerRadius::same(9), BG);
 
     match texture {
         Some(texture) => {
@@ -77,13 +91,13 @@ pub fn tile(
                     egui::pos2(1.0 - inset_x, 1.0 - inset_y),
                 )
             };
-            painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+            painter.image(texture.id(), tile_rect, uv, egui::Color32::WHITE);
         }
-        None => file_icon(ui, rect, attachment),
+        None => file_icon(ui, tile_rect, attachment),
     }
 
     painter.rect_stroke(
-        rect,
+        tile_rect,
         CornerRadius::same(9),
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
@@ -99,27 +113,18 @@ pub fn tile(
         None
     };
 
-    // Кнопки поверх плитки: видны только под мышкой.
-    if response.hovered() {
-        let button = Vec2::splat(19.0);
-        let download = Rect::from_min_size(
-            egui::pos2(rect.right() - button.x - 2.0, rect.top() + 2.0),
-            button,
-        );
-        let remove = Rect::from_min_size(
-            egui::pos2(
-                rect.right() - button.x - 2.0,
-                rect.bottom() - button.y - 2.0,
-            ),
-            button,
-        );
+    // Кнопки сбоку от плитки, а не поверх неё: место под них зарезервировано,
+    // поэтому при наведении ничего не прыгает и не перекрывает картинку.
+    let button = Vec2::splat(18.0);
+    let x = rect.right() - button.x;
+    let download = Rect::from_min_size(egui::pos2(x, rect.top()), button);
+    let remove = Rect::from_min_size(egui::pos2(x, rect.bottom() - button.y), button);
 
-        if overlay_button(ui, download, "⤓", "Скачать") {
-            action = Some(AttachmentAction::Download);
-        }
-        if overlay_button(ui, remove, "×", "Удалить") {
-            action = Some(AttachmentAction::Remove);
-        }
+    if side_button(ui, download, "↓", "Скачать") {
+        action = Some(AttachmentAction::Download);
+    }
+    if side_button(ui, remove, "×", "Удалить") {
+        action = Some(AttachmentAction::Remove);
     }
 
     response.on_hover_text(tooltip(attachment));
@@ -127,8 +132,8 @@ pub fn tile(
     action
 }
 
-/// Кнопка поверх плитки: тёмный кружок со значком.
-fn overlay_button(ui: &mut Ui, rect: Rect, glyph: &str, hint: &str) -> bool {
+/// Кнопка сбоку от плитки: светлый квадрат со значком.
+fn side_button(ui: &mut Ui, rect: Rect, glyph: &str, hint: &str) -> bool {
     let response = ui.put(
         rect,
         egui::Button::new(RichText::new(glyph).font(regular(12.0)).color(TEXT))
@@ -229,5 +234,16 @@ mod tests {
     fn thumbnail_and_full_keys_differ() {
         let issue = IssueKey::parse("ARCHGAN-1").expect("ключ");
         assert_ne!(image_key(&issue, "7"), full_image_key(&issue, "7"));
+    }
+
+    #[test]
+    fn avatar_key_changes_with_the_photo() {
+        let first = avatar_key("https://avatars.yandex.net/get-yapic/1/islands-200");
+        let second = avatar_key("https://avatars.yandex.net/get-yapic/2/islands-200");
+        assert_ne!(first, second, "новая фотография — новый ключ кеша");
+        assert_eq!(
+            first,
+            avatar_key("https://avatars.yandex.net/get-yapic/1/islands-200")
+        );
     }
 }

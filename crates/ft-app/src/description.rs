@@ -12,7 +12,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextFormat, Ui, Vec2,
 };
 use ft_core::{Attachment, IssueKey};
-use ft_wiki::{Block, Inline, ListItem};
+use ft_wiki::{Block, Document, Inline, ListItem};
 
 use crate::theme::*;
 
@@ -29,8 +29,7 @@ pub struct DescriptionContext<'a> {
 }
 
 /// Рисует разметку и возвращает номер вложения, по картинке которого щёлкнули.
-pub fn show(ui: &mut Ui, text: &str, context: &DescriptionContext<'_>) -> Option<u64> {
-    let document = ft_wiki::parse(text);
+pub fn show(ui: &mut Ui, document: &Document, context: &DescriptionContext<'_>) -> Option<u64> {
     blocks(ui, &document.blocks, context)
 }
 

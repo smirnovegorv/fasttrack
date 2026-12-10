@@ -1,6 +1,7 @@
 //! Панель задачи: заголовок с правкой на месте, поля, вложения, комментарии.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
@@ -399,11 +400,20 @@ fn description_section(
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
 ) -> Option<PanelAction> {
-    let Some(issue) = &open.issue else {
-        return None;
+    let (description_empty, key, document) = {
+        let Some(issue) = &open.issue else {
+            return None;
+        };
+        let document = match &open.description_doc {
+            Some(document) => Arc::clone(document),
+            None => Arc::new(ft_wiki::parse(&issue.description)),
+        };
+        (
+            issue.description.trim().is_empty(),
+            issue.key.clone(),
+            document,
+        )
     };
-    let description = issue.description.clone();
-    let key = issue.key.clone();
     let editing = open.description_editing;
     let mut action = None;
 
@@ -444,7 +454,7 @@ fn description_section(
         return action;
     }
 
-    if description.trim().is_empty() {
+    if description_empty {
         ui.label(
             RichText::new("Описание пустое")
                 .font(regular(12.0))
@@ -462,7 +472,7 @@ fn description_section(
         images,
     };
 
-    if let Some(id) = description::show(ui, &description, &context) {
+    if let Some(id) = description::show(ui, document.as_ref(), &context) {
         if let Some(attachment) = attachments
             .iter()
             .find(|attachment| attachment.id == id.to_string())
@@ -562,6 +572,11 @@ fn comments(
                 (Some(author), Some(me)) => author.id == me.id,
                 _ => false,
             };
+            let document = open
+                .comment_docs
+                .get(&comment.id)
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(ft_wiki::parse(&comment.text)));
 
             Frame::NONE
                 .fill(PANEL)
@@ -572,10 +587,25 @@ fn comments(
                 ))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
+                    let avatar_texture = if mine {
+                        me.and_then(|me| me.avatar_url.as_ref())
+                            .and_then(|url| images.get(&crate::attachments::avatar_key(url)))
+                    } else {
+                        None
+                    };
+
                     ui.horizontal(|ui| {
                         if let Some(author) = &comment.author {
-                            avatar(ui, author, 20.0);
+                            avatar(ui, author, 20.0, avatar_texture);
                             ui.label(RichText::new(&author.display).font(bold(12.5)).color(TEXT));
+                        }
+                        if let Some(at) = comment.created_at.as_ref() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format_comment_date(Some(at)))
+                                    .font(regular(10.5))
+                                    .color(MUTED),
+                            );
                         }
 
                         if mine && !editing {
@@ -620,7 +650,7 @@ fn comments(
                             }
                         });
                     } else {
-                        let clicked = description::show(ui, &comment.text, &context);
+                        let clicked = description::show(ui, document.as_ref(), &context);
                         if let Some(attachment) = clicked.and_then(|id| {
                             context
                                 .attachments
@@ -644,12 +674,12 @@ fn comments(
     );
     ui.add_space(6.0);
 
-    let mut action = None;
     ui.horizontal(|ui| {
         let ready = !open.comment_draft.trim().is_empty();
         if ui
             .add_enabled(ready, egui::Button::new("Отправить"))
             .clicked()
+            && action.is_none()
         {
             action = Some(PanelAction::SubmitComment);
         }
@@ -775,6 +805,12 @@ fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction>
     action
 }
 
+/// Дата комментария в заголовке его карточки.
+fn format_comment_date(at: Option<&chrono::DateTime<chrono::FixedOffset>>) -> String {
+    at.map(|at| at.format("%d.%m.%Y %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 fn loading(ui: &mut egui::Ui, what: &str) {
     ui.horizontal(|ui| {
         ui.add(egui::Spinner::new().size(12.0));
@@ -784,4 +820,21 @@ fn loading(ui: &mut egui::Ui, what: &str) {
                 .color(MUTED),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_date_is_shown_in_the_header() {
+        let at = chrono::DateTime::parse_from_str(
+            "2026-12-08T19:35:00.000+0300",
+            "%Y-%m-%dT%H:%M:%S%.3f%z",
+        )
+        .expect("дата разбирается");
+
+        assert_eq!(format_comment_date(Some(&at)), "08.12.2026 19:35");
+        assert_eq!(format_comment_date(None), "");
+    }
 }

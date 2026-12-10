@@ -12,6 +12,7 @@ pub mod auth;
 mod client;
 mod convert;
 mod credentials;
+mod directory;
 mod dto;
 mod error;
 mod query;
@@ -22,6 +23,7 @@ pub mod write;
 pub use auth::{AccessToken, AuthError, OauthClient, OauthConfig, PkceCode};
 pub use client::{TrackerClient, EXPAND_DECORATION};
 pub use credentials::{Credentials, OrgKind, Organization, Token};
+pub use directory::{DirectoryClient, DirectoryOrganization};
 pub use error::ApiError;
 pub use query::IssueQuery;
 pub use transport::{

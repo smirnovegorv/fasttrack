@@ -94,9 +94,40 @@ impl IssueCache {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+    /// Кладёт свежий текст задачи, сохраняя уже загруженные комментарии
+    /// и вложения: предзагрузка и фоновое обновление не должны их затирать.
+    pub fn put_text(&mut self, issue: Issue) {
+        let key = issue.key.clone();
+        let extras = self
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.extras.clone());
+
+        match extras {
+            Some((comments, attachments)) => {
+                self.put(key, CachedIssue::full(issue, comments, attachments));
+            }
+            None => self.put(key, CachedIssue::text_only(issue)),
+        }
+    }
+
+    /// Дополняет уже открытую задачу комментариями и вложениями.
+    ///
+    /// `false` — задачи в кеше нет: например, пользователь успел закрыть её
+    /// или открыть другую. Тогда и класть некуда.
+    pub fn set_extras(
+        &mut self,
+        key: &IssueKey,
+        comments: Vec<Comment>,
+        attachments: Vec<Attachment>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+
+        entry.extras = Some((comments, attachments));
+        self.touch(key);
+        true
     }
 
     fn touch(&mut self, key: &IssueKey) {
@@ -134,6 +165,7 @@ mod tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -196,13 +228,43 @@ mod tests {
     }
 
     #[test]
-    fn clear_removes_everything() {
+    fn text_update_keeps_loaded_extras() {
+        let mut cache = IssueCache::new(4);
+        cache.put(
+            key("A-1"),
+            CachedIssue::full(issue("A-1"), Vec::new(), Vec::new()),
+        );
+
+        let mut fresh = issue("A-1");
+        fresh.summary = "Новый заголовок".to_owned();
+        cache.put_text(fresh);
+
+        let found = cache.get(&key("A-1")).expect("задача в кеше");
+        assert_eq!(found.issue.summary, "Новый заголовок");
+        assert!(
+            found.extras.is_some(),
+            "фоновое обновление текста не затирает комментарии"
+        );
+    }
+
+    #[test]
+    fn extras_are_attached_to_a_known_issue() {
         let mut cache = IssueCache::new(4);
         cache.put(key("A-1"), CachedIssue::text_only(issue("A-1")));
-        cache.clear();
 
+        assert!(cache.set_extras(&key("A-1"), Vec::new(), Vec::new()));
+        assert!(cache
+            .get(&key("A-1"))
+            .expect("задача в кеше")
+            .extras
+            .is_some());
+    }
+
+    #[test]
+    fn extras_for_unknown_issue_are_not_stored() {
+        let mut cache = IssueCache::new(4);
+        assert!(!cache.set_extras(&key("A-1"), Vec::new(), Vec::new()));
         assert_eq!(cache.len(), 0);
-        assert!(!cache.contains(&key("A-1")));
     }
 
     #[test]
@@ -220,6 +282,7 @@ mod tests {
             login: None,
             display: "Егор Смирнов".to_owned(),
             email: None,
+            avatar_url: None,
         });
 
         cache.put(key("A-1"), CachedIssue::text_only(stored));

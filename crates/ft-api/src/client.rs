@@ -28,6 +28,16 @@ const ERROR_BODY_LIMIT: usize = 300;
 /// Значение `expand`, которое раскрывает обложку карточки в ссылки.
 pub const EXPAND_DECORATION: &str = "sfDecoration";
 
+/// Портрет пользователя в Яндекс ID: оттуда берётся аватарка.
+///
+/// Публичный API Трекера адрес аватарки не отдаёт, а Passport отдаёт его
+/// владельцу токена. Поэтому настоящая аватарка есть только у текущего
+/// пользователя; остальным рисуются инициалы.
+const PASSPORT_INFO_URL: &str = "https://login.yandex.ru/info?format=json";
+
+/// Где лежат картинки аватарок Яндекс ID.
+const AVATAR_BASE_URL: &str = "https://avatars.yandex.net/get-yapic";
+
 #[derive(Debug)]
 pub struct TrackerClient<T: HttpTransport> {
     transport: T,
@@ -63,6 +73,39 @@ impl<T: HttpTransport> TrackerClient<T> {
     pub fn myself(&self) -> Result<User, ApiError> {
         let dto: dto::UserDto = self.get("/myself", &[])?;
         Ok(convert::user(&dto))
+    }
+
+    /// Аватарка текущего пользователя из Яндекс ID.
+    ///
+    /// Публичный API Трекера её не отдаёт, поэтому идём в Passport тем же
+    /// OAuth-токеном. У чужого пользователя так аватарку не получить: Passport
+    /// отвечает только про владельца токена.
+    pub fn my_avatar_url(&self) -> Result<Option<String>, ApiError> {
+        let response = self.transport.execute(HttpRequest {
+            method: Method::Get,
+            url: PASSPORT_INFO_URL.to_owned(),
+            headers: vec![
+                (
+                    "Authorization".to_owned(),
+                    format!("OAuth {}", self.credentials.token.expose()),
+                ),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ],
+            body: None,
+            class: RequestClass::General,
+        })?;
+        let body = self.check_status(response)?;
+        let info: PassportInfoDto = self.decode(&body)?;
+
+        if info.is_avatar_empty {
+            return Ok(None);
+        }
+
+        Ok(info
+            .default_avatar_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("{AVATAR_BASE_URL}/{id}/islands-200")))
     }
 
     /// Доски организации. Колонки здесь пустые: их отдаёт [`Self::board_columns`].
@@ -153,6 +196,22 @@ impl<T: HttpTransport> TrackerClient<T> {
         Ok(dtos.into_iter().filter_map(convert::attachment).collect())
     }
 
+    /// Скачивает картинку по публичному адресу без токена.
+    ///
+    /// Аватарки лежат на `avatars.yandex.net`; токен Трекера туда отправлять
+    /// незачем, а подписанные адреса вложений и так работают без заголовков.
+    pub fn download_public(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let response = self.transport.execute(HttpRequest {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers: vec![("Accept".to_owned(), "image/*".to_owned())],
+            body: None,
+            class: RequestClass::Media,
+        })?;
+
+        self.check_status(response)
+    }
+
     /// Скачивает файл по адресу, который вернул Трекер.
     ///
     /// Адреса вложений и миниатюр абсолютные, поэтому метод принимает их
@@ -170,7 +229,9 @@ impl<T: HttpTransport> TrackerClient<T> {
             url: url.to_owned(),
             headers,
             body: None,
-            class: RequestClass::General,
+            // Вложения и миниатюры лежат на S3: лимит API Трекера к ним не
+            // относится, а общий класс ставил бы картинки в очередь запросов.
+            class: RequestClass::Media,
         })?;
 
         self.check_status(response)
@@ -276,6 +337,16 @@ impl<T: HttpTransport> TrackerClient<T> {
 
         Ok(url.into())
     }
+}
+
+/// Ответ Passport о портрете текущего пользователя.
+#[derive(Debug, Default, serde::Deserialize)]
+struct PassportInfoDto {
+    #[serde(default)]
+    default_avatar_id: Option<String>,
+    /// Портрет — заглушка, которую Яндекс выдаёт всем без своей фотографии.
+    #[serde(default)]
+    is_avatar_empty: bool,
 }
 
 fn page_query() -> Vec<(String, String)> {

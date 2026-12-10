@@ -14,11 +14,12 @@ use crate::args::SmokeArgs;
 pub const TOKEN_ENV: &str = "FASTTRACKER_TOKEN";
 
 /// Поля задачи, которые нужны доске. Проекция уменьшает ответ в разы.
-const BOARD_FIELDS: [&str; 7] = [
+const BOARD_FIELDS: [&str; 8] = [
     "key",
     "summary",
     "status",
     "assignee",
+    "parent",
     "priority",
     "boards",
     "sfDecoration",
@@ -40,6 +41,11 @@ pub fn run(args: &SmokeArgs) -> Result<(), Box<dyn Error>> {
 
     let me = client.myself()?;
     println!("Пользователь: {}", me.display);
+    match client.my_avatar_url() {
+        Ok(Some(_)) => println!("Аватарка: есть"),
+        Ok(None) => println!("Аватарка: нет"),
+        Err(error) => println!("Аватарка: не получена ({error})"),
+    }
 
     let columns = client.board_columns(args.board)?;
     let name = client
@@ -94,6 +100,9 @@ fn report(board: &Board, issues: &[Issue]) {
                 issue.summary,
                 cover_mark(issue)
             );
+            if let Some(parent) = &issue.parent {
+                println!("          родитель: {}  {}", parent.key, parent.display);
+            }
         }
     }
 
@@ -167,6 +176,7 @@ mod tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }

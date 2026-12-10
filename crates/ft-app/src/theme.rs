@@ -22,6 +22,11 @@ pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x25, 0x5C, 0xCC);
 pub const DANGER_BG: Color32 = Color32::from_rgb(0xFC, 0xEC, 0xEC);
 /// Фон второстепенной кнопки.
 pub const GHOST: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
+/// Полоса родительской задачи над карточкой.
+///
+/// Заметно темнее фона колонки: иначе полоса сливается с ним и карточка
+/// выглядит так, будто заголовка родителя нет.
+pub const PARENT: Color32 = Color32::from_rgb(0xDD, 0xE1, 0xE8);
 
 const BOLD_FAMILY: &str = "bold";
 

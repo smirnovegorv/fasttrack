@@ -5,7 +5,10 @@
 //! настройки. Благодаря этому поведение доски проверяется тестами без окна
 //! и без сети.
 
-use ft_api::{IssuePatch, NewIssue};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ft_api::{DirectoryOrganization, IssuePatch, NewIssue, OrgKind};
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
 
 use crate::config::{Config, SavedOrganization};
@@ -35,6 +38,10 @@ pub enum Status {
 pub struct OpenIssue {
     pub key: IssueKey,
     pub issue: Option<Issue>,
+    /// Разобранное описание задачи: Markdown не парсится на каждом кадре.
+    pub description_doc: Option<Arc<ft_wiki::Document>>,
+    /// Разобранные комментарии по идентификатору.
+    pub comment_docs: HashMap<String, Arc<ft_wiki::Document>>,
     /// Пришла ли полная задача: у карточки с доски нет описания.
     pub full: bool,
     /// Идёт проверка изменений в фоне: задачу могли поправить другие.
@@ -73,6 +80,8 @@ impl OpenIssue {
         Self {
             key,
             issue: preview,
+            description_doc: None,
+            comment_docs: HashMap::new(),
             full: false,
             validating: true,
             comments: None,
@@ -98,6 +107,17 @@ impl OpenIssue {
                 .map(|date| date.format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
         }
+
+        // Разбираем Markdown один раз при загрузке. Если описание не
+        // изменилось (обновился статус или заголовок), дерево переиспользуем.
+        let unchanged = self
+            .issue
+            .as_ref()
+            .is_some_and(|current| current.description == issue.description);
+        if !unchanged || self.description_doc.is_none() {
+            self.description_doc = Some(Arc::new(ft_wiki::parse(&issue.description)));
+        }
+
         self.issue = Some(issue);
         self.full = true;
     }
@@ -331,6 +351,8 @@ pub struct BoardModel {
     pub search_text: String,
     /// Показывать результаты поиска вместо доски.
     searching: bool,
+    /// Номер поискового запроса: ответ на устаревший поиск не применяем.
+    search_request: u64,
     /// Полный список задач доски: пока идёт поиск, он ждёт в стороне.
     board_issues: Vec<Issue>,
     /// Номер последней загруженной страницы задач доски.
@@ -360,6 +382,11 @@ pub struct BoardModel {
     pub notifications: Vec<Notification>,
     /// Открыт ли список уведомлений.
     pub notifications_open: bool,
+    /// Чем закончился запрос списка организаций Яндекс 360.
+    ///
+    /// Пусто, пока запрос не пришёл; ошибка не мешает работать с уже
+    /// сохранёнными организациями.
+    pub organizations_error: Option<String>,
 }
 
 impl BoardModel {
@@ -375,6 +402,7 @@ impl BoardModel {
             open: None,
             search_text: String::new(),
             searching: false,
+            search_request: 0,
             board_issues: Vec::new(),
             page: 0,
             has_more: false,
@@ -389,6 +417,7 @@ impl BoardModel {
             sort: BoardSort::default(),
             notifications: Vec::new(),
             notifications_open: false,
+            organizations_error: None,
         }
     }
 
@@ -410,11 +439,15 @@ impl BoardModel {
     /// Доска открывается сразу по номеру из настроек, не дожидаясь списка
     /// досок: список приходит параллельно и только уточняет название.
     pub fn startup(&mut self) -> Vec<Effect> {
+        // Список организаций нужен и тогда, когда ни одна ещё не выбрана:
+        // из него появляется первая.
+        let mut effects = vec![Effect::Worker(Command::LoadOrganizations)];
+
         let Some(organization) = self.config.selected().cloned() else {
-            return Vec::new();
+            return effects;
         };
 
-        let mut effects = vec![Effect::Worker(Command::SwitchOrganization(organization))];
+        effects.push(Effect::Worker(Command::SwitchOrganization(organization)));
 
         if let (Some(board_id), Some(name)) = (self.config.board, self.config.board_name.clone()) {
             effects.push(Effect::Worker(Command::LoadBoard { board_id, name }));
@@ -432,11 +465,78 @@ impl BoardModel {
         vec![Effect::Persist]
     }
 
+    /// Дополняет список организаций тем, что нашлось в Яндекс 360.
+    ///
+    /// Directory API знает только организации Яндекс 360: Yandex Cloud
+    /// (`bpf…`) в нём нет и остаётся в ручном вводе. Названия обновляем —
+    /// организацию могли переименовать.
+    fn apply_organizations(&mut self, found: Vec<DirectoryOrganization>) -> Vec<Effect> {
+        let mut changed = false;
+
+        for organization in found {
+            let title = match organization.title.trim() {
+                "" => organization.id.clone(),
+                title => title.to_owned(),
+            };
+
+            match self
+                .config
+                .organizations
+                .iter_mut()
+                .find(|saved| saved.id == organization.id)
+            {
+                Some(saved) if saved.kind != OrgKind::Yandex360 || saved.title != title => {
+                    saved.kind = OrgKind::Yandex360;
+                    saved.title = title;
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.config.organizations.push(SavedOrganization::new(
+                        organization.id,
+                        OrgKind::Yandex360,
+                        title,
+                    ));
+                    changed = true;
+                }
+            }
+        }
+
+        self.organizations_error = None;
+
+        // Выбор пользователя не трогаем, но если не выбрано ничего, берём
+        // первую организацию: иначе экран останется пустым.
+        if self.config.selected().is_none() {
+            if let Some(first) = self.config.organizations.first().cloned() {
+                return self.switch_organization(first);
+            }
+        }
+
+        if changed {
+            return vec![Effect::Persist];
+        }
+
+        Vec::new()
+    }
+
     /// Реакция на событие фонового потока.
     pub fn on_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Myself(user) => {
                 self.myself = Some(*user);
+                Vec::new()
+            }
+            Event::MyAvatar(url) => {
+                if let Some(me) = self.myself.as_mut() {
+                    me.avatar_url = url;
+                }
+                self.avatar_effects()
+            }
+            Event::Organizations(organizations) => self.apply_organizations(organizations),
+            Event::OrganizationsError(message) => {
+                // Список организаций — удобство, а не условие работы: молча
+                // остаёмся при том, что уже сохранено, и ждём ручного ввода.
+                self.organizations_error = Some(message);
                 Vec::new()
             }
             Event::Boards(boards) => {
@@ -454,6 +554,7 @@ impl BoardModel {
                     // Другая доска: поиск к ней не относится.
                     self.search_text.clear();
                     self.searching = false;
+                    self.search_request = self.search_request.wrapping_add(1);
                     self.board_issues.clear();
                 }
                 // Пока идёт поиск, свежий список доски ждёт в стороне:
@@ -482,11 +583,17 @@ impl BoardModel {
             }
             Event::BoardPage {
                 board_id,
+                page,
                 issues,
                 has_more,
             } => {
                 // Страница пришла для прежней доски — не наше дело.
                 if self.board.as_ref().map(|board| board.id) != Some(board_id) {
+                    return Vec::new();
+                }
+                // Страницы приходят по порядку; запоздавшую или повторную
+                // не применяем, иначе счётчик страниц поедет.
+                if page != self.page + 1 {
                     return Vec::new();
                 }
                 // Догруженные задачи добавляем в конец, повторы пропускаем:
@@ -501,7 +608,7 @@ impl BoardModel {
                         target.push(issue);
                     }
                 }
-                self.page += 1;
+                self.page = page;
                 self.has_more = has_more;
                 self.cover_effects()
             }
@@ -516,11 +623,14 @@ impl BoardModel {
                     return Vec::new();
                 };
 
+                let comment_id = comment.id.clone();
+                let document = Arc::new(ft_wiki::parse(&comment.text));
                 if let Some(comments) = open.comments.as_mut() {
                     if let Some(existing) = comments.iter_mut().find(|item| item.id == comment.id) {
                         *existing = comment;
                     }
                 }
+                open.comment_docs.insert(comment_id, document);
                 open.editing_comment = None;
                 open.comment_edit_draft.clear();
                 self.notice = Some("Комментарий изменён".to_owned());
@@ -592,9 +702,17 @@ impl BoardModel {
                 Vec::new()
             }
 
-            Event::BoardSearch { board_id, issues } => {
-                // Результаты от прежней доски не показываем.
-                if self.board.as_ref().map(|board| board.id) != Some(board_id) {
+            Event::BoardSearch {
+                board_id,
+                request_id,
+                issues,
+            } => {
+                // Результаты от прежней доски или от прежнего запроса не
+                // показываем: они могли прийти уже после очистки строки.
+                if self.board.as_ref().map(|board| board.id) != Some(board_id)
+                    || request_id != self.search_request
+                    || !self.searching
+                {
                     return Vec::new();
                 }
 
@@ -603,7 +721,11 @@ impl BoardModel {
                 self.cover_effects()
             }
 
-            Event::BoardRefreshed { issues } => {
+            Event::BoardRefreshed { board_id, issues } => {
+                // Обновление могло начаться на прежней доске.
+                if self.board.as_ref().map(|board| board.id) != Some(board_id) {
+                    return Vec::new();
+                }
                 // Колонки, открытая задача и прокрутка не трогаются.
                 if self.searching {
                     self.board_issues = issues;
@@ -623,6 +745,13 @@ impl BoardModel {
                 cached,
             } => {
                 if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    // Разбираем комментарии один раз здесь, а не в отрисовке.
+                    open.comment_docs = comments
+                        .iter()
+                        .map(|comment| {
+                            (comment.id.clone(), Arc::new(ft_wiki::parse(&comment.text)))
+                        })
+                        .collect();
                     open.comments = Some(comments);
                     open.attachments = Some(attachments);
                     if !cached {
@@ -657,6 +786,8 @@ impl BoardModel {
             }
             Event::CommentAdded { key, comment } => {
                 if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    open.comment_docs
+                        .insert(comment.id.clone(), Arc::new(ft_wiki::parse(&comment.text)));
                     open.comments.get_or_insert_with(Vec::new).push(comment);
                     open.comment_draft.clear();
                 }
@@ -767,7 +898,10 @@ impl BoardModel {
         self.config.board_name = Some(name.clone());
         self.search_text.clear();
         self.searching = false;
+        self.search_request = self.search_request.wrapping_add(1);
         self.board_issues.clear();
+        self.page = 0;
+        self.has_more = false;
         let mut effects = self.load_board(board_id, name);
         effects.push(Effect::Persist);
         effects
@@ -777,6 +911,9 @@ impl BoardModel {
     ///
     /// Ищем на сервере: так находятся и задачи, у которых совпадение только
     /// в комментариях или в описании, — их нет в загруженной доске.
+    ///
+    /// Каждому запросу даётся номер: ответ на прежний запрос мог прийти
+    /// позже нового, и тогда его нужно отбросить, а не затирать доску.
     pub fn search(&mut self, text: &str) -> Vec<Effect> {
         self.search_text = text.to_owned();
         let text = text.trim().to_owned();
@@ -784,6 +921,9 @@ impl BoardModel {
         let Some(board_id) = self.board.as_ref().map(|board| board.id) else {
             return Vec::new();
         };
+
+        self.search_request = self.search_request.wrapping_add(1);
+        let request_id = self.search_request;
 
         if text.is_empty() {
             // Возвращаем доску, только если её действительно прятали.
@@ -800,7 +940,11 @@ impl BoardModel {
         }
 
         self.status = Status::Loading;
-        vec![Effect::Worker(Command::SearchBoard { board_id, text })]
+        vec![Effect::Worker(Command::SearchBoard {
+            board_id,
+            text,
+            request_id,
+        })]
     }
 
     /// Показываются ли сейчас результаты поиска.
@@ -819,12 +963,34 @@ impl BoardModel {
         issues.into_iter().map(|(_, issue)| issue).collect()
     }
 
-    /// Повторить запрос с текущим текстом фильтра.
+    /// Перезагрузить экран целиком — как F5 в браузере.
+    ///
+    /// Доска приносит только карточки, поэтому отдельно перечитываем открытую
+    /// задачу (вместе с комментариями и вложениями) и справочники: чаще всего
+    /// устаревают именно они. Идущий поиск повторяем, иначе обновлённая доска
+    /// осталась бы с прежними результатами. Черновики правки не трогаем:
+    /// случайный F5 не должен стирать набранный текст.
     pub fn reload(&mut self) -> Vec<Effect> {
         let Some(board) = self.board.clone() else {
             return Vec::new();
         };
-        self.load_board(board.id, board.name)
+
+        self.notice = None;
+        let mut effects = self.load_board(board.id, board.name);
+        effects.push(Effect::Worker(Command::LoadDictionaries));
+
+        if let Some(open) = &self.open {
+            effects.push(Effect::Worker(Command::LoadIssue {
+                key: open.key.clone(),
+            }));
+        }
+
+        if self.searching {
+            let text = self.search_text.clone();
+            effects.extend(self.search(&text));
+        }
+
+        effects
     }
 
     /// Переключение организации: данные прежней больше не относятся к делу.
@@ -838,7 +1004,10 @@ impl BoardModel {
         self.selected = None;
         self.search_text.clear();
         self.searching = false;
+        self.search_request = self.search_request.wrapping_add(1);
         self.board_issues.clear();
+        self.page = 0;
+        self.has_more = false;
         self.requested_images.clear();
         self.status = Status::Loading;
 
@@ -1460,9 +1629,13 @@ impl BoardModel {
         if !self.has_more {
             return Vec::new();
         }
+        let Some(board_id) = self.board.as_ref().map(|board| board.id) else {
+            return Vec::new();
+        };
 
         self.status = Status::Loading;
         vec![Effect::Worker(Command::LoadMore {
+            board_id,
             page: self.page + 1,
         })]
     }
@@ -1566,15 +1739,35 @@ impl BoardModel {
         };
 
         // Картинки из описания, из комментариев и все картинки-вложения:
-        // плитка в списке тоже показывает миниатюру.
-        let mut ids: std::collections::BTreeSet<u64> = ft_wiki::parse(&issue.description)
-            .image_sources()
-            .iter()
-            .filter_map(|source| crate::attachments::attachment_id_from_source(source))
-            .collect();
+        // плитка в списке тоже показывает миниатюру. Дерево разметки уже
+        // разобрано при загрузке, повторно его не строим.
+        let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+
+        match &open.description_doc {
+            Some(document) => {
+                ids.extend(
+                    document
+                        .image_sources()
+                        .iter()
+                        .filter_map(|source| crate::attachments::attachment_id_from_source(source)),
+                );
+            }
+            None => {
+                ids.extend(
+                    ft_wiki::parse(&issue.description)
+                        .image_sources()
+                        .iter()
+                        .filter_map(|source| crate::attachments::attachment_id_from_source(source)),
+                );
+            }
+        }
 
         for comment in open.comments.iter().flatten() {
-            for source in ft_wiki::parse(&comment.text).image_sources() {
+            let sources = match open.comment_docs.get(&comment.id) {
+                Some(document) => document.image_sources(),
+                None => ft_wiki::parse(&comment.text).image_sources(),
+            };
+            for source in sources {
                 if let Some(id) = crate::attachments::attachment_id_from_source(&source) {
                     ids.insert(id);
                 }
@@ -1612,6 +1805,24 @@ impl BoardModel {
         effects
     }
 
+    /// Просит аватарку текущего пользователя, если она ещё не загружена.
+    fn avatar_effects(&mut self) -> Vec<Effect> {
+        let Some(url) = self
+            .myself
+            .as_ref()
+            .and_then(|user| user.avatar_url.clone())
+        else {
+            return Vec::new();
+        };
+
+        let key = crate::attachments::avatar_key(&url);
+        if !self.requested_images.insert(key.clone()) {
+            return Vec::new();
+        }
+
+        vec![Effect::Worker(Command::LoadImage { key, url })]
+    }
+
     /// Просит обложки, которые ещё не запрашивали.
     fn cover_effects(&mut self) -> Vec<Effect> {
         let Some(organization) = self.config.selected.clone() else {
@@ -1621,7 +1832,7 @@ impl BoardModel {
         let mut effects = Vec::new();
         for issue in &self.issues {
             let Some(cover) = &issue.cover else { continue };
-            let Some(url) = cover.preview_url() else {
+            let Some(url) = cover.display_url() else {
                 continue;
             };
             let key = cover.cache_key(&organization);
@@ -1672,6 +1883,7 @@ mod tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -1699,6 +1911,89 @@ mod tests {
     }
 
     #[test]
+    fn directory_organizations_are_added_to_the_list() {
+        let mut config = Config::default();
+        config.add_organization(SavedOrganization::new("1", OrgKind::Yandex360, "Первая"));
+        config.add_organization(SavedOrganization::new("bpf1", OrgKind::Cloud, "Облако"));
+        config.select("1");
+        let mut model = BoardModel::new(config);
+
+        let effects = model.on_event(Event::Organizations(vec![
+            DirectoryOrganization {
+                id: "1".to_owned(),
+                title: "Первое имя".to_owned(),
+            },
+            DirectoryOrganization {
+                id: "2".to_owned(),
+                title: "Новая".to_owned(),
+            },
+        ]));
+
+        assert_eq!(effects, vec![Effect::Persist]);
+        assert_eq!(model.config().organizations.len(), 3);
+        assert_eq!(model.config().organizations[0].title, "Первое имя");
+        assert_eq!(
+            model.config().selected().map(|org| org.id.as_str()),
+            Some("1"),
+            "выбор пользователя не меняется"
+        );
+        assert!(model.organizations_error.is_none());
+    }
+
+    #[test]
+    fn first_directory_organization_is_selected_when_nothing_chosen() {
+        let mut model = BoardModel::new(Config::default());
+
+        let effects = model.on_event(Event::Organizations(vec![DirectoryOrganization {
+            id: "7730273".to_owned(),
+            title: "Urban-ITMO".to_owned(),
+        }]));
+
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::Worker(Command::SwitchOrganization(_)),
+                Effect::Worker(Command::LoadBoards),
+                Effect::Worker(Command::LoadDictionaries),
+                Effect::Persist
+            ]
+        ));
+        assert_eq!(
+            model.config().selected().map(|org| org.id.as_str()),
+            Some("7730273")
+        );
+    }
+
+    #[test]
+    fn organizations_error_keeps_the_saved_list() {
+        let mut config = Config::default();
+        config.add_organization(SavedOrganization::new("1", OrgKind::Yandex360, "Первая"));
+        config.select("1");
+        let mut model = BoardModel::new(config);
+
+        model.on_event(Event::OrganizationsError(
+            "нет права directory:read_organization".to_owned(),
+        ));
+
+        assert_eq!(model.config().organizations.len(), 1);
+        assert_eq!(
+            model.config().selected().map(|org| org.id.as_str()),
+            Some("1"),
+            "без списка организаций работа продолжается как раньше"
+        );
+        assert!(model.organizations_error.is_some());
+    }
+
+    #[test]
+    fn startup_asks_for_organizations_without_a_selection() {
+        let mut model = BoardModel::new(Config::default());
+        assert_eq!(
+            model.startup(),
+            vec![Effect::Worker(Command::LoadOrganizations)]
+        );
+    }
+
+    #[test]
     fn already_loaded_board_is_not_reloaded() {
         let mut model = model(Some(5));
         model.on_event(Event::Board {
@@ -1715,6 +2010,28 @@ mod tests {
             Some("Генератор"),
             "название уточняется без второго запроса"
         );
+    }
+
+    #[test]
+    fn myself_asks_for_avatar_once_it_is_known() {
+        let mut model = model(Some(5));
+        let me = User::new("me", "Я");
+
+        let effects = model.on_event(Event::Myself(Box::new(me)));
+        assert!(effects.is_empty(), "аватарку ещё не принесли");
+
+        let effects = model.on_event(Event::MyAvatar(Some(
+            "https://avatars.yandex.net/get-yapic/1/islands-200".to_owned(),
+        )));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::LoadImage { .. })]
+        ));
+
+        let again = model.on_event(Event::MyAvatar(Some(
+            "https://avatars.yandex.net/get-yapic/1/islands-200".to_owned(),
+        )));
+        assert!(again.is_empty(), "ту же аватарку второй раз не просим");
     }
 
     #[test]
@@ -1768,6 +2085,7 @@ mod tests {
         });
 
         model.on_event(Event::BoardRefreshed {
+            board_id: 5,
             issues: vec![issue("A-1")],
         });
 
@@ -1979,7 +2297,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_repeats_current_board() {
+    fn reload_repeats_current_board_and_dictionaries() {
         let mut model = model(Some(5));
         model.on_event(Event::Board {
             board: board(5, "Пять"),
@@ -1991,8 +2309,59 @@ mod tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::LoadBoard { board_id: 5, .. })]
+            [
+                Effect::Worker(Command::LoadBoard { board_id: 5, .. }),
+                Effect::Worker(Command::LoadDictionaries)
+            ]
         ));
+    }
+
+    #[test]
+    fn reload_refreshes_open_issue_and_repeats_search() {
+        let mut model = board_with_issue();
+        model.open_issue(key("A-1"));
+        model.search("релиз");
+
+        let effects = model.reload();
+
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::LoadIssue { key: reloaded }) if reloaded == &key("A-1")
+            )),
+            "доска приносит только карточку: открытую задачу нужно перечитать отдельно"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::SearchBoard { text, .. }) if text == "релиз"
+            )),
+            "результаты поиска тоже должны обновиться"
+        );
+    }
+
+    #[test]
+    fn reload_keeps_open_issue_drafts() {
+        let mut model = board_with_issue();
+        model.open_issue(key("A-1"));
+        if let Some(open) = model.open.as_mut() {
+            open.comment_draft = "не отправленный комментарий".to_owned();
+        }
+
+        model.reload();
+
+        assert_eq!(
+            model.open.as_ref().map(|open| open.comment_draft.as_str()),
+            Some("не отправленный комментарий"),
+            "F5 не должен стирать набранный текст"
+        );
+    }
+
+    #[test]
+    fn reload_without_board_does_nothing() {
+        let mut model = model(None);
+
+        assert!(model.reload().is_empty());
     }
 
     fn column(id: &str, name: &str, status_key: &str, status_display: &str) -> BoardColumn {
@@ -2184,6 +2553,7 @@ mod write_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -2461,6 +2831,7 @@ mod field_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -2563,6 +2934,7 @@ mod field_tests {
                 login: Some("larvatus".to_owned()),
                 display: "Alexander Savichev".to_owned(),
                 email: None,
+                avatar_url: None,
             }],
             priorities: vec![EntityRef::new("3", "normal", "Средний")],
             issue_types: vec![EntityRef::new("2", "task", "Задача")],
@@ -2601,6 +2973,7 @@ mod page_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -2642,7 +3015,10 @@ mod page_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::LoadMore { page: 2 })]
+            [Effect::Worker(Command::LoadMore {
+                board_id: 5,
+                page: 2
+            })]
         ));
     }
 
@@ -2651,6 +3027,7 @@ mod page_tests {
         let mut model = ready();
         model.on_event(Event::BoardPage {
             board_id: 5,
+            page: 2,
             issues: vec![issue("A-1"), issue("A-2")],
             has_more: false,
         });
@@ -2661,10 +3038,32 @@ mod page_tests {
     }
 
     #[test]
+    fn duplicate_page_is_ignored() {
+        let mut model = ready();
+        model.on_event(Event::BoardPage {
+            board_id: 5,
+            page: 2,
+            issues: vec![issue("A-2")],
+            has_more: true,
+        });
+
+        model.on_event(Event::BoardPage {
+            board_id: 5,
+            page: 2,
+            issues: vec![issue("A-3")],
+            has_more: true,
+        });
+
+        assert_eq!(model.page, 2, "счётчик страниц не должен ехать");
+        assert!(model.issues.iter().all(|issue| issue.key.as_str() != "A-3"));
+    }
+
+    #[test]
     fn last_page_stops_the_button() {
         let mut model = ready();
         model.on_event(Event::BoardPage {
             board_id: 5,
+            page: 2,
             issues: vec![issue("A-2")],
             has_more: false,
         });
@@ -2677,11 +3076,13 @@ mod page_tests {
         let mut model = ready();
         model.on_event(Event::BoardPage {
             board_id: 5,
+            page: 2,
             issues: vec![issue("A-2")],
             has_more: false,
         });
 
         model.on_event(Event::BoardRefreshed {
+            board_id: 5,
             issues: vec![issue("A-1"), issue("A-2")],
         });
 
@@ -2758,6 +3159,7 @@ mod search_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -2801,7 +3203,7 @@ mod search_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::SearchBoard { board_id: 5, text })] if text == "рельеф"
+            [Effect::Worker(Command::SearchBoard { board_id: 5, text, request_id: 2 })] if text == "рельеф"
         ));
         assert!(model.is_searching());
     }
@@ -2813,6 +3215,7 @@ mod search_tests {
 
         model.on_event(Event::BoardSearch {
             board_id: 5,
+            request_id: 2,
             issues: vec![
                 issue("A-4", "Ничего", "", Some("Пётр Рельефов")),
                 issue("A-3", "Ничего", "", None),
@@ -2834,11 +3237,47 @@ mod search_tests {
     }
 
     #[test]
+    fn stale_search_answer_does_not_poison_the_board() {
+        let mut model = model();
+        model.search("рельеф");
+        // Пока ответ едет, строку очистили — доска вернулась.
+        model.search("");
+
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-9", "Рельеф", "", None)],
+        });
+
+        assert!(!model.is_searching());
+        assert_eq!(
+            model.issues[0].key.as_str(),
+            "A-1",
+            "ответ на отменённый поиск не затирает доску"
+        );
+        assert_eq!(model.issues.len(), 1);
+    }
+
+    #[test]
+    fn refresh_of_another_board_is_ignored() {
+        let mut model = model();
+
+        model.on_event(Event::BoardRefreshed {
+            board_id: 7,
+            issues: vec![issue("A-7", "Чужая доска", "", None)],
+        });
+
+        assert_eq!(model.issues[0].key.as_str(), "A-1");
+        assert_eq!(model.issues.len(), 1);
+    }
+
+    #[test]
     fn clearing_search_returns_the_whole_board() {
         let mut model = model();
         model.search("рельеф");
         model.on_event(Event::BoardSearch {
             board_id: 5,
+            request_id: 2,
             issues: vec![issue("A-9", "Рельеф", "", None)],
         });
         assert_eq!(model.issues.len(), 1);
@@ -2856,10 +3295,12 @@ mod search_tests {
         model.search("рельеф");
         model.on_event(Event::BoardSearch {
             board_id: 5,
+            request_id: 2,
             issues: vec![issue("A-9", "Рельеф", "", None)],
         });
 
         model.on_event(Event::BoardRefreshed {
+            board_id: 5,
             issues: vec![issue("A-1", "Рельеф участка", "", None)],
         });
 
@@ -2928,8 +3369,76 @@ mod panel_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
+    }
+
+    #[test]
+    fn markdown_is_parsed_when_issue_and_comments_arrive() {
+        let model = model();
+        let open = model.open.as_ref().expect("задача открыта");
+
+        assert!(
+            open.description_doc.is_some(),
+            "описание разобрано при загрузке"
+        );
+        assert!(
+            open.comment_docs.contains_key("7"),
+            "комментарий разобран при загрузке"
+        );
+    }
+
+    #[test]
+    fn parsed_description_is_reused_when_only_status_changes() {
+        let mut model = model();
+        let first = model
+            .open
+            .as_ref()
+            .and_then(|open| open.description_doc.clone())
+            .expect("описание разобрано");
+
+        let mut updated = issue_with_key("A-1");
+        updated.status = EntityRef::new("2", "inProgress", "В работе");
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(updated),
+            cached: false,
+        });
+
+        let second = model
+            .open
+            .as_ref()
+            .and_then(|open| open.description_doc.clone())
+            .expect("описание разобрано");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "при том же описании дерево не разбирается заново"
+        );
+    }
+
+    #[test]
+    fn edited_comment_gets_a_fresh_parsed_document() {
+        let mut model = model();
+        let first = model
+            .open
+            .as_ref()
+            .and_then(|open| open.comment_docs.get("7").cloned())
+            .expect("комментарий разобран");
+
+        model.on_event(Event::CommentUpdated {
+            key: key("A-1"),
+            comment: comment("7", "**Новый** текст"),
+        });
+
+        let second = model
+            .open
+            .as_ref()
+            .and_then(|open| open.comment_docs.get("7").cloned())
+            .expect("комментарий разобран");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &second),
+            "изменённый комментарий разбирается заново"
+        );
     }
 
     #[test]
@@ -3307,6 +3816,7 @@ mod watch_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -3462,6 +3972,7 @@ mod sort_tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
@@ -3581,7 +4092,12 @@ mod sort_tests {
         // Сортировка включена, но к результатам поиска она не применяется:
         // иначе лучшее совпадение утонуло бы среди прочих.
         model.set_sort(SortKey::Priority);
-        model.search("рельеф");
+
+        let effects = model.search("рельеф");
+        let request_id = match effects.as_slice() {
+            [Effect::Worker(Command::SearchBoard { request_id, .. })] => *request_id,
+            other => panic!("неожиданные эффекты: {other:?}"),
+        };
 
         let mut title_match = issue("A-4", 5, 1, Some("trivial"));
         title_match.summary = "Рельеф участка".to_owned();
@@ -3591,6 +4107,7 @@ mod sort_tests {
 
         model.on_event(Event::BoardSearch {
             board_id: 5,
+            request_id,
             issues: vec![text_match, title_match],
         });
 

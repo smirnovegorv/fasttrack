@@ -171,6 +171,7 @@ mod tests {
             deadline: None,
             status_category: None,
             status_start: None,
+            parent: None,
             cover: None,
         }
     }
