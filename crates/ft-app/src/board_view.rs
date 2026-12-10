@@ -1,24 +1,24 @@
-//! Доска: колонки, карточки, обложки, перетаскивание и растягивание колонок.
+//! Доска: колонки, карточки, обложки, перетаскивание и сворачивание колонок.
 //!
 //! Доска — одно полотно: и вертикальная, и горизонтальная прокрутка двигают
 //! всё сразу, а не отдельные колонки. Поэтому колонки не имеют собственной
 //! прокрутки и растут по высоте содержимого.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
-    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
-    Vec2,
+    self, Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense,
+    Stroke, Vec2,
 };
 use ft_core::{Board, BoardColumn, Issue, IssueKey, User};
 
 use crate::theme::*;
-use crate::widgets::{avatar, human_duration, priority_color, status_color};
+use crate::widgets::{
+    avatar, human_duration, icon_button, paint_icon, priority_color, status_color, Icon,
+};
 
-/// Ширина колонки по умолчанию и пределы растягивания.
+/// Ширина колонки: край больше не тянется, ширина одна для всех.
 pub const COLUMN_WIDTH_DEFAULT: f32 = 300.0;
-pub const COLUMN_WIDTH_MIN: f32 = 220.0;
-pub const COLUMN_WIDTH_MAX: f32 = 640.0;
 
 const COLUMN_GAP: f32 = 12.0;
 const COLUMN_PADDING: f32 = 10.0;
@@ -26,8 +26,8 @@ const CARD_GAP: f32 = 8.0;
 /// Пропорции обложки на карточке: кадр 3:1, как у Трекера. Картинка
 /// заполняет его целиком, лишнее обрезается по центру.
 const COVER_ASPECT: f32 = 3.0;
-/// Полоса, за которую тянут край колонки.
-const RESIZE_HANDLE: f32 = 8.0;
+/// Ширина свёрнутой колонки: название, счётчик и кнопка «развернуть».
+const COLLAPSED_WIDTH: f32 = 44.0;
 
 /// Что тащат: только ключ задачи, остальное доска и так знает.
 #[derive(Clone, Debug)]
@@ -74,8 +74,8 @@ pub struct BoardOutput {
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
 ///
-/// `widths` хранит ширину колонок, изменённую пользователем: значение живёт
-/// между кадрами и переживает переключение доски в пределах сеанса.
+/// `collapsed` хранит свёрнутые колонки: набор живёт между кадрами и
+/// переживает переключение доски в пределах сеанса.
 /// `restore_offset` — прокрутка из прошлого запуска: применяется один раз,
 /// в первом кадре после запуска.
 #[allow(clippy::too_many_arguments)]
@@ -87,7 +87,7 @@ pub fn show(
     organization: &str,
     selected: Option<&IssueKey>,
     me: Option<&User>,
-    widths: &mut HashMap<String, f32>,
+    collapsed: &mut HashSet<String>,
     height_hint: &mut f32,
     restore_offset: Option<Vec2>,
 ) -> BoardOutput {
@@ -120,11 +120,6 @@ pub fn show(
             ui.spacing_mut().item_spacing.x = 0.0;
 
             for column in &board.columns {
-                let width = widths
-                    .get(&column.id)
-                    .copied()
-                    .unwrap_or(COLUMN_WIDTH_DEFAULT);
-
                 let in_column: Vec<&Issue> = issues
                     .iter()
                     .filter(|issue| {
@@ -143,15 +138,13 @@ pub fn show(
                     organization,
                     selected,
                     me,
-                    width,
+                    collapsed,
                     min_height,
                 );
                 if let Some(next) = column_action {
                     action = Some(next);
                 }
                 tallest = tallest.max(rendered);
-
-                resize_handle(ui, column, width, widths, min_height);
 
                 ui.add_space(COLUMN_GAP);
             }
@@ -259,41 +252,6 @@ fn drop_zone(
 
     (inner.inner, response.dnd_release_payload::<CardDrag>())
 }
-fn resize_handle(
-    ui: &mut egui::Ui,
-    column: &BoardColumn,
-    width: f32,
-    widths: &mut HashMap<String, f32>,
-    height: f32,
-) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(RESIZE_HANDLE, height.max(240.0)), Sense::drag());
-
-    let hot = response.hovered() || response.dragged();
-    if hot {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-
-    if response.dragged() {
-        let entry = widths.entry(column.id.clone()).or_insert(width);
-        let next = clamp_width(*entry + response.drag_delta().x);
-        *entry = next;
-    }
-
-    if hot {
-        let line = Rect::from_min_max(
-            egui::pos2(rect.center().x - 1.0, rect.top() + 8.0),
-            egui::pos2(rect.center().x + 1.0, rect.bottom() - 8.0),
-        );
-        ui.painter()
-            .rect_filled(line, CornerRadius::same(1), ACCENT);
-    }
-}
-
-/// Держит ширину колонки в разумных пределах.
-pub fn clamp_width(width: f32) -> f32 {
-    width.clamp(COLUMN_WIDTH_MIN, COLUMN_WIDTH_MAX)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn column_view(
@@ -304,9 +262,18 @@ fn column_view(
     organization: &str,
     selected: Option<&IssueKey>,
     me: Option<&User>,
-    width: f32,
+    collapsed: &mut HashSet<String>,
     min_height: f32,
 ) -> (Option<BoardAction>, f32) {
+    // Свёрнутая колонка — узкая полоса: задачи в ней не показываются.
+    if collapsed.contains(&column.id) {
+        let (expand, height) = collapsed_column(ui, column, issues.len(), min_height);
+        if expand {
+            collapsed.remove(&column.id);
+        }
+        return (None, height);
+    }
+
     let mut action = None;
     // Колонка может объединять несколько статусов: тогда у каждого своя зона
     // перетаскивания, и статус берётся от той зоны, куда отпустили карточку.
@@ -315,13 +282,13 @@ fn column_view(
     // Высоту не задаём: колонка должна уметь вырасти по содержимому —
     // иначе не измерить самую длинную.
     let inner = ui.vertical(|ui| {
-        ui.set_width(width);
+        ui.set_width(COLUMN_WIDTH_DEFAULT);
         Frame::NONE
             .fill(COLUMN)
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::same(COLUMN_PADDING as i8))
             .show(ui, |ui| {
-                ui.set_width(width - 2.0 * COLUMN_PADDING);
+                ui.set_width(COLUMN_WIDTH_DEFAULT - 2.0 * COLUMN_PADDING);
                 // Колонка растёт по содержимому: прокручивается вся доска.
                 ui.set_min_height(min_height - 2.0 * COLUMN_PADDING);
 
@@ -333,6 +300,12 @@ fn column_view(
                             .font(mono(11.0))
                             .color(MUTED),
                     );
+
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, Icon::Collapse, "Свернуть колонку") {
+                            collapsed.insert(column.id.clone());
+                        }
+                    });
                 });
                 ui.add_space(6.0);
 
@@ -407,6 +380,107 @@ fn column_view(
     });
 
     (action, inner.response.rect.height())
+}
+
+/// Свёрнутая колонка: узкая полоса с названием и счётчиком.
+///
+/// Возвращает `true`, если пользователь попросил развернуть, и высоту полосы.
+fn collapsed_column(
+    ui: &mut egui::Ui,
+    column: &BoardColumn,
+    count: usize,
+    min_height: f32,
+) -> (bool, f32) {
+    let height = min_height.max(240.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(COLLAPSED_WIDTH, height), Sense::click());
+    // Клик по всей полосе разворачивает: в кнопку 24 пикселя мышью не попасть.
+    let hovered = response.hovered();
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), COLUMN);
+
+    // Кнопка «развернуть» — стрелки наружу, как на заголовке колонки.
+    let button = Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 18.0),
+        Vec2::splat(24.0),
+    );
+    if hovered {
+        painter.rect_filled(button, CornerRadius::same(6), BG);
+    }
+    paint_icon(
+        painter,
+        Icon::Expand,
+        button,
+        if hovered { ACCENT } else { MUTED },
+    );
+
+    // Счётчик под кнопкой: полоса высотой во всю доску, и низ у неё далеко
+    // внизу — там число никто не увидит.
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.top() + 44.0),
+        Align2::CENTER_CENTER,
+        count.to_string(),
+        mono(11.0),
+        MUTED,
+    );
+
+    // Название — от верха полосы вниз: полоса растёт вместе с самой длинной
+    // колонкой, и по центру текст уехал бы за пределы экрана.
+    let text_rect = Rect::from_min_max(
+        egui::pos2(rect.left(), rect.top() + 58.0),
+        egui::pos2(rect.right(), rect.bottom() - 10.0),
+    );
+    paint_vertical_text(ui, text_rect, &column.name);
+
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let clicked = response.clicked();
+    let _ = response.on_hover_text("Развернуть колонку");
+
+    (clicked, height)
+}
+
+/// Название свёрнутой колонки: поворот на 90°, текст читается сверху вниз.
+fn paint_vertical_text(ui: &egui::Ui, rect: Rect, text: &str) {
+    if text.is_empty() || rect.height() < 24.0 {
+        return;
+    }
+
+    let font = bold(13.0);
+    let available = rect.height() - 4.0;
+    let mut galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+
+    if galley.size().x > available {
+        // Длинное название обрезаем по буквам: многоточие лучше обрыва.
+        let mut shortened = String::new();
+        for character in text.chars() {
+            let mut candidate = shortened.clone();
+            candidate.push(character);
+            candidate.push('…');
+            let measured = ui
+                .painter()
+                .layout_no_wrap(candidate.clone(), font.clone(), TEXT);
+            if measured.size().x > available {
+                break;
+            }
+            shortened.push(character);
+        }
+        shortened.push('…');
+        galley = ui.painter().layout_no_wrap(shortened, font, TEXT);
+    }
+
+    let size = galley.size();
+    // Поворот по часовой: первая буква сверху, текст идёт вниз. Верх текста
+    // прижимаем к верху полосы — она высотой во всю доску.
+    let angle = std::f32::consts::FRAC_PI_2;
+    let position = egui::pos2(rect.center().x + size.y / 2.0, rect.top());
+    ui.painter()
+        .add(egui::epaint::TextShape::new(position, galley, TEXT).with_angle(angle));
 }
 
 fn card(
@@ -792,13 +866,6 @@ mod tests {
     #[test]
     fn card_without_parent_has_no_strip() {
         assert_eq!(parent_caption(&issue_with_parent(None)), None);
-    }
-
-    #[test]
-    fn width_is_clamped_to_readable_range() {
-        assert_eq!(clamp_width(100.0), COLUMN_WIDTH_MIN);
-        assert_eq!(clamp_width(400.0), 400.0);
-        assert_eq!(clamp_width(2000.0), COLUMN_WIDTH_MAX);
     }
 
     #[test]

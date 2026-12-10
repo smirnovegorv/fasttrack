@@ -368,6 +368,10 @@ pub enum Icon {
     Reload,
     /// Меню приложения: три горизонтальные полосы.
     Menu,
+    /// Свернуть колонку: две стрелки внутрь.
+    Collapse,
+    /// Развернуть колонку: две стрелки наружу.
+    Expand,
 }
 
 /// Кнопка-значок размером со строку текста.
@@ -443,6 +447,16 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     }
 
     let color = if hovered { ACCENT } else { MUTED };
+    paint_icon(ui.painter(), icon, rect, color);
+
+    response
+}
+
+/// Рисует значок в прямоугольнике кнопки.
+///
+/// Отдельно от кнопки: свёрнутая колонка рисует стрелки «развернуть» на своём
+/// прямоугольнике, а не выделяет целый виджет.
+pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: Color32) {
     let stroke = egui::Stroke::new(1.2, color);
     let inner = rect.shrink(5.0);
 
@@ -451,17 +465,19 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
             // Три полосы: нажатие открывает меню приложения.
             for step in 0..3 {
                 let y = inner.top() + 2.0 + step as f32 * 4.0;
-                ui.painter().line_segment(
+                painter.line_segment(
                     [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
                     egui::Stroke::new(1.6, color),
                 );
             }
         }
+        Icon::Collapse => paint_chevrons(painter, inner, color, true),
+        Icon::Expand => paint_chevrons(painter, inner, color, false),
         Icon::ExternalLink => {
             // Рамка «окна» с вырезанным верхним правым углом и стрелка наружу.
             let window =
                 egui::Rect::from_min_max(inner.min, egui::pos2(inner.max.x - 5.0, inner.max.y));
-            ui.painter().rect_stroke(
+            painter.rect_stroke(
                 window,
                 egui::CornerRadius::same(2),
                 stroke,
@@ -470,18 +486,16 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
 
             let tail = egui::pos2(inner.max.x, inner.min.y);
             let head = egui::pos2(inner.min.x + 3.0, inner.max.y - 3.0);
-            ui.painter().line_segment([head, tail], stroke);
-            ui.painter()
-                .line_segment([tail, egui::pos2(tail.x - 4.0, tail.y)], stroke);
-            ui.painter()
-                .line_segment([tail, egui::pos2(tail.x, tail.y + 4.0)], stroke);
+            painter.line_segment([head, tail], stroke);
+            painter.line_segment([tail, egui::pos2(tail.x - 4.0, tail.y)], stroke);
+            painter.line_segment([tail, egui::pos2(tail.x, tail.y + 4.0)], stroke);
         }
         Icon::Copy => {
             let back = egui::Rect::from_min_size(
                 egui::pos2(inner.min.x + 3.5, inner.min.y),
                 inner.size() - Vec2::splat(3.5),
             );
-            ui.painter().rect_stroke(
+            painter.rect_stroke(
                 back,
                 egui::CornerRadius::same(2),
                 stroke,
@@ -489,9 +503,8 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
             );
 
             let front = egui::Rect::from_min_size(inner.min, inner.size() - Vec2::splat(3.5));
-            ui.painter()
-                .rect_filled(front, egui::CornerRadius::same(2), PANEL);
-            ui.painter().rect_stroke(
+            painter.rect_filled(front, egui::CornerRadius::same(2), PANEL);
+            painter.rect_stroke(
                 front,
                 egui::CornerRadius::same(2),
                 stroke,
@@ -513,7 +526,7 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
                     center + Vec2::new(angle.cos(), angle.sin()) * radius
                 })
                 .collect();
-            ui.painter().add(egui::Shape::line(points, stroke));
+            painter.add(egui::Shape::line(points, stroke));
 
             // Наконечник в начале дуги: направление движения по часовой.
             // Заливка читается лучше двух штрихов на плитке 22 пикселя.
@@ -521,15 +534,54 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
             let direction = Vec2::new(-start.sin(), start.cos());
             let back = tip - direction * 4.4;
             let side = Vec2::new(-direction.y, direction.x) * 2.2;
-            ui.painter().add(egui::Shape::convex_polygon(
+            painter.add(egui::Shape::convex_polygon(
                 vec![tip, back + side, back - side],
                 color,
                 egui::Stroke::NONE,
             ));
         }
     }
+}
 
-    response
+/// Две стрелки «свернуть» (навстречу) или «развернуть» (врозь).
+///
+/// Между остриями оставляем зазор: без него две стрелки на 12 пикселях
+/// сливаются в крестик.
+fn paint_chevrons(painter: &egui::Painter, inner: egui::Rect, color: Color32, inward: bool) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let center = inner.center();
+    let arm = 3.5;
+    // Острия не доходят до центра на два пикселя — получается «> <».
+    let near = 2.0;
+    let far = 5.0;
+
+    let (left_from, left_to) = if inward {
+        (center.x - far, center.x - near)
+    } else {
+        (center.x - near, center.x - far)
+    };
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(left_from, center.y - arm),
+            egui::pos2(left_to, center.y),
+            egui::pos2(left_from, center.y + arm),
+        ],
+        stroke,
+    ));
+
+    let (right_from, right_to) = if inward {
+        (center.x + far, center.x + near)
+    } else {
+        (center.x + near, center.x + far)
+    };
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(right_from, center.y - arm),
+            egui::pos2(right_to, center.y),
+            egui::pos2(right_from, center.y + arm),
+        ],
+        stroke,
+    ));
 }
 
 /// Размер файла по-человечески: «509 КБ», «2,2 МБ».

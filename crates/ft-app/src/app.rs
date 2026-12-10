@@ -3,7 +3,7 @@
 //! Здесь только egui: раскладка, виджеты, текстуры. Правила поведения живут
 //! в [`BoardModel`] и проверяются тестами без окна.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
@@ -35,8 +35,8 @@ pub struct FastTrackerApp {
     /// Текстуры обложек: принадлежат отрисовке, поэтому живут здесь, а не в
     /// модели.
     images: HashMap<String, egui::TextureHandle>,
-    /// Ширина колонок, изменённая пользователем.
-    widths: HashMap<String, f32>,
+    /// Свёрнутые колонки: набор живёт до перезапуска, как и ширина панели.
+    collapsed: HashSet<String>,
     /// Высота самой длинной колонки: по ней выравниваются остальные.
     board_height: f32,
     /// Номер открытия панели задачи: с ним сбрасывается её ширина.
@@ -123,7 +123,7 @@ impl FastTrackerApp {
             config_path,
             worker: None,
             images: HashMap::new(),
-            widths: HashMap::new(),
+            collapsed: HashSet::new(),
             board_height: 0.0,
             panel_generation: 0,
             panel_was_open: false,
@@ -998,7 +998,7 @@ impl FastTrackerApp {
             &organization,
             self.model.selected.as_ref(),
             self.model.myself.as_ref(),
-            &mut self.widths,
+            &mut self.collapsed,
             &mut self.board_height,
             restore,
         );
