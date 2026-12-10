@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextFormat, Ui, Vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, TextFormat,
+    Ui, Vec2,
 };
 use ft_core::{Attachment, IssueKey};
 use ft_wiki::{Block, Document, Inline, ListItem};
@@ -54,16 +55,16 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
                 _ => 14.0,
             };
             ui.add_space(4.0);
-            inline(ui, content, Style::heading(size));
+            inline(ui, content, Style::heading(size), context);
         }
         Block::Paragraph(content) => {
-            inline(ui, content, Style::body());
+            return paragraph(ui, content, context);
         }
         Block::List { ordered, items } => {
-            list(ui, *ordered, items, context);
+            return list(ui, *ordered, items, context);
         }
         Block::Quote(inner) => {
-            Frame::NONE
+            return Frame::NONE
                 .fill(BG)
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 6))
@@ -72,9 +73,11 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
                         let bar = Vec2::new(3.0, ui.available_height());
                         let (rect, _) = ui.allocate_exact_size(bar, Sense::hover());
                         ui.painter().rect_filled(rect, CornerRadius::same(2), MUTED);
-                        ui.vertical(|ui| blocks(ui, inner, context));
-                    });
-                });
+                        ui.vertical(|ui| blocks(ui, inner, context)).inner
+                    })
+                    .inner
+                })
+                .inner;
         }
         Block::Code(code) => {
             Frame::NONE
@@ -89,7 +92,9 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
             ui.add_space(2.0);
             ui.separator();
         }
-        Block::Table(rows) => table(ui, rows),
+        Block::Table(rows) => {
+            return table(ui, rows, context);
+        }
         Block::Image { source, alt, width } => {
             return image(ui, source, alt, *width, context);
         }
@@ -98,43 +103,299 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
     None
 }
 
-fn list(ui: &mut Ui, ordered: bool, items: &[ListItem], context: &DescriptionContext<'_>) {
-    for (index, item) in items.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(8.0 * f32::from(item.depth));
-            let marker = if ordered {
-                format!("{}.", index + 1)
-            } else {
-                "•".to_owned()
-            };
-            ui.label(RichText::new(marker).font(regular(13.0)).color(MUTED));
-            ui.vertical(|ui| inline(ui, &item.content, Style::body()));
-        });
+/// Абзац: текст с карточками файлов.
+///
+/// Ссылку на вложение и роль `:file` показываем не строкой, а превью файла.
+/// Карточка занимает отдельную строку, поэтому текст вокруг неё остаётся
+/// обычным абзацем до и после.
+fn paragraph(ui: &mut Ui, content: &[Inline], context: &DescriptionContext<'_>) -> Option<u64> {
+    let mut start = 0;
+    let mut clicked = None;
+
+    for (index, inline) in content.iter().enumerate() {
+        let Some(attachment) = attachment_of(inline, context) else {
+            continue;
+        };
+
+        if let Some(id) = inline_run(ui, &content[start..index], Style::body(), context) {
+            clicked = Some(id);
+        }
+        if let Some(id) = file_card(ui, attachment, inline) {
+            return Some(id);
+        }
+        start = index + 1;
     }
-    let _ = context;
+
+    inline_run(ui, &content[start..], Style::body(), context).or(clicked)
 }
 
-fn table(ui: &mut Ui, rows: &[Vec<Vec<Inline>>]) {
-    if rows.is_empty() {
-        return;
+/// Рисует строку, если в ней есть что показать: пробелы вокруг карточки файла
+/// не должны превращаться в пустую строку.
+fn inline_run(
+    ui: &mut Ui,
+    inlines: &[Inline],
+    style: Style,
+    context: &DescriptionContext<'_>,
+) -> Option<u64> {
+    let has_text = inlines.iter().any(|inline| match inline {
+        Inline::Text(text) => !text.trim().is_empty(),
+        Inline::LineBreak => false,
+        _ => true,
+    });
+
+    if !has_text {
+        return None;
     }
 
-    egui::Grid::new(ui.next_auto_id())
-        .num_columns(rows[0].len())
-        .spacing(Vec2::new(16.0, 6.0))
+    inline(ui, inlines, style, context)
+}
+
+/// Вложение, на которое ведёт строчный элемент.
+///
+/// Ссылка считается файлом, только если вложение действительно приложено
+/// к этой задаче: адрес вложения чужой задачи открывать нечем.
+fn attachment_of<'a>(
+    inline: &Inline,
+    context: &'a DescriptionContext<'_>,
+) -> Option<&'a Attachment> {
+    let source = match inline {
+        Inline::File { source, .. } => source,
+        Inline::Link { url, .. } => url,
+        _ => return None,
+    };
+
+    attachment_for_source(source, context)
+}
+
+fn attachment_for_source<'a>(
+    source: &str,
+    context: &'a DescriptionContext<'_>,
+) -> Option<&'a Attachment> {
+    let id = attachment_id_from_source(source)?;
+    let id = id.to_string();
+    context
+        .attachments
+        .iter()
+        .find(|attachment| attachment.id == id)
+}
+
+/// Превью файла: значок, имя и размер. По клику открывается окно вложения.
+fn file_card(ui: &mut Ui, attachment: &Attachment, inline: &Inline) -> Option<u64> {
+    let fallback = match inline {
+        Inline::File { name, .. } => name.clone(),
+        Inline::Link { content, .. } => ft_wiki::plain_text(content),
+        _ => String::new(),
+    };
+    let name = if attachment.name.trim().is_empty() {
+        fallback
+    } else {
+        attachment.name.clone()
+    };
+    let id = attachment.id.parse::<u64>().ok()?;
+
+    let width = ui.available_width().min(460.0);
+    let response = Frame::NONE
+        .fill(PANEL)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, BORDER))
+        .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
-            for (row_index, row) in rows.iter().enumerate() {
-                for cell in row {
-                    let style = if row_index == 0 {
-                        Style::strong_body()
-                    } else {
-                        Style::body()
-                    };
-                    ui.vertical(|ui| inline(ui, cell, style));
+            ui.set_width((width - 20.0).max(40.0));
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                crate::attachments::file_badge(ui, rect, &name);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&name).font(regular(12.5)).color(TEXT))
+                            .truncate(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            file_kind(attachment),
+                            crate::attachments::human_size(attachment.size)
+                        ))
+                        .font(regular(10.5))
+                        .color(MUTED),
+                    );
+                });
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let response = response.on_hover_text(format!("Открыть превью: {name}"));
+    response.clicked().then_some(id)
+}
+
+/// Короткое обозначение типа файла: PDF, GEOJSON, RTPROJ.
+fn file_kind(attachment: &Attachment) -> String {
+    attachment
+        .name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_uppercase())
+        .filter(|extension| !extension.is_empty() && extension.len() <= 8)
+        .or_else(|| {
+            attachment
+                .mime_type
+                .split_once('/')
+                .map(|(_, subtype)| subtype.to_uppercase())
+                .filter(|subtype| !subtype.is_empty())
+        })
+        .unwrap_or_else(|| "файл".to_owned())
+}
+
+fn list(
+    ui: &mut Ui,
+    ordered: bool,
+    items: &[ListItem],
+    context: &DescriptionContext<'_>,
+) -> Option<u64> {
+    let mut clicked = None;
+
+    for (index, item) in items.iter().enumerate() {
+        let inner = ui
+            .horizontal(|ui| {
+                ui.add_space(8.0 * f32::from(item.depth));
+                let marker = if ordered {
+                    format!("{}.", index + 1)
+                } else {
+                    "•".to_owned()
+                };
+                ui.label(RichText::new(marker).font(regular(13.0)).color(MUTED));
+                ui.vertical(|ui| inline(ui, &item.content, Style::body(), context))
+                    .inner
+            })
+            .inner;
+
+        if inner.is_some() {
+            clicked = inner;
+        }
+    }
+
+    clicked
+}
+
+/// Таблица во всю ширину текста.
+///
+/// `egui::Grid` брал ширину колонки по самому длинному слову, поэтому
+/// заголовок ломался посередине («Первы / й / прого / н»). Здесь ширина
+/// колонок считается по содержимому и растягивается на всю доступную ширину,
+/// а текст переносится уже по ней.
+fn table(ui: &mut Ui, rows: &[Vec<Vec<Inline>>], context: &DescriptionContext<'_>) -> Option<u64> {
+    const GAP: f32 = 14.0;
+
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return None;
+    }
+
+    let available = ui.available_width();
+    let usable = (available - GAP * (columns - 1) as f32).max(32.0);
+    let mut natural = vec![0.0f32; columns];
+
+    for (row_index, row) in rows.iter().enumerate() {
+        let style = if row_index == 0 {
+            Style::strong_body()
+        } else {
+            Style::body()
+        };
+        for (column, cell) in row.iter().enumerate() {
+            natural[column] = natural[column].max(natural_width(ui, cell, style));
+        }
+    }
+
+    let widths = column_widths(&natural, usable);
+    let mut clicked = None;
+
+    for (row_index, row) in rows.iter().enumerate() {
+        let style = if row_index == 0 {
+            Style::strong_body()
+        } else {
+            Style::body()
+        };
+
+        let inner = ui
+            .horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let mut row_clicked = None;
+                for (column, cell) in row.iter().enumerate() {
+                    let width = widths
+                        .get(column)
+                        .copied()
+                        .unwrap_or(usable / columns as f32);
+                    let result = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(width, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                inline(ui, cell, style, context)
+                            },
+                        )
+                        .inner;
+                    if result.is_some() {
+                        row_clicked = result;
+                    }
                 }
-                ui.end_row();
-            }
-        });
+                row_clicked
+            })
+            .inner;
+
+        if inner.is_some() {
+            clicked = inner;
+        }
+
+        // Под заголовком — линия: без неё строки таблицы читаются как абзацы.
+        if row_index == 0 && rows.len() > 1 {
+            ui.add_space(3.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(available, 1.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
+            ui.add_space(3.0);
+        }
+    }
+
+    clicked
+}
+
+/// Ширина колонки без переноса: по самому длинному её тексту.
+fn natural_width(ui: &Ui, inlines: &[Inline], style: Style) -> f32 {
+    let text = ft_wiki::plain_text(inlines);
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+
+    let format = style.format();
+    ui.painter()
+        .layout_no_wrap(text, format.font_id.clone(), format.color)
+        .size()
+        .x
+}
+
+/// Делит доступную ширину между колонками.
+///
+/// Колонки получают ширину по содержимому, а остаток — пропорционально
+/// содержимому. Пустая колонка остаётся пустой и места не занимает: так
+/// таблица из Трекера с лишней чертой в заголовке не разъезжается.
+fn column_widths(natural: &[f32], usable: f32) -> Vec<f32> {
+    let count = natural.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let total: f32 = natural.iter().map(|width| width.max(0.0)).sum();
+    if total <= 0.0 {
+        return vec![usable / count as f32; count];
+    }
+
+    natural
+        .iter()
+        .map(|width| (width.max(0.0) / total) * usable)
+        .collect()
 }
 
 fn image(
@@ -227,6 +488,8 @@ struct Style {
     highlight: bool,
     color: Color32,
     code: bool,
+    /// Файл в строке: плашка с именем вложения.
+    file: bool,
 }
 
 impl Style {
@@ -240,6 +503,7 @@ impl Style {
             highlight: false,
             color: TEXT,
             code: false,
+            file: false,
         }
     }
 
@@ -269,7 +533,11 @@ impl Style {
 
         TextFormat {
             font_id: font,
-            color: if self.code { ACCENT } else { self.color },
+            color: if self.code || self.file {
+                ACCENT
+            } else {
+                self.color
+            },
             italics: self.italic,
             underline: if self.underline {
                 Stroke::new(1.0, self.color)
@@ -283,6 +551,8 @@ impl Style {
             },
             background: if self.code {
                 Color32::from_rgb(0xEC, 0xF0, 0xF7)
+            } else if self.file {
+                Color32::from_rgb(0xEA, 0xEF, 0xF9)
             } else if self.highlight {
                 Color32::from_rgb(0xFF, 0xF3, 0xB8)
             } else {
@@ -293,16 +563,30 @@ impl Style {
     }
 }
 
-/// Рисует строку и открывает ссылки по клику.
-fn inline(ui: &mut Ui, inlines: &[Inline], style: Style) {
+/// Что можно нажать в нарисованной строке.
+#[derive(Default)]
+struct Targets {
+    /// Обычные ссылки: диапазон символов и адрес.
+    links: Vec<(Range<usize>, String)>,
+    /// Превью вложений: диапазон символов и номер вложения.
+    files: Vec<(Range<usize>, u64)>,
+}
+
+/// Рисует строку, открывает ссылки и превью файлов по клику.
+fn inline(
+    ui: &mut Ui,
+    inlines: &[Inline],
+    style: Style,
+    context: &DescriptionContext<'_>,
+) -> Option<u64> {
     let mut job = egui::text::LayoutJob::default();
-    let mut links: Vec<(Range<usize>, String)> = Vec::new();
+    let mut targets = Targets::default();
     let mut chars = 0;
 
-    append(&mut job, &mut links, &mut chars, inlines, style);
+    append(&mut job, &mut targets, &mut chars, inlines, style, context);
 
     if job.text.is_empty() {
-        return;
+        return None;
     }
 
     job.wrap.max_width = ui.available_width();
@@ -311,7 +595,7 @@ fn inline(ui: &mut Ui, inlines: &[Inline], style: Style) {
 
     ui.painter().galley(rect.min, galley.clone(), TEXT);
 
-    if response.hovered() && !links.is_empty() {
+    if response.hovered() && !(targets.links.is_empty() && targets.files.is_empty()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
@@ -319,19 +603,35 @@ fn inline(ui: &mut Ui, inlines: &[Inline], style: Style) {
         if let Some(position) = response.interact_pointer_pos() {
             let cursor = galley.cursor_from_pos(position - rect.min);
             let index = cursor.index.0;
-            if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&index)) {
+
+            if let Some((_, id)) = targets
+                .files
+                .iter()
+                .find(|(range, _)| range.contains(&index))
+            {
+                return Some(*id);
+            }
+
+            if let Some((_, url)) = targets
+                .links
+                .iter()
+                .find(|(range, _)| range.contains(&index))
+            {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
     }
+
+    None
 }
 
 fn append(
     job: &mut egui::text::LayoutJob,
-    links: &mut Vec<(Range<usize>, String)>,
+    targets: &mut Targets,
     chars: &mut usize,
     inlines: &[Inline],
     style: Style,
+    context: &DescriptionContext<'_>,
 ) {
     let format = style.format();
 
@@ -343,53 +643,58 @@ fn append(
             }
             Inline::Bold(inner) => append(
                 job,
-                links,
+                targets,
                 chars,
                 inner,
                 Style {
                     bold: true,
                     ..style
                 },
+                context,
             ),
             Inline::Italic(inner) => append(
                 job,
-                links,
+                targets,
                 chars,
                 inner,
                 Style {
                     italic: true,
                     ..style
                 },
+                context,
             ),
             Inline::Underline(inner) => append(
                 job,
-                links,
+                targets,
                 chars,
                 inner,
                 Style {
                     underline: true,
                     ..style
                 },
+                context,
             ),
             Inline::Strike(inner) => append(
                 job,
-                links,
+                targets,
                 chars,
                 inner,
                 Style {
                     strike: true,
                     ..style
                 },
+                context,
             ),
             Inline::Highlight(inner) => append(
                 job,
-                links,
+                targets,
                 chars,
                 inner,
                 Style {
                     highlight: true,
                     ..style
                 },
+                context,
             ),
             Inline::Code(code) => {
                 job.append(
@@ -404,14 +709,47 @@ fn append(
                 *chars += code.chars().count();
             }
             Inline::Link { url, content } => {
+                // Ссылка на вложение задачи — это файл: показываем плашку
+                // с именем, по клику откроется превью.
+                if let Some(attachment) = attachment_for_source(url, context) {
+                    append_file(
+                        job,
+                        targets,
+                        chars,
+                        &ft_wiki::plain_text(content),
+                        Some(attachment),
+                        style,
+                    );
+                    continue;
+                }
+
                 let start = *chars;
                 let link_style = Style {
                     color: ACCENT,
                     underline: true,
                     ..style
                 };
-                append(job, links, chars, content, link_style);
-                links.push((start..*chars, url.clone()));
+                append(job, targets, chars, content, link_style, context);
+                targets.links.push((start..*chars, url.clone()));
+            }
+            Inline::File { source, name } => {
+                let attachment = attachment_for_source(source, context);
+                if attachment.is_none() {
+                    // Файл не из этой задачи: оставляем обычной ссылкой,
+                    // чтобы адрес не потерялся.
+                    let start = *chars;
+                    let link_style = Style {
+                        color: ACCENT,
+                        underline: true,
+                        ..style
+                    };
+                    job.append(name, 0.0, link_style.format());
+                    *chars += name.chars().count();
+                    targets.links.push((start..*chars, source.clone()));
+                    continue;
+                }
+
+                append_file(job, targets, chars, name, attachment, style);
             }
             Inline::Image { alt, .. } => {
                 // Картинка посреди строки показывается пометкой: настоящий
@@ -429,6 +767,39 @@ fn append(
                 *chars += 1;
             }
         }
+    }
+}
+
+/// Плашка файла в строке текста: имя в подложке и клик по превью.
+fn append_file(
+    job: &mut egui::text::LayoutJob,
+    targets: &mut Targets,
+    chars: &mut usize,
+    name: &str,
+    attachment: Option<&Attachment>,
+    style: Style,
+) {
+    let label = if name.trim().is_empty() {
+        "файл"
+    } else {
+        name.trim()
+    };
+    let text = format!(" {label} ");
+    let start = *chars;
+
+    job.append(
+        &text,
+        0.0,
+        Style {
+            file: true,
+            ..style
+        }
+        .format(),
+    );
+    *chars += text.chars().count();
+
+    if let Some(id) = attachment.and_then(|attachment| attachment.id.parse().ok()) {
+        targets.files.push((start..*chars, id));
     }
 }
 
@@ -463,5 +834,62 @@ mod tests {
     fn image_key_is_stable_for_issue() {
         let key = IssueKey::parse("ARCHGAN-5").expect("ключ корректен");
         assert_eq!(image_key(&key, "1311"), "inline:ARCHGAN-5:1311");
+    }
+
+    #[test]
+    fn table_columns_take_the_whole_text_width() {
+        let widths = column_widths(&[100.0, 50.0, 10.0], 400.0);
+
+        assert!((widths.iter().sum::<f32>() - 400.0).abs() < 0.01);
+        assert!(
+            widths[0] > widths[1] && widths[1] > widths[2],
+            "шире та колонка, где больше текста"
+        );
+    }
+
+    #[test]
+    fn empty_table_column_does_not_take_space() {
+        // В таблице из Трекера лишняя черта в заголовке даёт пустую колонку:
+        // она не должна отнимать ширину у содержательных.
+        let widths = column_widths(&[0.0, 200.0], 300.0);
+
+        assert_eq!(widths[0], 0.0);
+        assert!((widths[1] - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_without_content_shares_width_evenly() {
+        let widths = column_widths(&[0.0, 0.0], 300.0);
+
+        assert_eq!(widths, vec![150.0, 150.0]);
+    }
+
+    fn attachment(name: &str, mime: &str) -> Attachment {
+        Attachment {
+            id: "1".to_owned(),
+            name: name.to_owned(),
+            mime_type: mime.to_owned(),
+            size: 1024,
+            content_url: "https://example/attachments/1".to_owned(),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn file_kind_is_short_and_recognisable() {
+        assert_eq!(
+            file_kind(&attachment("BACKEND-1243-thinning.pdf", "application/pdf")),
+            "PDF"
+        );
+        assert_eq!(
+            file_kind(&attachment("126955_blocks_upd.geojson", "application/json")),
+            "GEOJSON"
+        );
+        assert_eq!(
+            file_kind(&attachment("Area 8_relief.rtproj", "application/zip")),
+            "RTPROJ"
+        );
     }
 }

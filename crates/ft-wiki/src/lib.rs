@@ -69,6 +69,14 @@ pub enum Inline {
         url: String,
         content: Vec<Inline>,
     },
+    /// Файл, вставленный в текст ролью YFM `:file[имя](адрес)`.
+    ///
+    /// От ссылки отличается тем, что адрес ведёт на вложение задачи, а имя —
+    /// подпись файла: интерфейс показывает такой элемент превью вложения.
+    File {
+        source: String,
+        name: String,
+    },
     Image {
         source: String,
         alt: String,
@@ -92,10 +100,19 @@ pub fn parse(text: &str) -> Document {
 
 /// Приводит YFM к виду, который понимает CommonMark.
 ///
-/// Единственное расхождение, которое встречается в задачах, — размер картинки
-/// после адреса: `![alt](адрес =400x)`. CommonMark такой адрес не примет,
-/// поэтому размер отрезается, а адрес остаётся чистым.
+/// Расхождения с CommonMark, которые встречаются в задачах:
+/// - размер картинки после адреса: `![alt](адрес =400x)`;
+/// - роль файла: `:file[имя](адрес){…}`;
+/// - атрибуты YFM после ссылки: `[текст](адрес){type="…"}`;
+/// - неразрывный пробел `&nbsp;`, которым в Трекере разводят абзацы.
 fn normalize_yfm(text: &str) -> String {
+    let text = text.replace("&nbsp;", "\u{a0}");
+    let images = normalize_image_sizes(&text);
+    strip_attributes(&normalize_file_roles(&images))
+}
+
+/// Убирает размер картинки из адреса: `![alt](адрес =400x)`.
+fn normalize_image_sizes(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
 
@@ -139,6 +156,106 @@ fn normalize_yfm(text: &str) -> String {
     result
 }
 
+/// Превращает роль файла в обычную ссылку с пометкой `yfm-file:`.
+///
+/// Роль и атрибуты — расширения YFM, которых CommonMark не знает: без
+/// разбора в тексте остались бы `:file[...]` и `{type="…"}`. Пометка нужна,
+/// чтобы [`Builder`] отличил файл от ссылки.
+fn normalize_file_roles(text: &str) -> String {
+    const ROLE: &str = ":file[";
+
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find(ROLE) {
+        result.push_str(&rest[..start]);
+
+        let after = &rest[start + ROLE.len()..];
+        let Some(name_end) = after.find(']') else {
+            result.push_str(&rest[start..]);
+            return result;
+        };
+
+        let after_name = &after[name_end + 1..];
+        if !after_name.starts_with('(') {
+            result.push_str(&rest[..start + ROLE.len()]);
+            rest = after;
+            continue;
+        }
+
+        let Some(source_end) = after_name.find(')') else {
+            result.push_str(&rest[start..]);
+            return result;
+        };
+
+        result.push('[');
+        result.push_str(&after[..name_end]);
+        result.push_str("](yfm-file:");
+        result.push_str(&after_name[1..source_end]);
+        result.push(')');
+
+        rest = &after_name[source_end + 1..];
+        // Атрибуты роли: `{type="application/pdf"}`. Их показывает не текст,
+        // а превью файла.
+        if let Some(next) = skip_braces(rest) {
+            rest = next;
+        }
+    }
+
+    result.push_str(rest);
+    result
+}
+
+/// Убирает атрибуты `{key=value}` сразу после ссылки или картинки.
+fn strip_attributes(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(position) = rest.find("){") {
+        let after = &rest[position + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+
+        if looks_like_attributes(&after[..end]) {
+            // Оставляем закрывающую скобку адреса, атрибуты выбрасываем.
+            result.push_str(&rest[..position + 1]);
+            rest = &after[end + 1..];
+        } else {
+            result.push_str(&rest[..position + 2]);
+            rest = after;
+        }
+    }
+
+    result.push_str(rest);
+    result
+}
+
+/// Пропускает `{…}`, если оно начинается сразу с текущего места.
+fn skip_braces(text: &str) -> Option<&str> {
+    let after = text.strip_prefix('{')?;
+    let end = after.find('}')?;
+    Some(&after[end + 1..])
+}
+
+/// Похоже ли содержимое скобок на атрибуты YFM, а не на обычный текст.
+///
+/// Атрибуты — это только пары `ключ=значение`; скобки вокруг произвольного
+/// текста трогать нельзя.
+fn looks_like_attributes(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && text.split_whitespace().all(|part| {
+            part.split_once('=').is_some_and(|(key, value)| {
+                !key.is_empty()
+                    && !value.is_empty()
+                    && key.chars().all(|symbol| {
+                        symbol.is_ascii_alphanumeric() || symbol == '-' || symbol == '_'
+                    })
+            })
+        })
+}
+
 fn collect_images(blocks: &[Block], sources: &mut Vec<String>) {
     for block in blocks {
         match block {
@@ -174,7 +291,7 @@ fn collect_inline_images(inlines: &[Inline], sources: &mut Vec<String>) {
             | Inline::Strike(inner)
             | Inline::Highlight(inner)
             | Inline::Link { content: inner, .. } => collect_inline_images(inner, sources),
-            Inline::Text(_) | Inline::Code(_) | Inline::LineBreak => {}
+            Inline::Text(_) | Inline::Code(_) | Inline::File { .. } | Inline::LineBreak => {}
         }
     }
 }
@@ -214,6 +331,7 @@ enum Wrap {
     Italic,
     Strike,
     Link { url: String },
+    File { source: String },
     Image { source: String, width: Option<u32> },
 }
 
@@ -226,6 +344,10 @@ impl Wrap {
             Wrap::Link { url } => Inline::Link {
                 url,
                 content: parts,
+            },
+            Wrap::File { source } => Inline::File {
+                source,
+                name: plain_text(&parts),
             },
             Wrap::Image { source, width } => {
                 let alt = plain_text(&parts);
@@ -272,9 +394,17 @@ impl Builder {
             Tag::Strong => self.open(Wrap::Bold),
             Tag::Emphasis => self.open(Wrap::Italic),
             Tag::Strikethrough => self.open(Wrap::Strike),
-            Tag::Link { dest_url, .. } => self.open(Wrap::Link {
-                url: dest_url.to_string(),
-            }),
+            Tag::Link { dest_url, .. } => {
+                if let Some(source) = dest_url.strip_prefix("yfm-file:") {
+                    self.open(Wrap::File {
+                        source: source.to_owned(),
+                    });
+                } else {
+                    self.open(Wrap::Link {
+                        url: dest_url.to_string(),
+                    });
+                }
+            }
             Tag::Image { dest_url, .. } => {
                 let (source, width) = split_image_target(&dest_url);
                 self.open(Wrap::Image { source, width });
@@ -496,7 +626,7 @@ impl Builder {
             matches!(
                 node,
                 Open::Wrap {
-                    wrap: Wrap::Link { .. } | Wrap::Image { .. },
+                    wrap: Wrap::Link { .. } | Wrap::File { .. } | Wrap::Image { .. },
                     ..
                 }
             )
@@ -615,7 +745,8 @@ pub fn split_image_target(target: &str) -> (String, Option<u32>) {
     (source, width)
 }
 
-fn plain_text(inlines: &[Inline]) -> String {
+/// Текст строчных элементов без оформления: подписи ссылок и карточек файлов.
+pub fn plain_text(inlines: &[Inline]) -> String {
     let mut text = String::new();
     for inline in inlines {
         match inline {
@@ -626,6 +757,7 @@ fn plain_text(inlines: &[Inline]) -> String {
             | Inline::Strike(inner)
             | Inline::Highlight(inner)
             | Inline::Link { content: inner, .. } => text.push_str(&plain_text(inner)),
+            Inline::File { name, .. } => text.push_str(name),
             Inline::Image { .. } | Inline::LineBreak => {}
         }
     }
@@ -777,6 +909,27 @@ mod tests {
     }
 
     #[test]
+    fn real_tracker_table_has_a_row_label_column() {
+        // Так выглядит таблица в задаче BACKEND-1363: заголовок начинается
+        // с двух черт, поэтому его первая ячейка — пустой угол, а в теле
+        // в этой колонке стоят названия строк.
+        let source = "||Первый прогон (126663)|Повтор (127404)|\n\
+                      |:---|:---|:---|\n\
+                      |Сид генератора|8961979815102038444|4871915574179086158|";
+        let parsed = blocks(parse(source));
+        let Block::Table(rows) = &parsed[0] else {
+            panic!("ожидалась таблица");
+        };
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(rows[1].len(), 3);
+        assert!(rows[0][0].is_empty(), "угол заголовка пустой");
+        assert_eq!(rows[0][1], text("Первый прогон (126663)"));
+        assert_eq!(rows[1][0], text("Сид генератора"));
+    }
+
+    #[test]
     fn quote_block() {
         let parsed = blocks(parse("> цитата"));
         let Block::Quote(inner) = &parsed[0] else {
@@ -822,6 +975,78 @@ mod tests {
             split_image_target("https://example/a.png"),
             ("https://example/a.png".to_owned(), None)
         );
+    }
+
+    #[test]
+    fn file_role_becomes_a_file() {
+        let parsed = blocks(parse(
+            ":file[BACKEND-1243-thinning.pdf](/ajax/v2/attachments/6424?inline=true){type=\"application/pdf\"}",
+        ));
+        assert_eq!(
+            parsed,
+            vec![Block::Paragraph(vec![Inline::File {
+                source: "/ajax/v2/attachments/6424?inline=true".to_owned(),
+                name: "BACKEND-1243-thinning.pdf".to_owned(),
+            }])]
+        );
+    }
+
+    #[test]
+    fn link_attributes_are_not_text() {
+        let parsed = blocks(parse(
+            "[В ответ на](https://tracker.yandex.ru/agile/board/63){data-quotelink=true}",
+        ));
+        assert_eq!(
+            parsed,
+            vec![Block::Paragraph(vec![Inline::Link {
+                url: "https://tracker.yandex.ru/agile/board/63".to_owned(),
+                content: text("В ответ на"),
+            }])]
+        );
+    }
+
+    #[test]
+    fn braces_that_are_not_attributes_stay() {
+        let parsed = blocks(parse("[ссылка](https://example/){обычный текст}"));
+        let Block::Paragraph(content) = &parsed[0] else {
+            panic!("ожидался абзац");
+        };
+        assert_eq!(content.len(), 2, "текст в скобках не выброшен");
+        assert_eq!(content[1], Inline::Text("{обычный текст}".to_owned()));
+    }
+
+    #[test]
+    fn non_breaking_space_is_not_text() {
+        // Абзац из одного `&nbsp;` — это отступ, а не текст «&nbsp;».
+        assert!(blocks(parse("&nbsp;")).is_empty());
+        assert_eq!(
+            blocks(parse("до&nbsp;после")),
+            vec![Block::Paragraph(text("до\u{a0}после"))]
+        );
+    }
+
+    #[test]
+    fn file_role_without_attachment_stays_a_link_target() {
+        let parsed = blocks(parse(":file[схема.pdf](https://example/scheme.pdf)"));
+        assert_eq!(
+            parsed,
+            vec![Block::Paragraph(vec![Inline::File {
+                source: "https://example/scheme.pdf".to_owned(),
+                name: "схема.pdf".to_owned(),
+            }])]
+        );
+    }
+
+    #[test]
+    fn link_to_an_attachment_is_still_a_link_here() {
+        // Решает ли интерфейс, что ссылка ведёт на вложение, зависит от
+        // списка вложений задачи: в разборе текста его нет.
+        let parsed = blocks(parse("[лог](/ajax/v2/attachments/1?inline=true)"));
+        assert!(matches!(
+            &parsed[0],
+            Block::Paragraph(content)
+                if matches!(&content[0], Inline::Link { url, .. } if url.contains("attachments"))
+        ));
     }
 
     #[test]

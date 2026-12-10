@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, TextEdit,
+    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit,
 };
 use ft_core::{Attachment, IssueKey};
 
@@ -497,12 +497,14 @@ fn attachments(
         return None;
     }
 
-    let mut action = None;
     let key = open.key.clone();
+    let mut tiles: Vec<(Rect, String)> = Vec::new();
 
     // Плитки в строку: столбец с именами файлов отодвигал комментарии
-    // за нижний край окна.
-    ui.horizontal(|ui| {
+    // за нижний край окна. Кнопки «скачать» и «удалить» появляются при
+    // наведении поверх ряда, поэтому место под них не резервируется.
+    ui.horizontal_wrapped(|ui| {
+        let mut action = None;
         ui.label(
             RichText::new(format!("Вложения · {}", attachments.len()))
                 .font(bold(13.0))
@@ -512,22 +514,30 @@ fn attachments(
 
         for attachment in attachments {
             let texture = images.get(&crate::attachments::image_key(&key, &attachment.id));
-            match crate::attachments::tile(ui, attachment, texture) {
-                Some(crate::attachments::AttachmentAction::Open) => {
-                    action = Some(PanelAction::OpenAttachment(attachment.clone()));
-                }
-                Some(crate::attachments::AttachmentAction::Download) => {
-                    action = Some(PanelAction::DownloadAttachment(attachment.clone()));
-                }
-                Some(crate::attachments::AttachmentAction::Remove) => {
-                    action = Some(PanelAction::RemoveAttachment(attachment.clone()));
-                }
-                None => {}
+            let (rect, clicked) = crate::attachments::tile(ui, attachment, texture);
+            if clicked {
+                action = Some(PanelAction::OpenAttachment(attachment.clone()));
+            }
+            tiles.push((rect, attachment.id.clone()));
+        }
+
+        if let Some(index) = crate::attachments::shown_action(ui, key.as_str(), &tiles) {
+            let attachment = &attachments[index];
+            if let Some(next) = crate::attachments::actions(ui, tiles[index].0, attachment) {
+                action = Some(match next {
+                    crate::attachments::AttachmentAction::Download => {
+                        PanelAction::DownloadAttachment(attachment.clone())
+                    }
+                    crate::attachments::AttachmentAction::Remove => {
+                        PanelAction::RemoveAttachment(attachment.clone())
+                    }
+                });
             }
         }
-    });
 
-    action
+        action
+    })
+    .inner
 }
 
 fn comments(

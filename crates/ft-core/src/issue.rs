@@ -113,6 +113,16 @@ impl Issue {
         crate::issue_url(self.key.as_str())
     }
 
+    /// Закрытая задача: работа по ней завершена.
+    ///
+    /// Смотрим на категорию статуса, а не на его ключ: «Закрыт» и «Решен»
+    /// в Трекере — разные статусы одной категории `done`, и ключи у них
+    /// зависят от очереди. Отменённые задачи (`cancelled`) закрытыми не
+    /// считаются.
+    pub fn is_closed(&self) -> bool {
+        self.status_category.as_deref() == Some("done")
+    }
+
     /// Показывается ли задача на указанной доске.
     ///
     /// Принадлежность доске лежит в самой задаче: отдельного запроса
@@ -282,5 +292,20 @@ mod tests {
             sample_issue().web_url(),
             "https://tracker.yandex.ru/BACKEND-1"
         );
+    }
+
+    #[test]
+    fn closed_means_done_category() {
+        let mut issue = sample_issue();
+        assert!(!issue.is_closed(), "открытая задача не закрыта");
+
+        issue.status_category = Some("done".to_owned());
+        assert!(issue.is_closed(), "«Закрыт» и «Решен» — категория done");
+
+        issue.status_category = Some("cancelled".to_owned());
+        assert!(!issue.is_closed(), "отменённая задача не закрыта");
+
+        issue.status_category = None;
+        assert!(!issue.is_closed());
     }
 }

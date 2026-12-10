@@ -521,11 +521,15 @@ fn card_body(
         .rect;
 
     ui.add_space(4.0);
-    ui.label(
-        RichText::new(&issue.summary)
-            .font(regular(14.0))
-            .color(TEXT),
-    );
+    // Закрытую задачу перечёркиваем: на доске видно, что работа по ней
+    // закончена, не читая статус.
+    let mut summary = RichText::new(&issue.summary)
+        .font(regular(14.0))
+        .color(TEXT);
+    if issue.is_closed() {
+        summary = summary.strikethrough();
+    }
+    ui.label(summary);
     ui.add_space(8.0);
 
     ui.horizontal(|ui| {
