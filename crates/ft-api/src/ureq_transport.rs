@@ -1,6 +1,10 @@
 //! Транспорт поверх библиотеки ureq: настоящая сеть.
+//!
+//! Каждый запрос оставляет запись в журнале: без неё в release-сборке не видно
+//! ни отказов API, ни времени ответа. Значения секретов в запись не попадают —
+//! их маскирует сам журнал.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::transport::{
     HttpRequest, HttpResponse, HttpTransport, Method, RateLimiter, TransportError,
@@ -44,19 +48,54 @@ impl Default for UreqTransport {
     }
 }
 
+/// Записывает исход запроса: отказы — предупреждением, успехи — отладкой.
+///
+/// Успешные запросы идут на уровне `Debug`: на уровне `Info` журнал должен
+/// оставаться читаемым, а «открылась доска» и так видно в окне.
+fn trace(method: Method, url: &str, started: Instant, outcome: Result<u16, &TransportError>) {
+    let elapsed = started.elapsed().as_millis();
+    let request = format!("{} {url}", method.as_str());
+
+    match outcome {
+        Ok(status) if status >= 400 => {
+            ft_log::warn("http", format!("{request} → {status} за {elapsed} мс"));
+        }
+        Ok(status) => {
+            ft_log::debug("http", format!("{request} → {status} за {elapsed} мс"));
+        }
+        Err(error) => {
+            ft_log::warn("http", format!("{request} → {error} за {elapsed} мс"));
+        }
+    }
+}
+
 impl HttpTransport for UreqTransport {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let method = request.method;
+
         if let Some(wait) = self
             .limiter
             .reserve(request.class, std::time::Instant::now())
         {
+            ft_log::debug(
+                "http",
+                format!(
+                    "{} {}: лимит Трекера, ждём {} мс",
+                    method.as_str(),
+                    request.url,
+                    wait.as_millis()
+                ),
+            );
             std::thread::sleep(wait);
         }
 
+        // Время считаем после ожидания лимита: оно относится к сети, а не к
+        // нашей же очереди.
+        let started = Instant::now();
         let url = request.url.as_str();
         let headers = &request.headers;
 
-        let result = match request.method {
+        let result = match method {
             Method::Get => {
                 let mut builder = self.agent.get(url);
                 for (name, value) in headers {
@@ -93,13 +132,26 @@ impl HttpTransport for UreqTransport {
             }
         };
 
-        let response =
-            result.map_err(|error| TransportError::Network(format!("{url}: {error}")))?;
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                let error = TransportError::Network(format!("{url}: {error}"));
+                trace(method, url, started, Err(&error));
+                return Err(error);
+            }
+        };
         let status = response.status().as_u16();
         let mut body = response.into_body();
-        let bytes = body
-            .read_to_vec()
-            .map_err(|error| TransportError::Network(format!("{url}: {error}")))?;
+        let bytes = match body.read_to_vec() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let error = TransportError::Network(format!("{url}: {error}"));
+                trace(method, url, started, Err(&error));
+                return Err(error);
+            }
+        };
+
+        trace(method, url, started, Ok(status));
 
         Ok(HttpResponse {
             status,

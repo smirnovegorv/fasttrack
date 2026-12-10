@@ -4,6 +4,7 @@ members = [
     "crates/ft-core",
     "crates/ft-api",
     "crates/ft-images",
+    "crates/ft-log",
     "crates/ft-mcp",
     "crates/ft-app",
 ]

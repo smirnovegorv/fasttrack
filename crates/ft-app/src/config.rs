@@ -161,6 +161,17 @@ impl Config {
         dirs::cache_dir().map(|dir| dir.join(APP_DIR).join("images"))
     }
 
+    /// Каталог журнала: рядом с кешем, чтобы всё, что приложение пишет само,
+    /// лежало в одном месте и легко удалялось.
+    pub fn log_dir() -> Option<PathBuf> {
+        dirs::cache_dir().map(|dir| dir.join(APP_DIR).join("logs"))
+    }
+
+    /// Файл журнала: его открывает [`crate::diagnostics::init`] при запуске.
+    pub fn log_file() -> Option<PathBuf> {
+        Self::log_dir().map(|dir| dir.join("fasttracker.log"))
+    }
+
     /// Читает настройки. Отсутствующий или битый файл — это пустые настройки,
     /// а не ошибка запуска: приложение должно открыться в любом случае.
     pub fn load(path: &Path) -> Self {
@@ -364,6 +375,12 @@ mod tests {
         }
         if let Some(path) = Config::cache_dir() {
             assert!(path.ends_with("FastTracker/images"));
+        }
+        if let Some(path) = Config::log_dir() {
+            assert!(path.ends_with("FastTracker/logs"));
+        }
+        if let Some(path) = Config::log_file() {
+            assert!(path.ends_with("FastTracker/logs/fasttracker.log"));
         }
     }
 }

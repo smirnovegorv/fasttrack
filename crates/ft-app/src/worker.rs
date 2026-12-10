@@ -864,7 +864,7 @@ fn run_image_worker(receiver: Arc<Mutex<Receiver<ImageJob>>>, runtime: Arc<Runti
                     ),
                     Err(error) => {
                         // Картинка — украшение: без неё карточка показывается.
-                        eprintln!("обложка {}: {error}", job.key);
+                        ft_log::debug("image", format!("обложка {}: {error}", job.key));
                     }
                 }
             }
@@ -1748,7 +1748,7 @@ fn refresh_board(runtime: &Runtime, snapshot: &Snapshot, board_id: u64) {
                 }
             }
             Err(error) => {
-                eprintln!("обновление доски: {error}");
+                ft_log::warn("board", format!("обновление доски не удалось: {error}"));
                 return;
             }
         }

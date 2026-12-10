@@ -12,6 +12,8 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const OPEN_MENU_ID: &str = "open";
+const JOURNAL_MENU_ID: &str = "journal";
+const ABOUT_MENU_ID: &str = "about";
 const QUIT_MENU_ID: &str = "quit";
 const TOOLTIP: &str = "FastTracker";
 
@@ -29,6 +31,10 @@ const APP_ICON: &[u8] = include_bytes!("../assets/icon.png");
 pub enum TrayAction {
     /// Показать окно.
     Open,
+    /// Открыть журнал: ошибки и сообщения.
+    Journal,
+    /// Открыть окно «О программе».
+    About,
     /// Закрыть приложение полностью.
     Quit,
 }
@@ -61,7 +67,7 @@ impl Tray {
         match Self::build(ctx) {
             Ok(tray) => Some(tray),
             Err(error) => {
-                eprintln!("трей недоступен: {error}");
+                ft_log::warn("tray", format!("трей недоступен: {error}"));
                 None
             }
         }
@@ -70,8 +76,10 @@ impl Tray {
     fn build(ctx: &egui::Context) -> Result<Self, String> {
         let menu = Menu::new();
         let open = MenuItem::with_id(OPEN_MENU_ID, "Открыть FastTracker", true, None);
+        let journal = MenuItem::with_id(JOURNAL_MENU_ID, "Журнал", true, None);
+        let about = MenuItem::with_id(ABOUT_MENU_ID, "О программе", true, None);
         let quit = MenuItem::with_id(QUIT_MENU_ID, "Выход", true, None);
-        menu.append_items(&[&open, &quit])
+        menu.append_items(&[&open, &journal, &about, &quit])
             .map_err(|error| error.to_string())?;
 
         let icon = TrayIconBuilder::new()
@@ -102,7 +110,7 @@ impl Tray {
         })));
 
         // Меню переезжает в значок: он же отвечает за его показ.
-        let _ = (open, quit);
+        let _ = (open, journal, about, quit);
 
         Ok(Self { icon, alert: false })
     }
@@ -175,6 +183,8 @@ fn action_for_event(event: &TrayIconEvent) -> Option<TrayAction> {
 fn action_for_menu(id: &MenuId) -> Option<TrayAction> {
     match id.0.as_str() {
         OPEN_MENU_ID => Some(TrayAction::Open),
+        JOURNAL_MENU_ID => Some(TrayAction::Journal),
+        ABOUT_MENU_ID => Some(TrayAction::About),
         QUIT_MENU_ID => Some(TrayAction::Quit),
         _ => None,
     }
@@ -197,6 +207,14 @@ mod tests {
         assert_eq!(
             action_for_menu(&MenuId(OPEN_MENU_ID.to_owned())),
             Some(TrayAction::Open)
+        );
+        assert_eq!(
+            action_for_menu(&MenuId(JOURNAL_MENU_ID.to_owned())),
+            Some(TrayAction::Journal)
+        );
+        assert_eq!(
+            action_for_menu(&MenuId(ABOUT_MENU_ID.to_owned())),
+            Some(TrayAction::About)
         );
         assert_eq!(
             action_for_menu(&MenuId(QUIT_MENU_ID.to_owned())),

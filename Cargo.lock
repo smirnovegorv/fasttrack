@@ -1332,6 +1332,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ft-core",
+ "ft-log",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -1351,6 +1352,7 @@ dependencies = [
  "ft-api",
  "ft-core",
  "ft-images",
+ "ft-log",
  "ft-mcp",
  "ft-wiki",
  "keyring",
@@ -1376,6 +1378,13 @@ dependencies = [
  "image",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ft-log"
+version = "0.1.0"
+dependencies = [
+ "chrono",
 ]
 
 [[package]]

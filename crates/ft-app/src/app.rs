@@ -11,9 +11,13 @@ use ft_api::OrgKind;
 use ft_core::Attachment;
 use ft_images::DecodedImage;
 
+use crate::about;
 use crate::board_view::{self, BoardAction};
+use crate::build_info;
 use crate::config::{self, Config, SavedOrganization};
+use crate::diagnostics;
 use crate::issue_panel::{self, PanelAction};
+use crate::journal_window::{self, JournalAction, JournalUi};
 use crate::login::{ClientId, LoginFlow, LoginTab};
 use crate::mcp::UiMcp;
 use crate::model::{BoardModel, Effect, Status};
@@ -80,6 +84,10 @@ pub struct FastTrackerApp {
     mcp: UiMcp,
     /// Токен Трекера в памяти: по нему MCP-сервер строит клиент API.
     tracker_token: Option<ft_api::Token>,
+    /// Окно журнала: ошибки и сообщения, выгрузка в файл.
+    journal: JournalUi,
+    /// Открыто окно «О программе».
+    about_open: bool,
 }
 
 impl FastTrackerApp {
@@ -121,7 +129,15 @@ impl FastTrackerApp {
             quitting: false,
             mcp: UiMcp::new(&cc.egui_ctx),
             tracker_token: None,
+            journal: JournalUi::default(),
+            about_open: false,
         };
+
+        // Прошлый запуск не завершился: сказать об этом сразу, а не только
+        // в журнале, который пользователь ещё не открывал.
+        if let Some(stale) = diagnostics::stale_run() {
+            app.model.notice = Some(stale.message());
+        }
 
         app.start_worker(&cc.egui_ctx);
         app
@@ -139,6 +155,7 @@ impl FastTrackerApp {
         let effects = self.model.startup();
         self.worker = Some(worker);
         self.apply(effects);
+        ft_log::info("app", "фоновая загрузка запущена");
 
         // Сервер мог быть выключен выходом из учётной записи: включаем снова,
         // если пользователь оставил его включённым в настройках.
@@ -162,9 +179,20 @@ impl FastTrackerApp {
 
     fn persist(&mut self) {
         let Some(path) = &self.config_path else {
+            ft_log::warn(
+                "config",
+                "каталог настроек недоступен: изменения не сохранены",
+            );
             return;
         };
-        let _ = self.model.config().save(path);
+
+        match self.model.config().save(path) {
+            Ok(()) => ft_log::debug("config", format!("настройки сохранены: {}", path.display())),
+            Err(error) => ft_log::warn(
+                "config",
+                format!("настройки не сохранены ({}): {error}", path.display()),
+            ),
+        }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -223,12 +251,31 @@ impl FastTrackerApp {
         let port = self.model.config().mcp_port();
         let read_only = self.model.config().mcp_read_only;
         self.mcp.start(port, read_only, crate::mcp::files_dir());
+
+        match self.mcp.error() {
+            Some(error) => ft_log::warn(
+                "mcp",
+                format!("сервер не запустился (порт {port}): {error}"),
+            ),
+            None => ft_log::info(
+                "mcp",
+                format!(
+                    "сервер слушает порт {port}{}",
+                    if read_only {
+                        " (только чтение)"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+        }
     }
 
     /// Включает или выключает сервер по клику на значок.
     fn toggle_mcp(&mut self) {
         if self.mcp.running() {
             self.mcp.stop();
+            ft_log::info("mcp", "сервер выключен пользователем");
             self.model.config_mut().mcp_enabled = false;
             self.model.notice = Some("MCP выключен".to_owned());
         } else {
@@ -405,6 +452,35 @@ impl FastTrackerApp {
                         {
                             self.logout_confirm = true;
                         }
+
+                        // Меню приложения: журнал, «О программе», папки и выход.
+                        // Отдельным значком, а не строкой меню: шапка и без
+                        // него занята организацией, доской и поиском.
+                        let menu = ui.menu_button(RichText::new("⋯").font(regular(15.0)), |ui| {
+                            ui.set_min_width(260.0);
+
+                            if ui.button("Журнал · Ctrl+Shift+L").clicked() {
+                                self.open_journal(ui.ctx());
+                                ui.close();
+                            }
+                            if ui.button("О программе · F1").clicked() {
+                                self.open_about(ui.ctx());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Открыть папку настроек").clicked() {
+                                open_settings_folder();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Закрыть FastTracker").clicked() {
+                                self.quit(ui.ctx());
+                                ui.close();
+                            }
+                        });
+                        let _ = menu
+                            .response
+                            .on_hover_text("Меню: журнал, «О программе», выход");
                     });
                 });
 
@@ -1654,10 +1730,123 @@ impl FastTrackerApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                crate::tray::TrayAction::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                crate::tray::TrayAction::Journal => {
+                    self.open_journal(ctx);
                 }
+                crate::tray::TrayAction::About => {
+                    self.open_about(ctx);
+                }
+                crate::tray::TrayAction::Quit => {
+                    self.quit(ctx);
+                }
+            }
+        }
+    }
+
+    /// Показывает окно журнала: команду могут дать трей, меню и клавиши.
+    fn open_journal(&mut self, ctx: &egui::Context) {
+        self.journal.open = true;
+        ft_log::debug("app", "журнал открыт");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Показывает окно «О программе».
+    fn open_about(&mut self, ctx: &egui::Context) {
+        self.about_open = true;
+        ft_log::debug("app", "открыто окно «О программе»");
+        ctx.request_repaint();
+    }
+
+    /// Завершает приложение: то же, что «Выход» в меню значка.
+    fn quit(&mut self, ctx: &egui::Context) {
+        ft_log::info("app", "выход по команде пользователя");
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Горячие клавиши окна: F1 — «О программе», Ctrl+Shift+L — журнал.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = take_shortcuts(ctx);
+
+        if pressed.journal {
+            self.open_journal(ctx);
+        }
+        if pressed.about {
+            self.open_about(ctx);
+        }
+    }
+
+    /// Окно журнала: записи из фоновых потоков и действия с ними.
+    fn journal_window(&mut self, ctx: &egui::Context) {
+        if self.journal.open {
+            self.journal.refresh();
+        }
+
+        let log_path = ft_log::file_path();
+        let actions = journal_window::window(ctx, &mut self.journal, log_path.as_deref());
+
+        for action in actions {
+            match action {
+                JournalAction::Copy(text) => {
+                    ctx.copy_text(text);
+                    ft_log::debug("journal", "записи скопированы в буфер обмена");
+                }
+                JournalAction::Export => self.export_journal(),
+                JournalAction::OpenFolder(path) => open_folder(&path),
+                JournalAction::Clear => {
+                    self.journal.clear();
+                    ft_log::info("journal", "журнал очищен");
+                }
+            }
+        }
+    }
+
+    /// Сохраняет журнал в текстовый файл: его пересылают при сообщении об
+    /// ошибке, поэтому сверху — сведения о сборке.
+    fn export_journal(&mut self) {
+        let name = format!(
+            "fasttracker-log-{}.txt",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(name)
+            .add_filter("Текстовый файл", &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let mut text = build_info::title_line();
+        text.push_str("\r\n");
+        text.push_str(&format!("система: {}", build_info::system_line()));
+        text.push_str("\r\n\r\n");
+        text.push_str(&ft_log::export(&ft_log::all()));
+
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                ft_log::info("journal", format!("журнал сохранён: {}", path.display()));
+                self.model.notice = Some(format!("Журнал сохранён: {}", path.display()));
+            }
+            Err(error) => {
+                ft_log::warn(
+                    "journal",
+                    format!("журнал не сохранён ({}): {error}", path.display()),
+                );
+                self.model.notice = Some(format!("Журнал не сохранён: {error}"));
+            }
+        }
+    }
+
+    /// Окно «О программе»: версия, сборка и папки.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let actions = about::window(ctx, &mut self.about_open);
+
+        for action in actions {
+            match action {
+                about::AboutAction::OpenFolder(path) => open_folder(&path),
+                about::AboutAction::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             }
         }
     }
@@ -1692,6 +1881,7 @@ impl FastTrackerApp {
                         self.start_worker(ctx);
                     }
                     Err(error) => {
+                        ft_log::warn("login", format!("токен не сохранён: {error}"));
                         self.login_error =
                             Some(format!("Вход выполнен, но токен не сохранён: {error}"));
                     }
@@ -1699,6 +1889,7 @@ impl FastTrackerApp {
                 ctx.request_repaint();
             }
             Some(Err(message)) => {
+                ft_log::warn("login", format!("вход не выполнен: {message}"));
                 self.login = None;
                 self.login_error = Some(message);
                 ctx.request_repaint();
@@ -2246,15 +2437,74 @@ fn close_action(closing: bool, quitting: bool, has_tray: bool) -> CloseAction {
     }
 }
 
+/// Открывает каталог в проводнике.
+///
+/// `ctx.open_url` для папки на Windows ненадёжен, а `cmd /C start` режет путь
+/// по `&`; explorer принимает путь отдельным аргументом, поэтому здесь он.
+fn open_folder(path: &std::path::Path) {
+    if let Err(error) = std::process::Command::new("explorer").arg(path).spawn() {
+        ft_log::warn(
+            "app",
+            format!("папка не открыта ({}): {error}", path.display()),
+        );
+    }
+}
+
+/// Какие окна просят открыть горячие клавиши.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shortcuts {
+    journal: bool,
+    about: bool,
+}
+
+/// Читает и потребляет горячие клавиши окна.
+///
+/// Вынесено из [`FastTrackerApp`]: так правила проверяются на настоящем
+/// вводе egui, без окна и без приложения.
+fn take_shortcuts(ctx: &egui::Context) -> Shortcuts {
+    let journal = ctx.input_mut(|input| {
+        input.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+            egui::Key::L,
+        ))
+    });
+    let about = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1));
+
+    Shortcuts { journal, about }
+}
+
+/// Открывает каталог настроек: там config.json и запасной файл токена, если
+/// хранилище учётных данных недоступно.
+fn open_settings_folder() {
+    let Some(path) = Config::default_path() else {
+        ft_log::warn("app", "каталог настроек неизвестен");
+        return;
+    };
+
+    match path.parent() {
+        Some(dir) => open_folder(dir),
+        None => open_folder(&path),
+    }
+}
+
 impl eframe::App for FastTrackerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump_tray(ui.ctx());
         self.pump_show_request(ui.ctx());
         self.keep_in_tray(ui.ctx());
+        self.handle_shortcuts(ui.ctx());
 
+        // На экране входа доска недоступна, но журнал и «О программе» нужны:
+        // именно там пользователь ищет, куда делся вход.
         if self.worker.is_none() {
             self.poll_login(ui.ctx());
             self.no_credentials_screen(ui);
+            self.journal_window(ui.ctx());
+            self.about_window(ui.ctx());
             return;
         }
 
@@ -2288,6 +2538,14 @@ impl eframe::App for FastTrackerApp {
         self.logout_window(ui.ctx());
         self.organization_window(ui.ctx());
         self.mcp_window(ui.ctx());
+        self.journal_window(ui.ctx());
+        self.about_window(ui.ctx());
+    }
+
+    /// Штатное закрытие: снимаем отметку о запуске, иначе следующий старт
+    /// примет этот запуск за аварийный.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        diagnostics::finish_run();
     }
 }
 
@@ -2299,7 +2557,9 @@ fn to_color_image(image: &DecodedImage) -> egui::ColorImage {
 }
 #[cfg(test)]
 mod tests {
-    use super::{close_action, CloseAction};
+    use eframe::egui;
+
+    use super::{close_action, take_shortcuts, CloseAction, Shortcuts};
 
     #[test]
     fn closing_hides_to_tray_unless_quitting() {
@@ -2315,5 +2575,74 @@ mod tests {
             "без трея окно прятать некуда: пользователь не смог бы его вернуть"
         );
         assert_eq!(close_action(false, false, true), CloseAction::Allow);
+    }
+
+    /// Контекст с одним нажатием клавиши — как от настоящей клавиатуры.
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Context {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+
+        let mut output = ctx.run_pass(input, |_| {});
+        output.textures_delta.clear();
+        ctx
+    }
+
+    #[test]
+    fn f1_opens_about_and_ctrl_shift_l_opens_journal() {
+        let about = take_shortcuts(&key_press(egui::Key::F1, egui::Modifiers::NONE));
+        assert_eq!(
+            about,
+            Shortcuts {
+                about: true,
+                ..Shortcuts::default()
+            }
+        );
+
+        let journal = take_shortcuts(&key_press(
+            egui::Key::L,
+            egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            journal,
+            Shortcuts {
+                journal: true,
+                ..Shortcuts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn plain_key_opens_nothing() {
+        assert_eq!(
+            take_shortcuts(&key_press(egui::Key::L, egui::Modifiers::NONE)),
+            Shortcuts::default()
+        );
+    }
+
+    #[test]
+    fn shortcut_is_consumed_once() {
+        let ctx = key_press(egui::Key::F1, egui::Modifiers::NONE);
+        assert!(take_shortcuts(&ctx).about);
+        assert!(
+            !take_shortcuts(&ctx).about,
+            "следующий кадр не открывает окно повторно"
+        );
     }
 }

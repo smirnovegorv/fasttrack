@@ -7,14 +7,18 @@
 // режимы запускают из уже открытого терминала, и вывод наследуется от него.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod app;
 mod args;
 mod attachments;
 mod board_view;
+mod build_info;
 mod config;
 mod description;
+mod diagnostics;
 mod issue_cache;
 mod issue_panel;
+mod journal_window;
 mod login;
 mod mcp;
 mod model;
@@ -35,6 +39,9 @@ FastTracker
   fasttracker
       Открывает окно приложения.
 
+  fasttracker --version
+      Печатает версию, дату сборки и коммит.
+
   fasttracker smoke --org <идентификатор> --board <номер> [--query <запрос>] [--kind 360|cloud]
       Читает доску и печатает задачи по колонкам.
 
@@ -42,12 +49,18 @@ FastTracker
       Проверяет запись: создаёт задачу, меняет статус, комментирует, правит
       поля и закрывает её. Пишет только в указанную очередь.
 
-Токен берётся из переменной окружения FASTTRACKER_TOKEN.";
+Токен берётся из переменной окружения FASTTRACKER_TOKEN.
+Журнал: %LOCALAPPDATA%\\FastTracker\\logs. Подробнее — FASTTRACKER_LOG=debug.";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
+    // Журнал настраивается до всего остального: иначе ошибка запуска не
+    // попадёт никуда — в release-сборке консоли нет.
+    diagnostics::init();
+
     if let Err(error) = run(&argv) {
+        ft_log::error("app", format!("ошибка запуска: {error}"));
         eprintln!("Ошибка: {error}");
         std::process::exit(1);
     }
@@ -56,6 +69,10 @@ fn main() {
 fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match argv.first().map(String::as_str) {
         None => run_window(),
+        Some("--version" | "-V" | "version") => {
+            println!("{}", build_info::title_line());
+            Ok(())
+        }
         Some("smoke") => smoke::run(&args::parse_smoke(&argv[1..])?),
         Some("write-test") => write_test::run(&args::parse_write_test(&argv[1..])?),
         Some("--help" | "-h" | "help") => {
@@ -82,8 +99,13 @@ fn viewport_builder() -> egui::ViewportBuilder {
 fn run_window() -> Result<(), Box<dyn std::error::Error>> {
     // Второй экземпляр только просит показать уже открытое окно.
     if single::acquire() == single::Startup::AlreadyRunning {
+        ft_log::info("app", "второй экземпляр: прошу показать окно");
         return Ok(());
     }
+
+    // Отметка о запуске: если процесс завершится не штатно, следующий старт
+    // скажет об этом в журнале и в строке состояния.
+    diagnostics::begin_run();
 
     let options = eframe::NativeOptions {
         // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
@@ -92,7 +114,7 @@ fn run_window() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "fasttracker",
         options,
         Box::new(|cc| {
@@ -100,7 +122,12 @@ fn run_window() -> Result<(), Box<dyn std::error::Error>> {
             single::attach(&cc.egui_ctx);
             Ok(Box::new(app::FastTrackerApp::new(cc)))
         }),
-    )?;
+    );
+
+    // Обычно отметку снимает `on_exit`; здесь — на случай, если eframe вышел
+    // с ошибкой, не дойдя до него.
+    diagnostics::finish_run();
+    result?;
 
     Ok(())
 }

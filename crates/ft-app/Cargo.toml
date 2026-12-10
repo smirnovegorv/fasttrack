@@ -13,6 +13,7 @@ rfd = { version = "0.18", default-features = false }
 ft-core = { path = "../ft-core" }
 ft-api = { path = "../ft-api" }
 ft-images = { path = "../ft-images" }
+ft-log = { path = "../ft-log" }
 ft-wiki = { path = "../ft-wiki" }
 ft-mcp = { path = "../ft-mcp" }
 eframe.workspace = true
@@ -22,6 +23,10 @@ chrono.workspace = true
 dirs.workspace = true
 tray-icon.workspace = true
 rand.workspace = true
+
+# Дата сборки, коммит и версия egui для окна «О программе» и `--version`.
+[build-dependencies]
+chrono.workspace = true
 
 # Токен хранится в Хранилище учётных данных Windows, а не в файле.
 [target.'cfg(windows)'.dependencies]

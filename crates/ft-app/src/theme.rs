@@ -16,6 +16,8 @@ pub const TEXT: Color32 = Color32::from_rgb(0x1B, 0x26, 0x3B);
 pub const MUTED: Color32 = Color32::from_rgb(0x66, 0x72, 0x85);
 pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6F, 0xED);
 pub const DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x39);
+/// Предупреждение в журнале: заметно, но не так, как ошибка.
+pub const WARNING: Color32 = Color32::from_rgb(0xB4, 0x6A, 0x00);
 /// Подложка основного действия при наведении.
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x25, 0x5C, 0xCC);
 /// Фон плашки с ошибкой.

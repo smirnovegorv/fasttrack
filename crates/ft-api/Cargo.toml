@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 ft-core = { path = "../ft-core" }
+ft-log = { path = "../ft-log" }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
