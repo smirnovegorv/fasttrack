@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
 use ft_api::{AttachmentUpload, IssuePatch, NewIssue};
-use ft_core::{Attachment, Board, Comment, EntityRef, IssueKey, LinkType, Transition, User};
+use ft_core::{Attachment, Board, Comment, EntityRef, IssueKey, Transition, User};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::api::{Api, IssuesQuery};
 use crate::format::{self, DictionaryView, TaskView};
 use crate::link::{AppLink, Change};
-use crate::{refs, scan};
+use crate::{refs, relationships, scan};
 
 /// Больше этой стороны картинку не отдаём: скриншот 4K иначе съедает
 /// контекст целиком.
@@ -368,12 +368,13 @@ impl Toolbox {
 
         self.run("tasks", target, || {
             let view = self.board_view()?;
-            let issues = self.api.issues(&IssuesQuery {
+            let found = self.api.issues(&IssuesQuery {
                 board_id: view.board.id,
                 text: args.query.clone(),
                 page,
                 limit,
             })?;
+            let total = found.total;
 
             let issues = match args.column.as_deref().map(str::trim) {
                 Some(name) if !name.is_empty() => {
@@ -384,12 +385,13 @@ impl Toolbox {
                         .iter()
                         .map(|status| status.key.as_str())
                         .collect();
-                    issues
+                    found
+                        .issues
                         .into_iter()
                         .filter(|issue| statuses.contains(&issue.status.key.as_str()))
                         .collect()
                 }
-                _ => issues,
+                _ => found.issues,
             };
 
             Ok(ToolOutcome::text(format::tasks(
@@ -398,6 +400,7 @@ impl Toolbox {
                 page,
                 limit,
                 args.column.as_deref(),
+                total,
             )))
         })
     }
@@ -446,7 +449,7 @@ impl Toolbox {
                 None
             };
             let (link_types, link_types_note) = if kind.link_types {
-                (Some(link_relationships()), None::<String>)
+                (Some(relationships::all()), None::<String>)
             } else {
                 (None, None)
             };
@@ -1156,7 +1159,7 @@ impl Toolbox {
             return Err(ToolError::new("нельзя связать задачу с самой собой"));
         }
 
-        let relationship = resolve_relationship(&args.relationship)?;
+        let relationship = relationships::resolve(&args.relationship)?;
 
         let link = {
             let _guard = self
@@ -1693,136 +1696,6 @@ impl DictionaryKind {
         };
         Ok(kind)
     }
-}
-
-/// Значение `relationship`, которое принимает `POST /issues/{key}/links`.
-///
-/// Это английские фразы из документации API, а не id из `/linktypes`:
-/// Трекер отвечает 400 на `depends`, но принимает `depends on`.
-struct Relationship {
-    key: &'static str,
-    title: &'static str,
-    aliases: &'static [&'static str],
-}
-
-const RELATIONSHIPS: [Relationship; 9] = [
-    Relationship {
-        key: "relates",
-        title: "связана с",
-        aliases: &["связана", "связь", "relates"],
-    },
-    Relationship {
-        key: "is dependent by",
-        title: "блокирует",
-        aliases: &["блокирует", "блокирующая", "blocks", "block"],
-    },
-    Relationship {
-        key: "depends on",
-        title: "зависит от",
-        aliases: &["зависит", "dependsOn", "depends", "depends on"],
-    },
-    Relationship {
-        key: "is subtask for",
-        title: "подзадача",
-        aliases: &["подзадача", "subtask"],
-    },
-    Relationship {
-        key: "is parent task for",
-        title: "родительская задача",
-        aliases: &["родительская", "родитель", "parent"],
-    },
-    Relationship {
-        key: "duplicates",
-        title: "дублирует",
-        aliases: &["дублирует", "дублировать"],
-    },
-    Relationship {
-        key: "is duplicated by",
-        title: "дублируется",
-        aliases: &["дублируется", "дубликат"],
-    },
-    Relationship {
-        key: "is epic of",
-        title: "эпик для",
-        aliases: &["эпик", "epic"],
-    },
-    Relationship {
-        key: "has epic",
-        title: "входит в эпик",
-        aliases: &["подэпик", "входит в эпик", "has epic"],
-    },
-];
-
-/// Строки для `dictionaries`: ключ связи и её русское название.
-fn link_relationships() -> Vec<LinkType> {
-    RELATIONSHIPS
-        .iter()
-        .map(|relationship| LinkType {
-            key: relationship.key.to_owned(),
-            inward: relationship.title.to_owned(),
-            outward: String::new(),
-        })
-        .collect()
-}
-
-fn resolve_relationship(input: &str) -> Result<String, ToolError> {
-    let needle = input.trim().to_lowercase();
-    if needle.is_empty() {
-        return Err(ToolError::new(format!(
-            "нужен тип связи. Есть: {}",
-            relationship_options(&RELATIONSHIPS.iter().collect::<Vec<_>>())
-        )));
-    }
-
-    let matches = |relationship: &Relationship| {
-        relationship.key.to_lowercase() == needle
-            || relationship.title.to_lowercase() == needle
-            || relationship
-                .aliases
-                .iter()
-                .any(|alias| alias.to_lowercase() == needle)
-    };
-    if let Some(found) = RELATIONSHIPS
-        .iter()
-        .find(|relationship| matches(relationship))
-    {
-        return Ok(found.key.to_owned());
-    }
-
-    let partial: Vec<&Relationship> = RELATIONSHIPS
-        .iter()
-        .filter(|relationship| {
-            relationship.key.to_lowercase().contains(&needle)
-                || relationship.title.to_lowercase().contains(&needle)
-                || relationship
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.to_lowercase().contains(&needle))
-        })
-        .collect();
-    match partial.as_slice() {
-        [one] => Ok(one.key.to_owned()),
-        [] => Err(ToolError::new(format!(
-            "тип связи «{input}» не найден. Есть: {}",
-            relationship_options(&RELATIONSHIPS.iter().collect::<Vec<_>>())
-        ))),
-        _ => Err(ToolError::new(format!(
-            "тип связи «{input}» подходит к нескольким: {}. Уточните",
-            relationship_options(&partial)
-        ))),
-    }
-}
-
-fn relationship_options(items: &[&Relationship]) -> String {
-    let mut names: Vec<String> = items
-        .iter()
-        .take(12)
-        .map(|relationship| format!("{} («{}»)", relationship.key, relationship.title))
-        .collect();
-    if items.len() > names.len() {
-        names.push(format!("… всего {}", items.len()));
-    }
-    names.join(", ")
 }
 
 fn link_id(input: &str) -> String {
@@ -2435,7 +2308,7 @@ mod tests {
     use super::*;
     use crate::link::testing::FakeLink;
     use crate::link::BoardView;
-    use ft_api::Credentials;
+    use ft_api::{Credentials, IssuePage};
     use ft_core::{BoardColumn, Comment, EntityRef, Issue, Link, LinkDirection, User};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2550,6 +2423,7 @@ mod tests {
     #[derive(Default)]
     struct FakeApi {
         issues: Vec<Issue>,
+        issues_total: Option<usize>,
         issue: Option<Issue>,
         comments: Vec<Comment>,
         attachments: Vec<Attachment>,
@@ -2584,8 +2458,11 @@ mod tests {
     }
 
     impl Api for FakeApi {
-        fn issues(&self, _query: &IssuesQuery) -> Result<Vec<Issue>, String> {
-            Ok(self.issues.clone())
+        fn issues(&self, _query: &IssuesQuery) -> Result<IssuePage, String> {
+            Ok(IssuePage {
+                issues: self.issues.clone(),
+                total: self.issues_total,
+            })
         }
 
         fn issue(&self, _key: &IssueKey) -> Result<Issue, String> {

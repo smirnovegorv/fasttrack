@@ -36,6 +36,7 @@ impl HttpTransport for FakeTransport {
         self.sent.lock().expect("журнал не отравлен").push(request);
         Ok(HttpResponse {
             status: 200,
+            headers: Vec::new(),
             body: self.response.clone().into_bytes(),
         })
     }
@@ -274,6 +275,7 @@ impl HttpTransport for ScriptedTransport {
             .remove(0);
         Ok(HttpResponse {
             status,
+            headers: Vec::new(),
             body: body.into_bytes(),
         })
     }

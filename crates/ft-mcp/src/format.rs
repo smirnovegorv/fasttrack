@@ -75,27 +75,52 @@ pub fn board(view: &BoardView, read_only: bool) -> String {
 }
 
 /// Список задач доски.
+///
+/// `total` — общее число совпадений из `X-Total-Count`. Без него наличие
+/// следующей страницы приходится угадывать по заполненности текущей.
 pub fn tasks(
     view: &BoardView,
     issues: &[Issue],
     page: u32,
     limit: u32,
     column: Option<&str>,
+    total: Option<usize>,
 ) -> String {
-    let filter = column
-        .map(|column| format!(", колонка «{column}»"))
-        .unwrap_or_default();
-    let mut text = format!(
-        "Доска «{}»{filter}: страница {page}, показано {}\n",
-        view.board.name,
-        issues.len()
-    );
+    let shown = issues.len();
+    let has_more = match total {
+        Some(total) => page as usize * (limit as usize) < total,
+        None => shown as u32 >= limit,
+    };
+
+    let mut text = match column {
+        Some(column) => {
+            let total_note = total
+                .map(|total| format!(" (всего по запросу: {total})"))
+                .unwrap_or_default();
+            format!(
+                "Доска «{}», колонка «{column}»: страница {page}, в колонке {shown}{total_note}\n",
+                view.board.name
+            )
+        }
+        None => {
+            let total_note = total
+                .map(|total| format!(" из {total}"))
+                .unwrap_or_default();
+            format!(
+                "Доска «{}»: страница {page}, показано {shown}{total_note}\n",
+                view.board.name
+            )
+        }
+    };
 
     if issues.is_empty() {
         text.push_str(
             "\nНичего не найдено. Если фильтр по колонке задан, попробуйте другую страницу \
              или уберите фильтр.\n",
         );
+        if has_more {
+            text.push_str(&format!("\nДальше: page={}\n", page + 1));
+        }
         return text;
     }
 
@@ -110,8 +135,10 @@ pub fn tasks(
         ));
     }
 
-    if issues.len() as u32 >= limit {
+    if has_more {
         text.push_str(&format!("\nДальше: page={}\n", page + 1));
+    } else if total.is_some() {
+        text.push_str("\nЭто все совпадения.\n");
     }
     text
 }
@@ -654,23 +681,47 @@ mod tests {
 
     #[test]
     fn tasks_map_status_to_column() {
-        let text = tasks(&view(), &[issue()], 1, 50, None);
+        let text = tasks(&view(), &[issue()], 1, 50, None, None);
         assert!(text.contains("ARCHGAN-142  [В работе]  Падает экспорт"));
         assert!(text.contains("Егор Смирнов"));
     }
 
     #[test]
+    fn tasks_print_total_and_next_page() {
+        let text = tasks(&view(), &[issue()], 1, 50, None, Some(199));
+        assert!(text.contains("показано 1 из 199"));
+        assert!(text.contains("Дальше: page=2"));
+    }
+
+    #[test]
+    fn tasks_know_when_the_last_page_is_reached() {
+        let issues = vec![issue(); 9];
+        let text = tasks(&view(), &issues, 4, 50, None, Some(199));
+        assert!(!text.contains("Дальше"));
+        assert!(text.contains("Это все совпадения"));
+        assert!(text.contains("показано 9 из 199"));
+    }
+
+    #[test]
+    fn tasks_count_column_matches_separately() {
+        let text = tasks(&view(), &[issue()], 1, 50, Some("В работе"), Some(199));
+        assert!(text.contains("колонка «В работе»"));
+        assert!(text.contains("в колонке 1 (всего по запросу: 199)"));
+    }
+
+    #[test]
     fn tasks_offer_next_page_only_when_full() {
         let full = vec![issue(); 2];
-        assert!(tasks(&view(), &full, 1, 2, None).contains("page=2"));
-        assert!(!tasks(&view(), &full, 1, 50, None).contains("page=2"));
+        assert!(tasks(&view(), &full, 1, 2, None, None).contains("page=2"));
+        assert!(!tasks(&view(), &full, 1, 50, None, None).contains("page=2"));
     }
 
     #[test]
     fn empty_list_explains_why() {
-        let text = tasks(&view(), &[], 1, 50, Some("Готово"));
+        let text = tasks(&view(), &[], 1, 50, Some("Готово"), Some(199));
         assert!(text.contains("колонка «Готово»"));
         assert!(text.contains("Ничего не найдено"));
+        assert!(text.contains("Дальше: page=2"));
     }
 
     #[test]

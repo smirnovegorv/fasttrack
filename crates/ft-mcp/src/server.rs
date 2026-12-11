@@ -12,6 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -172,9 +173,11 @@ pub fn start(link: Arc<dyn AppLink>, options: McpOptions) -> Result<McpHandle, S
         ],
     };
 
-    let router = Router::new()
-        .route_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(guard, guard_request));
+    let router = Router::new().route("/health", get(health)).merge(
+        Router::new()
+            .route_service("/mcp", service)
+            .layer(middleware::from_fn_with_state(guard, guard_request)),
+    );
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -214,9 +217,48 @@ struct Guard {
     hosts: Vec<String>,
 }
 
+/// Проверка живости: сервер слушает, токен не нужен.
+///
+/// По ней агент или скрипт отличает «приложение не запущено» (соединение
+/// отклонено) от «токен не подошёл» (health отвечает, а `/mcp` — 401).
+async fn health() -> Response {
+    let body = serde_json::json!({
+        "status": "ok",
+        "service": "fasttracker-mcp",
+        "version": crate::VERSION,
+        "endpoint": "/mcp",
+        "auth": "Bearer",
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// Ошибка в формате JSON-RPC: клиент видит код, а не голый текст.
+fn rpc_error(status: StatusCode, code: i64, message: &str) -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": code, "message": message },
+    });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 async fn guard_request(State(guard): State<Guard>, request: Request, next: Next) -> Response {
     if request.headers().contains_key(header::ORIGIN) {
-        return (StatusCode::FORBIDDEN, "запросы из браузера запрещены").into_response();
+        return rpc_error(
+            StatusCode::FORBIDDEN,
+            -32002,
+            "запросы из браузера запрещены",
+        );
     }
 
     let host_ok = request
@@ -225,7 +267,7 @@ async fn guard_request(State(guard): State<Guard>, request: Request, next: Next)
         .and_then(|value| value.to_str().ok())
         .is_none_or(|host| guard.hosts.iter().any(|known| known == host));
     if !host_ok {
-        return (StatusCode::FORBIDDEN, "неизвестный хост").into_response();
+        return rpc_error(StatusCode::FORBIDDEN, -32002, "неизвестный хост");
     }
 
     let expected = format!("Bearer {}", guard.token);
@@ -235,7 +277,11 @@ async fn guard_request(State(guard): State<Guard>, request: Request, next: Next)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value == expected);
     if !authorized {
-        return (StatusCode::UNAUTHORIZED, "нужен токен MCP").into_response();
+        return rpc_error(
+            StatusCode::UNAUTHORIZED,
+            -32001,
+            "нужен токен MCP: заголовок Authorization: Bearer <токен>",
+        );
     }
 
     next.run(request).await
@@ -552,24 +598,11 @@ mod tests {
         body: String,
     }
 
-    fn post(addr: SocketAddr, token: Option<&str>, origin: Option<&str>, body: &str) -> Response {
+    fn exchange(addr: SocketAddr, request: String) -> Response {
         let mut stream = TcpStream::connect(addr).expect("соединение");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("таймаут");
-
-        let authorization = token
-            .map(|token| format!("Authorization: Bearer {token}\r\n"))
-            .unwrap_or_default();
-        let origin = origin
-            .map(|origin| format!("Origin: {origin}\r\n"))
-            .unwrap_or_default();
-        let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-             Accept: application/json, text/event-stream\r\n{authorization}{origin}\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
         stream
             .write_all(request.as_bytes())
             .expect("запрос отправлен");
@@ -582,6 +615,29 @@ mod tests {
             .and_then(|code| code.parse().ok())
             .unwrap_or(0);
         Response { status, body: raw }
+    }
+
+    fn post(addr: SocketAddr, token: Option<&str>, origin: Option<&str>, body: &str) -> Response {
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n{authorization}{origin}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(addr, request)
+    }
+
+    fn get(addr: SocketAddr, path: &str) -> Response {
+        exchange(
+            addr,
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
     }
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
@@ -648,9 +704,35 @@ mod tests {
 
         let response = post(handle.addr(), None, None, LIST_TOOLS);
         assert_eq!(response.status, 401);
+        assert!(response.body.contains("\"jsonrpc\":\"2.0\""));
+        assert!(response.body.contains("\"code\":-32001"));
+        assert!(response.body.contains("Authorization: Bearer"));
 
         let response = post(handle.addr(), Some("other"), None, LIST_TOOLS);
         assert_eq!(response.status, 401);
+        assert!(response.body.contains("\"code\":-32001"));
+
+        handle.stop();
+    }
+
+    #[test]
+    fn health_is_available_without_token() {
+        let handle = start(
+            link(),
+            McpOptions {
+                port: 0,
+                token: "secret".into(),
+                read_only: false,
+                download_dir: std::env::temp_dir(),
+            },
+        )
+        .expect("сервер поднялся");
+
+        let response = get(handle.addr(), "/health");
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(response.body.contains("\"status\":\"ok\""));
+        assert!(response.body.contains("\"service\":\"fasttracker-mcp\""));
+        assert!(!response.body.contains("secret"));
 
         handle.stop();
     }
@@ -675,6 +757,7 @@ mod tests {
             LIST_TOOLS,
         );
         assert_eq!(response.status, 403);
+        assert!(response.body.contains("\"code\":-32002"));
 
         handle.stop();
     }

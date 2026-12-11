@@ -194,6 +194,7 @@ mod tests {
             self.sent.lock().expect("журнал не отравлен").push(request);
             Ok(HttpResponse {
                 status: self.status,
+                headers: Vec::new(),
                 body: self.body.clone().into_bytes(),
             })
         }

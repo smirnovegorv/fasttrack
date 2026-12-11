@@ -16,6 +16,7 @@ pub mod api;
 pub mod format;
 pub mod link;
 pub mod refs;
+pub mod relationships;
 pub mod scan;
 pub mod server;
 pub mod toolbox;

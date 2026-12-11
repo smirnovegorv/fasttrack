@@ -196,6 +196,7 @@ mod tests {
                         .iter()
                         .map(|body| HttpResponse {
                             status: 200,
+                            headers: Vec::new(),
                             body: body.as_bytes().to_vec(),
                         })
                         .collect(),
@@ -209,6 +210,7 @@ mod tests {
             Self {
                 responses: Arc::new(Mutex::new(vec![HttpResponse {
                     status,
+                    headers: Vec::new(),
                     body: body.as_bytes().to_vec(),
                 }])),
                 requests: Arc::new(Mutex::new(Vec::new())),

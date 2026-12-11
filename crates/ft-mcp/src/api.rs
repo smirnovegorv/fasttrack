@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_api::{
-    ApiError, AttachmentUpload, Credentials, IssuePatch, IssueQuery, NewIssue, TrackerClient,
-    TrackerWriter, UreqTransport, WriteAccess,
+    ApiError, AttachmentUpload, Credentials, IssuePage, IssuePatch, IssueQuery, NewIssue,
+    TrackerClient, TrackerWriter, UreqTransport, WriteAccess,
 };
 use ft_core::{Attachment, Comment, EntityRef, Issue, IssueKey, Link, Transition, User};
 
@@ -45,7 +45,7 @@ pub struct IssuesQuery {
 
 /// Операции Трекера, нужные инструментам.
 pub trait Api: Send + Sync {
-    fn issues(&self, query: &IssuesQuery) -> Result<Vec<Issue>, String>;
+    fn issues(&self, query: &IssuesQuery) -> Result<IssuePage, String>;
     fn issue(&self, key: &IssueKey) -> Result<Issue, String>;
     fn comments(&self, key: &IssueKey) -> Result<Vec<Comment>, String>;
     fn attachments(&self, key: &IssueKey) -> Result<Vec<Attachment>, String>;
@@ -120,10 +120,29 @@ impl TrackerApi {
         *cached = Some((credentials, Arc::clone(&client)));
         Ok(client)
     }
+
+    /// Выполняет чтение и переводит ошибку API в текст для модели.
+    fn with_client<T>(
+        &self,
+        body: impl FnOnce(&TrackerClient<UreqTransport>) -> Result<T, ApiError>,
+    ) -> Result<T, String> {
+        let client = self.client()?;
+        body(&client).map_err(describe)
+    }
+
+    /// Выполняет запись через [`TrackerWriter`] с явным разрешением.
+    fn with_writer<T>(
+        &self,
+        body: impl FnOnce(&TrackerWriter<'_, UreqTransport>) -> Result<T, ApiError>,
+    ) -> Result<T, String> {
+        let client = self.client()?;
+        let writer = TrackerWriter::new(&client, WriteAccess::allow());
+        body(&writer).map_err(describe)
+    }
 }
 
 impl Api for TrackerApi {
-    fn issues(&self, query: &IssuesQuery) -> Result<Vec<Issue>, String> {
+    fn issues(&self, query: &IssuesQuery) -> Result<IssuePage, String> {
         let text = match query.text.as_deref().map(str::trim) {
             Some(text) if !text.is_empty() => search_query(query.board_id, &escape_query(text)),
             _ => format!("Boards: {}", query.board_id),
@@ -134,98 +153,71 @@ impl Api for TrackerApi {
             .per_page(query.limit)
             .page(query.page);
 
-        self.client()
-            .and_then(|client| client.search(&request).map_err(describe))
+        self.with_client(|client| client.search_page(&request))
     }
 
     fn issue(&self, key: &IssueKey) -> Result<Issue, String> {
-        self.client()
-            .and_then(|client| client.issue(key).map_err(describe))
+        self.with_client(|client| client.issue(key))
     }
 
     fn comments(&self, key: &IssueKey) -> Result<Vec<Comment>, String> {
-        self.client()
-            .and_then(|client| client.comments(key).map_err(describe))
+        self.with_client(|client| client.comments(key))
     }
 
     fn attachments(&self, key: &IssueKey) -> Result<Vec<Attachment>, String> {
-        self.client()
-            .and_then(|client| client.attachments(key).map_err(describe))
+        self.with_client(|client| client.attachments(key))
     }
 
     fn transitions(&self, key: &IssueKey) -> Result<Vec<Transition>, String> {
-        self.client()
-            .and_then(|client| client.transitions(key).map_err(describe))
+        self.with_client(|client| client.transitions(key))
     }
 
     fn links(&self, key: &IssueKey) -> Result<Vec<Link>, String> {
-        self.client()
-            .and_then(|client| client.links(key).map_err(describe))
+        self.with_client(|client| client.links(key))
     }
 
     fn download(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.client()
-            .and_then(|client| client.download(url).map_err(describe))
+        self.with_client(|client| client.download(url))
     }
 
     fn users(&self) -> Result<Vec<User>, String> {
-        self.client()
-            .and_then(|client| client.users().map_err(describe))
+        self.with_client(|client| client.users())
     }
 
     fn me(&self) -> Result<User, String> {
-        self.client()
-            .and_then(|client| client.myself().map_err(describe))
+        self.with_client(|client| client.myself())
     }
 
     fn priorities(&self) -> Result<Vec<EntityRef>, String> {
-        self.client()
-            .and_then(|client| client.priorities().map_err(describe))
+        self.with_client(|client| client.priorities())
     }
 
     fn issue_types(&self) -> Result<Vec<EntityRef>, String> {
-        self.client()
-            .and_then(|client| client.issue_types().map_err(describe))
+        self.with_client(|client| client.issue_types())
     }
 
     fn queues(&self) -> Result<Vec<EntityRef>, String> {
-        self.client()
-            .and_then(|client| client.queues().map_err(describe))
+        self.with_client(|client| client.queues())
     }
 
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .update_issue(key, patch)
-            .map_err(describe)
+        self.with_writer(|writer| writer.update_issue(key, patch))
     }
 
     fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .create_issue(draft)
-            .map_err(describe)
+        self.with_writer(|writer| writer.create_issue(draft))
     }
 
     fn upload(&self, key: &IssueKey, upload: &AttachmentUpload) -> Result<Attachment, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .upload_attachment(key, upload)
-            .map_err(describe)
+        self.with_writer(|writer| writer.upload_attachment(key, upload))
     }
 
     fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .remove_attachment(key, attachment_id)
-            .map_err(describe)
+        self.with_writer(|writer| writer.remove_attachment(key, attachment_id))
     }
 
     fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .add_comment(key, text)
-            .map_err(describe)
+        self.with_writer(|writer| writer.add_comment(key, text))
     }
 
     fn update_comment(
@@ -234,30 +226,19 @@ impl Api for TrackerApi {
         comment_id: &str,
         text: &str,
     ) -> Result<Comment, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .update_comment(key, comment_id, text)
-            .map_err(describe)
+        self.with_writer(|writer| writer.update_comment(key, comment_id, text))
     }
 
     fn add_link(&self, key: &IssueKey, relationship: &str, target: &str) -> Result<Link, String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .add_link(key, relationship, target)
-            .map_err(describe)
+        self.with_writer(|writer| writer.add_link(key, relationship, target))
     }
 
     fn remove_link(&self, key: &IssueKey, link_id: &str) -> Result<(), String> {
-        let client = self.client()?;
-        TrackerWriter::new(&client, WriteAccess::allow())
-            .remove_link(key, link_id)
-            .map_err(describe)
+        self.with_writer(|writer| writer.remove_link(key, link_id))
     }
 
     fn execute_transition(&self, key: &IssueKey, transition_id: &str) -> Result<(), String> {
-        let client = self.client()?;
-        let writer = TrackerWriter::new(&client, WriteAccess::allow());
-        ft_api::write::execute_transition(&writer, key, transition_id).map_err(describe)
+        self.with_writer(|writer| ft_api::write::execute_transition(writer, key, transition_id))
     }
 }
 

@@ -14,6 +14,7 @@ use ft_core::{Cover, IssueKey};
 #[derive(Debug, Clone)]
 struct FakeTransport {
     status: u16,
+    headers: Vec<(String, String)>,
     body: String,
     sent: Arc<Mutex<Vec<HttpRequest>>>,
 }
@@ -22,6 +23,7 @@ impl FakeTransport {
     fn ok(name: &str) -> Self {
         Self {
             status: 200,
+            headers: Vec::new(),
             body: fixture(name),
             sent: Arc::default(),
         }
@@ -30,6 +32,7 @@ impl FakeTransport {
     fn error(status: u16, name: &str) -> Self {
         Self {
             status,
+            headers: Vec::new(),
             body: fixture(name),
             sent: Arc::default(),
         }
@@ -38,9 +41,19 @@ impl FakeTransport {
     fn raw(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
+            headers: Vec::new(),
             body: body.into(),
             sent: Arc::default(),
         }
+    }
+
+    /// Добавляет заголовки ответа: так проверяется `X-Total-Count`.
+    fn with_headers(mut self, headers: &[(&str, &str)]) -> Self {
+        self.headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        self
     }
 
     fn last_request(&self) -> HttpRequest {
@@ -61,6 +74,7 @@ impl HttpTransport for FakeTransport {
             .push(request);
         Ok(HttpResponse {
             status: self.status,
+            headers: self.headers.clone(),
             body: self.body.clone().into_bytes(),
         })
     }
@@ -302,6 +316,27 @@ fn search_passes_projection_in_query_string_and_text_in_body() {
         serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
     assert_eq!(body, serde_json::json!({ "query": "Assignee: me()" }));
     assert!(body.get("fields").is_none(), "проекция в теле игнорируется");
+}
+
+#[test]
+fn search_page_reads_total_count_header() {
+    let transport =
+        FakeTransport::ok("issues_search.json").with_headers(&[("X-Total-Count", "199")]);
+    let page = cloud_client(transport)
+        .search_page(&IssueQuery::new("Boards: 63"))
+        .expect("ответ разбирается");
+
+    assert_eq!(page.issues.len(), 2);
+    assert_eq!(page.total, Some(199));
+}
+
+#[test]
+fn search_page_without_total_keeps_none() {
+    let page = cloud_client(FakeTransport::ok("issues_search.json"))
+        .search_page(&IssueQuery::new("Boards: 63"))
+        .expect("ответ разбирается");
+
+    assert_eq!(page.total, None);
 }
 
 #[test]

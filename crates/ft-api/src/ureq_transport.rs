@@ -141,6 +141,16 @@ impl HttpTransport for UreqTransport {
             }
         };
         let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
         let mut body = response.into_body();
         let bytes = match body.read_to_vec() {
             Ok(bytes) => bytes,
@@ -155,6 +165,7 @@ impl HttpTransport for UreqTransport {
 
         Ok(HttpResponse {
             status,
+            headers,
             body: bytes,
         })
     }

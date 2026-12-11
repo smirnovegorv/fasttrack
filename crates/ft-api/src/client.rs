@@ -35,6 +35,16 @@ const ERROR_BODY_LIMIT: usize = 300;
 /// Значение `expand`, которое раскрывает обложку карточки в ссылки.
 pub const EXPAND_DECORATION: &str = "sfDecoration";
 
+/// Страница поиска: задачи и общее число совпадений, если Трекер его прислал.
+///
+/// `X-Total-Count` приходит не на всех ответах, поэтому число необязательное:
+/// клиент не должен выдумывать «всего», если сервер его не сообщил.
+#[derive(Clone, Debug)]
+pub struct IssuePage {
+    pub issues: Vec<Issue>,
+    pub total: Option<usize>,
+}
+
 /// Портрет пользователя в Яндекс ID: оттуда берётся аватарка.
 ///
 /// Публичный API Трекера адрес аватарки не отдаёт, а Passport отдаёт его
@@ -130,15 +140,29 @@ impl<T: HttpTransport> TrackerClient<T> {
 
     /// Поиск задач на языке запросов Трекера.
     pub fn search(&self, query: &IssueQuery) -> Result<Vec<Issue>, ApiError> {
-        let body = self.send(
+        Ok(self.search_page(query)?.issues)
+    }
+
+    /// Поиск с общим числом совпадений из `X-Total-Count`.
+    pub fn search_page(&self, query: &IssueQuery) -> Result<IssuePage, ApiError> {
+        let response = self.send_response(
             Method::Post,
             "/issues/_search",
             &query.to_query(),
             Some(query.to_body()),
             RequestClass::Search,
         )?;
-        let dtos: Vec<dto::IssueDto> = self.decode(&body)?;
-        dtos.into_iter().map(convert::issue).collect()
+        let total = response
+            .header("X-Total-Count")
+            .and_then(|value| value.trim().parse().ok());
+        let dtos: Vec<dto::IssueDto> = self.decode(&response.body)?;
+        Ok(IssuePage {
+            issues: dtos
+                .into_iter()
+                .map(convert::issue)
+                .collect::<Result<Vec<_>, _>>()?,
+            total,
+        })
     }
 
     pub fn issue(&self, key: &IssueKey) -> Result<Issue, ApiError> {
@@ -315,6 +339,19 @@ impl<T: HttpTransport> TrackerClient<T> {
         body: Option<Value>,
         class: RequestClass,
     ) -> Result<Vec<u8>, ApiError> {
+        Ok(self.send_response(method, path, query, body, class)?.body)
+    }
+
+    /// Как [`Self::send`], но отдаёт и заголовки: из них берётся общее число
+    /// совпадений для постраничных списков.
+    fn send_response(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<Value>,
+        class: RequestClass,
+    ) -> Result<HttpResponse, ApiError> {
         let url = self.build_url(path, query)?;
 
         let mut headers = self.auth_headers();
@@ -340,7 +377,7 @@ impl<T: HttpTransport> TrackerClient<T> {
             class,
         })?;
 
-        self.check_status(response)
+        self.check_response(response)
     }
 
     /// Отправляет тело как есть: нужно для `multipart/form-data` при
@@ -371,8 +408,12 @@ impl<T: HttpTransport> TrackerClient<T> {
     }
 
     fn check_status(&self, response: HttpResponse) -> Result<Vec<u8>, ApiError> {
+        self.check_response(response).map(|response| response.body)
+    }
+
+    fn check_response(&self, response: HttpResponse) -> Result<HttpResponse, ApiError> {
         match response.status {
-            200..=299 => Ok(response.body),
+            200..=299 => Ok(response),
             401 => Err(ApiError::Unauthorized),
             403 => Err(ApiError::Forbidden(describe_error(&response.body))),
             404 => Err(ApiError::NotFound(describe_error(&response.body))),

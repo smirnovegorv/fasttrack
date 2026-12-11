@@ -54,7 +54,19 @@ pub struct HttpRequest {
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
     pub status: u16,
+    /// Заголовки ответа: из них берётся `X-Total-Count` для постраничных списков.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Значение заголовка без учёта регистра.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 #[derive(Debug, Error)]

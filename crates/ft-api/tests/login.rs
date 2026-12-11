@@ -34,6 +34,7 @@ impl HttpTransport for TokenTransport {
 
         Ok(HttpResponse {
             status: 200,
+            headers: Vec::new(),
             body: br#"{"access_token":"secret-token","expires_in":31536000}"#.to_vec(),
         })
     }
