@@ -82,6 +82,12 @@ pub struct WindowGeometry {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// Было ли окно развёрнуто на весь экран.
+    ///
+    /// Поля `x`, `y`, `width` и `height` при этом хранят последнее обычное
+    /// положение и размер: к ним окно вернётся, если его развернуть обратно.
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl WindowGeometry {
@@ -94,6 +100,51 @@ impl WindowGeometry {
             .iter()
             .all(|value| value.is_finite());
         finite && self.width >= 320.0 && self.height >= 240.0
+    }
+}
+
+/// По чему сортируются карточки на доске.
+///
+/// Имена значений фиксированы в файле настроек: переименование сделает
+/// сохранённую сортировку неизвестной, и доска откроется по умолчанию.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedSortKey {
+    #[default]
+    Created,
+    Updated,
+    Priority,
+}
+
+/// Состояние отображения доски: порядок карточек и свёрнутые колонки.
+///
+/// Хранится для каждой доски отдельно: колонки у досок разные, и свернуть
+/// «Готово» на одной не значит свернуть одноимённую на другой. Организация
+/// входит в ключ, потому что номера досок уникальны только внутри неё.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBoardView {
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub board: u64,
+    #[serde(default)]
+    pub sort: SavedSortKey,
+    #[serde(default)]
+    pub descending: bool,
+    /// Идентификаторы свёрнутых колонок этой доски.
+    #[serde(default)]
+    pub collapsed: Vec<String>,
+}
+
+impl SavedBoardView {
+    pub fn new(organization: impl Into<String>, board: u64) -> Self {
+        Self {
+            organization: organization.into(),
+            board,
+            sort: SavedSortKey::default(),
+            descending: false,
+            collapsed: Vec::new(),
+        }
     }
 }
 
@@ -144,6 +195,9 @@ pub struct Config {
     /// Задача, открытая в прошлый раз: её видно сразу после запуска.
     #[serde(default)]
     pub open_issue: Option<String>,
+    /// Состояние отображения досок: сортировка и свёрнутые колонки.
+    #[serde(default)]
+    pub board_views: Vec<SavedBoardView>,
 }
 
 /// Идентификатор OAuth-приложения из переменной окружения.
@@ -175,9 +229,18 @@ impl Config {
         })
     }
 
+    /// Каталог настроек: в нём `config.json` и запасной файл токена.
+    ///
+    /// Отдельной функцией, потому что его же удаляет установщик: после
+    /// удаления приложения в профиле не должно остаться ни настроек, ни
+    /// токена.
+    pub fn settings_dir() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join(APP_DIR))
+    }
+
     /// Путь к файлу настроек.
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join(APP_DIR).join(CONFIG_FILE))
+        Self::settings_dir().map(|dir| dir.join(CONFIG_FILE))
     }
 
     /// Порт MCP-сервера: значение из настроек или стандартный.
@@ -190,15 +253,24 @@ impl Config {
             .unwrap_or(MCP_PORT)
     }
 
+    /// Каталог приложения в локальном профиле: кеш, журнал и файлы MCP.
+    ///
+    /// Установщик кладёт сюда же саму программу, поэтому при удалении он
+    /// сносит весь каталог; приложение дополнительно убирает только свои
+    /// подкаталоги.
+    pub fn local_dir() -> Option<PathBuf> {
+        dirs::cache_dir().map(|dir| dir.join(APP_DIR))
+    }
+
     /// Путь к каталогу с кешем изображений.
     pub fn cache_dir() -> Option<PathBuf> {
-        dirs::cache_dir().map(|dir| dir.join(APP_DIR).join("images"))
+        Self::local_dir().map(|dir| dir.join("images"))
     }
 
     /// Каталог журнала: рядом с кешем, чтобы всё, что приложение пишет само,
     /// лежало в одном месте и легко удалялось.
     pub fn log_dir() -> Option<PathBuf> {
-        dirs::cache_dir().map(|dir| dir.join(APP_DIR).join("logs"))
+        Self::local_dir().map(|dir| dir.join("logs"))
     }
 
     /// Файл журнала: его открывает [`crate::diagnostics::init`] при запуске.
@@ -245,6 +317,38 @@ impl Config {
 
     pub fn select(&mut self, id: impl Into<String>) {
         self.selected = Some(id.into());
+    }
+
+    /// Состояние отображения доски: сохранённое или вид по умолчанию.
+    pub fn board_view(&self, organization: &str, board: u64) -> SavedBoardView {
+        self.board_views
+            .iter()
+            .find(|view| view.organization == organization && view.board == board)
+            .cloned()
+            .unwrap_or_else(|| SavedBoardView::new(organization, board))
+    }
+
+    /// Состояние отображения выбранной доски.
+    ///
+    /// Пока организация или доска не выбраны, сохранённого вида нет:
+    /// возвращается вид по умолчанию.
+    pub fn current_board_view(&self) -> SavedBoardView {
+        match (self.selected.as_deref(), self.board) {
+            (Some(organization), Some(board)) => self.board_view(organization, board),
+            _ => SavedBoardView::default(),
+        }
+    }
+
+    /// Запоминает состояние отображения доски, заменяя прежнее.
+    pub fn remember_board_view(&mut self, view: SavedBoardView) {
+        match self
+            .board_views
+            .iter_mut()
+            .find(|saved| saved.organization == view.organization && saved.board == view.board)
+        {
+            Some(saved) => *saved = view,
+            None => self.board_views.push(view),
+        }
     }
 }
 
@@ -427,6 +531,7 @@ mod tests {
                 y: 64.0,
                 width: 1440.0,
                 height: 900.0,
+                maximized: true,
             }),
             board_scroll: Some([320.0, 48.0]),
             open_issue: Some("ARCHGAN-7".to_owned()),
@@ -436,9 +541,81 @@ mod tests {
 
         let loaded = Config::load(&path);
         assert_eq!(loaded.window, config.window);
+        assert!(loaded.window.is_some_and(|window| window.maximized));
         assert_eq!(loaded.board_scroll, Some([320.0, 48.0]));
         assert_eq!(loaded.open_issue.as_deref(), Some("ARCHGAN-7"));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn board_view_survives_restart() {
+        let path = temp_path("board-view");
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        config.remember_board_view(SavedBoardView {
+            organization: "7730273".to_owned(),
+            board: 5,
+            sort: SavedSortKey::Priority,
+            descending: true,
+            collapsed: vec!["3".to_owned(), "4".to_owned()],
+        });
+        config.save(&path).expect("сохранено");
+
+        let loaded = Config::load(&path);
+        let view = loaded.board_view("7730273", 5);
+        assert_eq!(view.sort, SavedSortKey::Priority);
+        assert!(view.descending);
+        assert_eq!(view.collapsed, ["3", "4"]);
+        assert_eq!(
+            loaded.current_board_view(),
+            view,
+            "выбранная доска отдаёт свой вид"
+        );
+
+        // Чужая доска и чужая организация получают вид по умолчанию: колонки
+        // у них свои, и применять чужие номера нельзя.
+        let other = loaded.board_view("7730273", 7);
+        assert_eq!(other.sort, SavedSortKey::Created);
+        assert!(!other.descending);
+        assert!(other.collapsed.is_empty());
+        assert_eq!(loaded.board_view("bpf1", 5).collapsed, Vec::<String>::new());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn remembering_board_view_replaces_previous() {
+        let mut config = Config::default();
+        config.select("1");
+        config.board = Some(5);
+        assert_eq!(
+            config.current_board_view(),
+            SavedBoardView::new("1", 5),
+            "без сохранённого вида — вид по умолчанию"
+        );
+
+        let mut view = config.board_view("1", 5);
+        view.collapsed = vec!["2".to_owned()];
+        config.remember_board_view(view);
+        let mut view = config.board_view("1", 5);
+        view.collapsed = vec!["3".to_owned()];
+        config.remember_board_view(view);
+
+        assert_eq!(config.board_views.len(), 1, "вторая запись заменяет первую");
+        assert_eq!(config.current_board_view().collapsed, ["3"]);
+    }
+
+    #[test]
+    fn sort_key_names_are_stable() {
+        assert_eq!(
+            serde_json::to_string(&SavedSortKey::Created).expect("сериализуется"),
+            "\"created\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SavedSortKey::Priority).expect("сериализуется"),
+            "\"priority\"",
+            "имя вида сортировки фиксировано в файле настроек"
+        );
     }
 
     #[test]
@@ -451,6 +628,28 @@ mod tests {
         assert!(config.window.is_none(), "полей ещё не было");
         assert!(config.board_scroll.is_none());
         assert!(config.open_issue.is_none());
+        assert!(
+            config.board_views.is_empty(),
+            "состояние доски ещё не писали"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn old_window_geometry_without_maximized_loads_as_normal() {
+        let path = temp_path("old-window");
+        std::fs::write(
+            &path,
+            r#"{"window":{"x":10,"y":20,"width":1200,"height":800}}"#,
+        )
+        .expect("файл записан");
+
+        let window = Config::load(&path).window.expect("геометрия сохранена");
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (10.0, 20.0, 1200.0, 800.0)
+        );
+        assert!(!window.maximized, "раньше признака не было — окно обычное");
         std::fs::remove_file(&path).ok();
     }
 
@@ -463,6 +662,7 @@ mod tests {
                 y: 0.0,
                 width: f32::NAN,
                 height: 800.0,
+                maximized: false,
             }
             .is_usable(),
             "NaN не годится"
@@ -473,6 +673,7 @@ mod tests {
                 y: 40.0,
                 width: 1280.0,
                 height: 800.0,
+                maximized: false,
             }
             .is_usable(),
             "второй монитор слева — нормальное положение"

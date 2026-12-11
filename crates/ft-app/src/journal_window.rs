@@ -165,144 +165,178 @@ pub fn window(
     let mut keep_open = true;
 
     egui::Window::new("Журнал")
+        // Постоянный id: окно должно запоминать место и размер независимо от
+        // заголовка, а тесту нужно найти его в памяти egui.
+        .id(egui::Id::unique("journal_window"))
         .open(&mut keep_open)
         .default_size([880.0, 560.0])
         .min_size([420.0, 240.0])
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Показывать:")
-                        .font(regular(11.5))
-                        .color(MUTED),
-                );
-                let _ = egui::ComboBox::from_id_salt("journal_level")
-                    .selected_text(RichText::new(state.min_level.title()).font(regular(12.0)))
-                    .width(170.0)
-                    .show_ui(ui, |ui| {
-                        for level in [
-                            ft_log::Level::Error,
-                            ft_log::Level::Warn,
-                            ft_log::Level::Info,
-                            ft_log::Level::Debug,
-                        ] {
-                            ui.selectable_value(
-                                &mut state.min_level,
-                                level,
-                                RichText::new(level.title()).font(regular(12.0)),
-                            );
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Что журнал записывает, задаётся при запуске: FASTTRACKER_LOG=debug",
-                    );
-
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.query)
-                        .hint_text("Поиск по тексту и источнику")
-                        .desired_width(240.0)
-                        .font(regular(12.0)),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(
-                        &mut state.autoscroll,
-                        RichText::new("Прокручивать").font(regular(11.5)),
-                    );
-                });
-            });
-
-            ui.separator();
-
-            // Список занимает всё место до нижней строки с кнопками.
-            let list_height = (ui.available_height() - 44.0).max(80.0);
-            let shown = visible(&state.entries, state.min_level, &state.query);
-            egui::ScrollArea::vertical()
-                .id_salt("journal_list")
-                .auto_shrink([false, false])
-                .stick_to_bottom(state.autoscroll)
-                .max_height(list_height)
+            // Верхняя строка и нижняя полоса занимают ровно своё место, а
+            // список получает остаток. Раньше высота списка считалась как
+            // «доступная высота минус 44», верхняя строка в неё не входила,
+            // и содержимое оказывалось выше окна. egui при авторасширении
+            // только увеличивает окно — каждые полсекунды оно становилось
+            // выше на несколько точек и «ползло» вниз до края экрана, хотя
+            // новых записей не было.
+            egui::Panel::top("journal_filters")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
                 .show(ui, |ui| {
-                    if state.entries.is_empty() {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(
-                                "Пока пусто. Ошибки сети, записи и сообщения появятся здесь.",
-                            )
-                            .font(regular(12.0))
-                            .color(MUTED),
-                        );
-                        return;
-                    }
-                    if shown.is_empty() {
-                        ui.label(
-                            RichText::new("Под фильтр ничего не подходит")
-                                .font(regular(12.0))
+                            RichText::new("Показывать:")
+                                .font(regular(11.5))
                                 .color(MUTED),
                         );
-                        return;
-                    }
-
-                    for entry in &shown {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(line(entry))
-                                    .font(mono(11.0))
-                                    .color(level_color(entry.level)),
+                        let _ = egui::ComboBox::from_id_salt("journal_level")
+                            .selected_text(
+                                RichText::new(state.min_level.title()).font(regular(12.0)),
                             )
-                            .selectable(true)
-                            .wrap(),
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for level in [
+                                    ft_log::Level::Error,
+                                    ft_log::Level::Warn,
+                                    ft_log::Level::Info,
+                                    ft_log::Level::Debug,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.min_level,
+                                        level,
+                                        RichText::new(level.title()).font(regular(12.0)),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Что журнал записывает, задаётся при запуске: FASTTRACKER_LOG=debug",
+                            );
+
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.query)
+                                .hint_text("Поиск по тексту и источнику")
+                                .desired_width(240.0)
+                                .font(regular(12.0)),
                         );
-                    }
+
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.checkbox(
+                                    &mut state.autoscroll,
+                                    RichText::new("Прокручивать").font(regular(11.5)),
+                                );
+                            },
+                        );
+                    });
+
+                    ui.separator();
                 });
 
-            ui.separator();
+            let shown = visible(&state.entries, state.min_level, &state.query);
 
-            ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new("Копировать").font(regular(11.5)))
-                    .on_hover_text("Скопировать записи, видимые с текущим фильтром")
-                    .clicked()
-                {
-                    actions.push(JournalAction::Copy(clipboard_text(&shown)));
-                }
-                if ui
-                    .button(RichText::new("Экспортировать…").font(regular(11.5)))
-                    .on_hover_text("Сохранить весь журнал в текстовый файл")
-                    .clicked()
-                {
-                    actions.push(JournalAction::Export);
-                }
-                if let Some(path) = log_path {
-                    if ui
-                        .button(RichText::new("Открыть папку").font(regular(11.5)))
-                        .clicked()
-                    {
-                        if let Some(parent) = path.parent() {
-                            actions.push(JournalAction::OpenFolder(parent.to_path_buf()));
+            egui::Panel::bottom("journal_actions")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Копировать").font(regular(11.5)))
+                            .on_hover_text("Скопировать записи, видимые с текущим фильтром")
+                            .clicked()
+                        {
+                            actions.push(JournalAction::Copy(clipboard_text(&shown)));
                         }
-                    }
-                }
-                if ui
-                    .button(RichText::new("Очистить").font(regular(11.5)))
-                    .clicked()
-                {
-                    actions.push(JournalAction::Clear);
-                }
+                        if ui
+                            .button(RichText::new("Экспортировать…").font(regular(11.5)))
+                            .on_hover_text("Сохранить весь журнал в текстовый файл")
+                            .clicked()
+                        {
+                            actions.push(JournalAction::Export);
+                        }
+                        if let Some(path) = log_path {
+                            if ui
+                                .button(RichText::new("Открыть папку").font(regular(11.5)))
+                                .clicked()
+                            {
+                                if let Some(parent) = path.parent() {
+                                    actions.push(JournalAction::OpenFolder(parent.to_path_buf()));
+                                }
+                            }
+                        }
+                        if ui
+                            .button(RichText::new("Очистить").font(regular(11.5)))
+                            .clicked()
+                        {
+                            actions.push(JournalAction::Clear);
+                        }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let text = match log_path {
-                        Some(path) => format!(
-                            "показано {} из {} · {}",
-                            shown.len(),
-                            state.entries.len(),
-                            path.display()
-                        ),
-                        None => format!("показано {} из {}", shown.len(), state.entries.len()),
-                    };
-                    ui.label(RichText::new(text).font(regular(10.5)).color(MUTED));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let text = match log_path {
+                                    Some(path) => format!(
+                                        "показано {} из {} · {}",
+                                        shown.len(),
+                                        state.entries.len(),
+                                        path.display()
+                                    ),
+                                    None => {
+                                        format!("показано {} из {}", shown.len(), state.entries.len())
+                                    }
+                                };
+                                ui.label(RichText::new(text).font(regular(10.5)).color(MUTED));
+                            },
+                        );
+                    });
                 });
-            });
+
+            // Список занимает ровно остаток окна: его высота больше не
+            // складывается с высотой строк, поэтому окно не растёт само.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("journal_list")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(state.autoscroll)
+                        .show(ui, |ui| {
+                            if state.entries.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Пока пусто. Ошибки сети, записи и сообщения появятся здесь.",
+                                    )
+                                    .font(regular(12.0))
+                                    .color(MUTED),
+                                );
+                                return;
+                            }
+                            if shown.is_empty() {
+                                ui.label(
+                                    RichText::new("Под фильтр ничего не подходит")
+                                        .font(regular(12.0))
+                                        .color(MUTED),
+                                );
+                                return;
+                            }
+
+                            for entry in &shown {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line(entry))
+                                            .font(mono(11.0))
+                                            .color(level_color(entry.level)),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
         });
 
     if !keep_open {
@@ -418,8 +452,11 @@ mod tests {
     }
 
     /// Отрисовка без окна: ловит ошибки раскладки, которые не видны в модели.
-    fn render(state: &mut JournalUi, log: Option<&Path>) -> Vec<JournalAction> {
-        let ctx = egui::Context::default();
+    fn run_pass(
+        ctx: &egui::Context,
+        state: &mut JournalUi,
+        log: Option<&Path>,
+    ) -> Vec<JournalAction> {
         let mut actions = Vec::new();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -436,6 +473,11 @@ mod tests {
         output.textures_delta.clear();
 
         actions
+    }
+
+    fn render(state: &mut JournalUi, log: Option<&Path>) -> Vec<JournalAction> {
+        let ctx = egui::Context::default();
+        run_pass(&ctx, state, log)
     }
 
     #[test]
@@ -459,6 +501,48 @@ mod tests {
             super::visible(&state.entries, state.min_level, &state.query).len(),
             1,
             "фильтр действует и после отрисовки"
+        );
+    }
+
+    /// Окно не должно расти само по себе: содержимое обязано помещаться
+    /// в его высоту. Раньше высота списка считалась без верхней строки, и
+    /// каждый кадр окно становилось выше — вплоть до края экрана.
+    #[test]
+    fn window_does_not_grow_on_its_own() {
+        let ctx = egui::Context::default();
+        // Тема задаёт отступы и шрифты приложения, а 125 % — масштаб, на
+        // котором старый расчёт давал лишние точки на кадр. С ними высота
+        // содержимого выходила за окно, и оно росло до края экрана.
+        crate::theme::install(&ctx);
+        ctx.set_pixels_per_point(1.25);
+        let mut state = JournalUi {
+            open: true,
+            entries: sample(),
+            last_id: 4,
+            ..JournalUi::default()
+        };
+        let window_id = egui::Id::unique("journal_window");
+
+        let mut heights = Vec::new();
+        for _ in 0..8 {
+            let actions = run_pass(&ctx, &mut state, None);
+            assert!(actions.is_empty(), "без нажатий действий нет");
+            let rect = ctx
+                .memory(|memory| memory.area_rect(window_id))
+                .expect("окно нарисовано");
+            heights.push(rect.height());
+        }
+
+        // Первый кадр ещё расставляет размеры, дальше высота не меняется.
+        for pair in heights.windows(2).skip(1) {
+            assert!(
+                (pair[0] - pair[1]).abs() < 0.5,
+                "окно растёт само: {heights:?}"
+            );
+        }
+        assert!(
+            heights[heights.len() - 1] < 800.0,
+            "окно не развернулось на весь экран: {heights:?}"
         );
     }
 

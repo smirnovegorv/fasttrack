@@ -19,8 +19,14 @@ const ADDRESS: &str = "127.0.0.1:43917";
 /// Просьба показать окно.
 const SHOW: &[u8] = b"show\n";
 
+/// Просьба закрыться: нужна установщику перед заменой файлов и удалением.
+const QUIT: &[u8] = b"quit\n";
+
 /// Есть ли непоказанная просьба показать окно.
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Есть ли просьба закрыться.
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Контекст интерфейса: через него слушающий поток будит окно.
 static CONTEXT: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
@@ -70,13 +76,40 @@ pub fn take_show_request() -> bool {
     SHOW_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
+/// Была ли просьба закрыться с прошлого раза.
+pub fn take_quit_request() -> bool {
+    QUIT_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
 /// Просит работающее приложение показать окно.
 fn ask_to_show(port: u16) {
+    send(port, SHOW);
+}
+
+/// Просит работающее приложение закрыться.
+///
+/// Нужно установщику: перед заменой и удалением файлов экземпляр должен
+/// завершиться, иначе `current` останется занятым.
+pub fn ask_to_quit() {
+    if let Ok(address) = ADDRESS.parse_socket_address() {
+        send(address.port(), QUIT);
+    }
+}
+
+/// Запущено ли приложение: занятый порт означает живой экземпляр.
+pub fn is_running() -> bool {
+    ADDRESS
+        .parse_socket_address()
+        .map(|address| TcpStream::connect(address).is_ok())
+        .unwrap_or(false)
+}
+
+fn send(port: u16, message: &[u8]) {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.write_all(SHOW);
+    let _ = stream.write_all(message);
 }
 
 /// Слушает просьбы, пока приложение работает.
@@ -88,18 +121,26 @@ fn listen(listener: TcpListener) {
 
         let mut buffer = [0u8; 64];
         let read = stream.read(&mut buffer).unwrap_or(0);
-        if !buffer[..read].starts_with(b"show") {
-            continue;
-        }
+        let message = &buffer[..read];
 
-        SHOW_REQUESTED.store(true, Ordering::Relaxed);
-        if let Some(ctx) = CONTEXT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            ctx.request_repaint();
+        if message.starts_with(b"show") {
+            SHOW_REQUESTED.store(true, Ordering::Relaxed);
+            wake();
+        } else if message.starts_with(b"quit") {
+            QUIT_REQUESTED.store(true, Ordering::Relaxed);
+            wake();
         }
+    }
+}
+
+/// Будит окно: скрытое окно не перерисовывается само.
+fn wake() {
+    if let Some(ctx) = CONTEXT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        ctx.request_repaint();
     }
 }
 

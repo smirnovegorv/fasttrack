@@ -334,9 +334,10 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Panel
     let mut action = None;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        let saving = open.title_state.is_saving();
         let draft = open.title_draft.trim();
         let changed = draft != summary.trim();
-        let can_save = changed && !draft.is_empty();
+        let can_save = changed && !draft.is_empty() && !saving;
 
         if ui
             .add_enabled(can_save, egui::Button::new("Сохранить"))
@@ -344,10 +345,28 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Panel
         {
             action = Some(PanelAction::SaveTitle(draft.to_owned()));
         }
-        if ui.button("Отмена").clicked() {
+        if ui
+            .add_enabled(!saving, egui::Button::new("Отмена"))
+            .clicked()
+        {
             action = Some(PanelAction::CancelEditTitle);
         }
+        if saving {
+            ui.spinner();
+            ui.label(RichText::new("Сохраняю…").font(regular(10.5)).color(MUTED));
+        }
     });
+
+    // Ошибка — у самого поля: правка не потеряна, но и не сохранена, и это
+    // должно быть видно на месте, а не только в нижней строке окна.
+    if let Some(error) = open.title_state.error() {
+        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+        ui.label(
+            RichText::new("Текст остался здесь: повторите, когда появится сеть")
+                .font(regular(10.5))
+                .color(MUTED),
+        );
+    }
 
     action
 }
@@ -443,14 +462,38 @@ fn description_section(
                 .hint_text("Разметка Markdown, как в веб-клиенте"),
         );
         ui.add_space(6.0);
+
+        let saving = open.description_state.is_saving();
         ui.horizontal(|ui| {
-            if ui.button("Сохранить").clicked() {
+            if ui
+                .add_enabled(!saving, egui::Button::new("Сохранить"))
+                .clicked()
+            {
                 action = Some(PanelAction::SaveDescription);
             }
-            if ui.button("Отмена").clicked() {
+            if ui
+                .add_enabled(!saving, egui::Button::new("Отмена"))
+                .clicked()
+            {
                 action = Some(PanelAction::CancelEditDescription);
             }
+            if saving {
+                ui.spinner();
+                ui.label(RichText::new("Сохраняю…").font(regular(10.5)).color(MUTED));
+            }
         });
+
+        // Редактор описывает состояние правки сам: текст никуда не делся,
+        // и повторять есть что.
+        if let Some(error) = open.description_state.error() {
+            ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+            ui.label(
+                RichText::new("Текст остался здесь: повторите, когда появится сеть")
+                    .font(regular(10.5))
+                    .color(MUTED),
+            );
+        }
+
         return action;
     }
 
@@ -835,6 +878,10 @@ fn loading(ui: &mut egui::Ui, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::model::{BoardModel, FieldState};
+    use crate::worker::Event;
+    use ft_core::{EntityRef, Issue};
 
     #[test]
     fn comment_date_is_shown_in_the_header() {
@@ -846,5 +893,77 @@ mod tests {
 
         assert_eq!(format_comment_date(Some(&at)), "08.12.2026 19:35");
         assert_eq!(format_comment_date(None), "");
+    }
+
+    fn issue() -> Issue {
+        Issue {
+            key: IssueKey::parse("A-1").expect("ключ корректен"),
+            summary: "Задача".to_owned(),
+            description: "Описание".to_owned(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: None,
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            parent: None,
+            cover: None,
+        }
+    }
+
+    /// Панель с ошибкой сохранения: раскладка не должна падать.
+    ///
+    /// Глазами такой кадр проверяют по снимку окна, а этот тест ловит
+    /// поломки раскладки, которые в модели не видны.
+    #[test]
+    fn failed_save_renders_without_panic() {
+        let mut model = BoardModel::new(Config::default());
+        model.open_issue(issue().key.clone());
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue()),
+            cached: false,
+        });
+
+        let open = model.open.as_mut().expect("задача открыта");
+        open.title_editing = true;
+        open.title_draft = "Новый заголовок".to_owned();
+        open.title_state = FieldState::Failed("сетевая ошибка".to_owned());
+        open.description_editing = true;
+        open.description_draft = "Новый текст".to_owned();
+        open.description_state = FieldState::Failed("сетевая ошибка".to_owned());
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut action = None;
+        let mut output = ctx.run_pass(input, |ctx| {
+            egui::Window::new("Задача").show(ctx, |ui| {
+                action = show(
+                    ui,
+                    open,
+                    &HashMap::new(),
+                    &Dictionaries::default(),
+                    &std::collections::HashSet::new(),
+                    None,
+                );
+            });
+        });
+        // Текстуры — забота настоящего окна: в тесте их некому применить.
+        output.textures_delta.clear();
+
+        assert!(action.is_none(), "без ввода панель ничего не нажимает");
     }
 }

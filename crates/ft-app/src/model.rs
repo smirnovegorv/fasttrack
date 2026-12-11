@@ -11,8 +11,8 @@ use std::sync::Arc;
 use ft_api::{DirectoryOrganization, IssuePatch, NewIssue, OrgKind};
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
 
-use crate::config::{Config, SavedOrganization};
-use crate::worker::{Command, Event};
+use crate::config::{Config, SavedBoardView, SavedOrganization, SavedSortKey};
+use crate::worker::{Command, Event, SavedField};
 
 /// Команда снаружи, которую нужно выполнить после изменения состояния.
 #[derive(Debug, PartialEq)]
@@ -30,6 +30,74 @@ pub enum Status {
     Ready,
     Failed(String),
 }
+
+/// Что известно об обновлении приложения.
+///
+/// Проверка идёт в фоне и не мешает работе: пока она выполняется, доска
+/// живёт своей жизнью, а меню показывает, на каком шаге обновление.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    /// Спрашиваем GitHub, вышла ли новая версия.
+    Checking,
+    /// Новая версия есть: её номер.
+    Available(String),
+    /// Скачиваем: после установки приложение перезапустится.
+    Downloading(String),
+    /// Обновления недоступны: копия запущена не из установленного места.
+    Unavailable(String),
+    /// Проверка или установка не удалась.
+    Failed(String),
+}
+
+/// Состояние сохранения поля, у которого есть черновик.
+///
+/// Правка не считается сделанной, пока сервер её не подтвердил: до этого
+/// набранный текст остаётся в редакторе, а ошибка — рядом с полем. Раньше
+/// редактор закрывался сразу после нажатия «Сохранить», и при обрыве сети
+/// текст исчезал бесследно — оставалась только строка внизу.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FieldState {
+    #[default]
+    Idle,
+    Saving,
+    Failed(String),
+}
+
+impl FieldState {
+    /// Запрос в пути: повторное нажатие второй запрос не отправляет.
+    pub fn is_saving(&self) -> bool {
+        matches!(self, Self::Saving)
+    }
+
+    /// Текст ошибки последней попытки: показывается у самого поля.
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(message) => Some(message.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Несохранённые тексты задачи: переживают закрытие панели.
+///
+/// Черновик не сохраняется на диск — при выходе из приложения он пропадёт;
+/// здесь важно, чтобы его не теряло ни одно действие внутри сеанса.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.title.is_none() && self.description.is_none()
+    }
+}
+
+/// Пометка у восстановленного черновика: текст есть только локально.
+pub const UNSAVED_DRAFT: &str = "Черновик не сохранён";
 
 /// Открытая задача в панели.
 ///
@@ -52,8 +120,16 @@ pub struct OpenIssue {
     pub links: Option<Vec<Link>>,
     pub title_editing: bool,
     pub title_draft: String,
+    /// Что ушло на сервер: по нему видно, дописали ли текст, пока шёл запрос.
+    pub title_sent: String,
+    /// Сохранён ли заголовок: редактор закрывается только по подтверждению.
+    pub title_state: FieldState,
     pub description_editing: bool,
     pub description_draft: String,
+    /// Отправленная версия описания — по тому же правилу, что у заголовка.
+    pub description_sent: String,
+    /// Сохранено ли описание: то же правило, что у заголовка.
+    pub description_state: FieldState,
     pub comment_draft: String,
     /// Комментарий, который сейчас правят.
     pub editing_comment: Option<String>,
@@ -89,8 +165,12 @@ impl OpenIssue {
             links: None,
             title_editing: false,
             title_draft: String::new(),
+            title_sent: String::new(),
+            title_state: FieldState::Idle,
             description_editing: false,
             description_draft: String::new(),
+            description_sent: String::new(),
+            description_state: FieldState::Idle,
             comment_draft: String::new(),
             editing_comment: None,
             comment_edit_draft: String::new(),
@@ -170,6 +250,26 @@ impl SortKey {
     }
 }
 
+impl From<SavedSortKey> for SortKey {
+    fn from(saved: SavedSortKey) -> Self {
+        match saved {
+            SavedSortKey::Created => Self::Created,
+            SavedSortKey::Updated => Self::Updated,
+            SavedSortKey::Priority => Self::Priority,
+        }
+    }
+}
+
+impl From<SortKey> for SavedSortKey {
+    fn from(key: SortKey) -> Self {
+        match key {
+            SortKey::Created => Self::Created,
+            SortKey::Updated => Self::Updated,
+            SortKey::Priority => Self::Priority,
+        }
+    }
+}
+
 /// Как сортировать: критерий и направление.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSort {
@@ -195,6 +295,20 @@ impl BoardSort {
             self.key.title(),
             if self.descending { "↓" } else { "↑" }
         )
+    }
+
+    /// Порядок карточек из сохранённого состояния доски.
+    fn from_view(view: &SavedBoardView) -> Self {
+        Self {
+            key: view.sort.into(),
+            descending: view.descending,
+        }
+    }
+
+    /// Переносит порядок в состояние, которое уйдёт в файл настроек.
+    fn write_to(self, view: &mut SavedBoardView) {
+        view.sort = self.key.into();
+        view.descending = self.descending;
     }
 }
 
@@ -388,6 +502,9 @@ pub struct BoardModel {
     /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
     /// чтобы вернуть карточку на место при отказе.
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
+    /// Черновики закрытых задач: набранный текст не должен пропадать
+    /// от нажатия на «×» или от переключения задачи.
+    drafts: HashMap<IssueKey, Draft>,
     /// Диалог добавления связи.
     pub link_dialog: LinkDialog,
     /// Открытое окно просмотра вложения.
@@ -396,6 +513,11 @@ pub struct BoardModel {
     pub confirm_remove: Option<Attachment>,
     /// Как отсортированы задачи на доске.
     pub sort: BoardSort,
+    /// Свёрнутые колонки: вместо карточек — узкая полоса.
+    ///
+    /// Набор живёт в модели, а не в окне: он сохраняется в настройках и
+    /// относится к конкретной доске, поэтому при её смене берётся свой.
+    pub collapsed: std::collections::HashSet<String>,
     /// Что изменилось в моих задачах: новые сверху.
     pub notifications: Vec<Notification>,
     /// Открыт ли список уведомлений.
@@ -405,10 +527,15 @@ pub struct BoardModel {
     /// Пусто, пока запрос не пришёл; ошибка не мешает работать с уже
     /// сохранёнными организациями.
     pub organizations_error: Option<String>,
+    /// Что известно об обновлении приложения.
+    pub update: UpdateState,
 }
 
 impl BoardModel {
     pub fn new(config: Config) -> Self {
+        // Порядок карточек и свёрнутые колонки прошлого запуска: доска
+        // откроется в том виде, в каком её оставили.
+        let view = config.current_board_view();
         Self {
             config,
             myself: None,
@@ -429,13 +556,16 @@ impl BoardModel {
             notice: None,
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
+            drafts: HashMap::new(),
             link_dialog: LinkDialog::default(),
             preview: None,
             confirm_remove: None,
-            sort: BoardSort::default(),
+            sort: BoardSort::from_view(&view),
+            collapsed: view.collapsed.into_iter().collect(),
             notifications: Vec::new(),
             notifications_open: false,
             organizations_error: None,
+            update: UpdateState::Idle,
         }
     }
 
@@ -471,8 +601,12 @@ impl BoardModel {
     /// досок: список приходит параллельно и только уточняет название.
     pub fn startup(&mut self) -> Vec<Effect> {
         // Список организаций нужен и тогда, когда ни одна ещё не выбрана:
-        // из него появляется первая.
-        let mut effects = vec![Effect::Worker(Command::LoadOrganizations)];
+        // из него появляется первая. Проверку обновлений делаем сразу:
+        // она не зависит от входа и не задерживает доску.
+        let mut effects = vec![
+            Effect::Worker(Command::LoadOrganizations),
+            Effect::Worker(Command::CheckUpdate),
+        ];
 
         let Some(organization) = self.config.selected().cloned() else {
             return effects;
@@ -579,7 +713,8 @@ impl BoardModel {
                 issues,
                 has_more,
             } => {
-                let changed = self.board.as_ref().map(|known| known.id) != Some(board.id);
+                let board_id = board.id;
+                let changed = self.board.as_ref().map(|known| known.id) != Some(board_id);
                 self.board = Some(board);
                 if changed {
                     // Другая доска: поиск к ней не относится.
@@ -602,8 +737,18 @@ impl BoardModel {
                 // При переходе на другую доску открытая задача к ней не
                 // относится. При перезагрузке той же доски панель остаётся.
                 if changed {
+                    // Несохранённый текст переезда не переживает: он уходит
+                    // в черновики задачи.
+                    self.remember_drafts();
                     self.open = None;
                     self.selected = None;
+                    // У каждой доски свой порядок карточек и свой набор
+                    // свёрнутых колонок: берём их из настроек.
+                    if let Some(organization) = self.config.selected.clone() {
+                        let view = self.config.board_view(&organization, board_id);
+                        self.sort = BoardSort::from_view(&view);
+                        self.collapsed = view.collapsed.into_iter().collect();
+                    }
                 }
 
                 let mut effects = self.cover_effects();
@@ -769,6 +914,10 @@ impl BoardModel {
                 self.apply_issue(*issue, cached);
                 self.inline_image_effects()
             }
+            Event::ExternalIssue { issue, created } => {
+                self.upsert_board_issue(*issue, created);
+                Vec::new()
+            }
             Event::IssueExtras {
                 key,
                 comments,
@@ -790,6 +939,21 @@ impl BoardModel {
                     }
                 }
                 self.inline_image_effects()
+            }
+            Event::Saved { key, field, issue } => {
+                self.apply_issue(*issue, false);
+                self.save_confirmed(&key, field);
+                // В сохранённом тексте могли появиться новые картинки:
+                // раньше это делал обработчик `IssueOpened`.
+                self.inline_image_effects()
+            }
+            Event::SaveFailed {
+                key,
+                field,
+                message,
+            } => {
+                self.save_failed(&key, field, message);
+                Vec::new()
             }
             Event::Cover { .. } => Vec::new(),
             Event::IssueMoved { key } => {
@@ -853,6 +1017,39 @@ impl BoardModel {
                 };
                 Vec::new()
             }
+            Event::UpdateAvailable { version } => {
+                // Обновление не устанавливается само: пользователь решает,
+                // когда перезапускать приложение.
+                self.notice = Some(format!(
+                    "Доступно обновление {version}: меню «⋯» → «Обновить»"
+                ));
+                self.update = UpdateState::Available(version);
+                Vec::new()
+            }
+            Event::UpdateNotAvailable => {
+                // Ответ на явную проверку: иначе нажатие выглядело бы как
+                // «ничего не произошло».
+                if self.update == UpdateState::Checking {
+                    self.notice = Some("Обновлений нет".to_owned());
+                }
+                self.update = UpdateState::Idle;
+                Vec::new()
+            }
+            Event::UpdateUnavailable { reason } => {
+                // Запуск из исходников — обычное дело: молчим, но меню
+                // честно говорит, почему обновлений не будет.
+                self.update = UpdateState::Unavailable(reason);
+                Vec::new()
+            }
+            Event::UpdateDownloading { version } => {
+                self.update = UpdateState::Downloading(version);
+                Vec::new()
+            }
+            Event::UpdateFailed { message } => {
+                self.notice = Some(format!("Обновление не установлено: {message}"));
+                self.update = UpdateState::Failed(message);
+                Vec::new()
+            }
             Event::Failed(message) => {
                 self.status = Status::Failed(message);
                 // Проверка изменений закончилась неудачей: индикатор больше
@@ -876,6 +1073,38 @@ impl BoardModel {
 
         if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
             *card = issue;
+        }
+    }
+
+    /// Применяет задачу, изменившуюся вне интерфейса (MCP).
+    ///
+    /// Если карточки на доске ещё нет — например, задачу только что создали —
+    /// она добавляется сразу, не дожидаясь следующего опроса сервера. На
+    /// пустой доске новая задача показывается даже тогда, когда очередь ещё
+    /// не с чем сравнить.
+    fn upsert_board_issue(&mut self, issue: Issue, created: bool) {
+        let fits = self.issue_fits_board(&issue);
+        self.apply_issue(issue.clone(), false);
+
+        let searching = self.is_searching();
+        let board_empty = if searching {
+            self.board_issues.is_empty()
+        } else {
+            self.issues.is_empty()
+        };
+        if !fits && !(created && board_empty) {
+            return;
+        }
+
+        let cards = if searching {
+            &mut self.board_issues
+        } else {
+            &mut self.issues
+        };
+        if let Some(card) = cards.iter_mut().find(|card| card.key == issue.key) {
+            *card = issue;
+        } else {
+            cards.insert(0, issue);
         }
     }
 
@@ -1004,6 +1233,24 @@ impl BoardModel {
         self.searching
     }
 
+    /// Текст нижней строки окна.
+    ///
+    /// Ошибка важнее сообщения о прошлом действии: иначе провал сохранения
+    /// заслонялся бы, например, «Ссылка скопирована» и выглядел бы как успех.
+    pub fn status_line(&self) -> String {
+        match (&self.status, &self.notice) {
+            (Status::Failed(message), _) => format!("Ошибка: {message}"),
+            (_, Some(notice)) => notice.clone(),
+            (Status::Loading, _) => "Загрузка…".to_owned(),
+            (Status::Ready, _) if self.searching => format!(
+                "Найдено: {} по запросу «{}»",
+                self.issues.len(),
+                self.search_text.trim()
+            ),
+            (Status::Ready, _) => format!("Задач на доске: {}", self.issues.len()),
+        }
+    }
+
     /// Расставляет результаты поиска по важности совпадения.
     fn ranked_search(&self, issues: Vec<Issue>) -> Vec<Issue> {
         let needle = self.search_text.trim().to_lowercase();
@@ -1060,7 +1307,13 @@ impl BoardModel {
         self.board_issues.clear();
         self.page = 0;
         self.has_more = false;
+        // Порядок и свёрнутые колонки принадлежат доске прежней организации:
+        // их применит загрузка новой.
+        self.sort = BoardSort::default();
+        self.collapsed.clear();
         self.requested_images.clear();
+        // Ключи задач в другой организации могут совпадать, а тексты — нет.
+        self.drafts.clear();
         self.status = Status::Loading;
 
         vec![
@@ -1090,11 +1343,20 @@ impl BoardModel {
         self.selected = Some(key.clone());
         self.open = Some(OpenIssue::new(key.clone(), preview));
 
+        // Черновик, оставшийся от прошлого открытия, возвращаем в редактор
+        // со словами о том, что сервер его не видел.
+        self.restore_drafts(&key);
+
         vec![Effect::Worker(Command::LoadIssue { key }), Effect::Persist]
     }
 
     /// Закрывает панель задачи и забывает её в настройках.
+    ///
+    /// Несохранённый текст не выбрасывается: он уходит в черновики задачи
+    /// и вернётся в редактор при следующем открытии. Панель закрывают по «×»
+    /// часто, и терять из-за этого набранное нельзя.
     pub fn close_issue(&mut self) -> Vec<Effect> {
+        self.remember_drafts();
         self.open = None;
         self.selected = None;
 
@@ -1105,33 +1367,217 @@ impl BoardModel {
         }
     }
 
+    /// Складывает несохранённые тексты открытой задачи в черновики.
+    fn remember_drafts(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+
+        // Открытый и сразу закрытый редактор черновика не создаёт: текст
+        // должен отличаться от серверного.
+        let title = open.title_draft.trim();
+        let title = (!title.is_empty()
+            && open
+                .issue
+                .as_ref()
+                .is_none_or(|issue| title != issue.summary.trim()))
+        .then(|| title.to_owned());
+
+        let description = open.description_draft.trim();
+        let description = (!description.is_empty()
+            && open
+                .issue
+                .as_ref()
+                .is_none_or(|issue| description != issue.description.trim()))
+        .then(|| description.to_owned());
+
+        if title.is_none() && description.is_none() {
+            return;
+        }
+
+        let key = open.key.clone();
+        let draft = self.drafts.entry(key).or_default();
+        if title.is_some() {
+            draft.title = title;
+        }
+        if description.is_some() {
+            draft.description = description;
+        }
+    }
+
+    /// Возвращает черновик задачи в редактор.
+    fn restore_drafts(&mut self, key: &IssueKey) {
+        let Some(draft) = self.drafts.get(key).cloned() else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+
+        if let Some(title) = draft.title {
+            open.title_editing = true;
+            open.title_draft = title;
+            open.title_state = FieldState::Failed(UNSAVED_DRAFT.to_owned());
+        }
+        if let Some(description) = draft.description {
+            open.description_editing = true;
+            open.description_draft = description;
+            open.description_state = FieldState::Failed(UNSAVED_DRAFT.to_owned());
+        }
+    }
+
+    /// Убирает черновик поля: правка сделана или отменена.
+    fn drop_draft(&mut self, key: &IssueKey, field: SavedField) {
+        let Some(draft) = self.drafts.get_mut(key) else {
+            return;
+        };
+
+        match field {
+            SavedField::Title => draft.title = None,
+            SavedField::Description => draft.description = None,
+        }
+
+        let empty = draft.is_empty();
+        if empty {
+            self.drafts.remove(key);
+        }
+    }
+
+    /// Сервер подтвердил правку: только теперь редактор закрывается.
+    fn save_confirmed(&mut self, key: &IssueKey, field: SavedField) {
+        let mut typed_while_saving = false;
+
+        if let Some(open) = self.open.as_mut().filter(|open| &open.key == key) {
+            match field {
+                SavedField::Title => {
+                    // Пока запрос летел, текст могли дополнить: сервер видел
+                    // предыдущую версию, и закрывать редактор нельзя —
+                    // дописанное ещё не сохранено.
+                    typed_while_saving = open.title_draft != open.title_sent;
+                    open.title_state = FieldState::Idle;
+                    if !typed_while_saving {
+                        open.title_editing = false;
+                        open.title_draft.clear();
+                    }
+                }
+                SavedField::Description => {
+                    typed_while_saving = open.description_draft != open.description_sent;
+                    open.description_state = FieldState::Idle;
+                    if !typed_while_saving {
+                        open.description_editing = false;
+                        open.description_draft.clear();
+                    }
+                }
+            }
+        }
+
+        if typed_while_saving {
+            self.notice = Some("Сохранено; новый текст в поле ещё не отправлен".to_owned());
+        } else {
+            self.drop_draft(key, field);
+        }
+
+        // Успешная запись значит, что связь есть: прошлая ошибка больше не
+        // актуальна и не должна занимать нижнюю строку.
+        if matches!(self.status, Status::Failed(_)) {
+            self.status = Status::Ready;
+        }
+    }
+
+    /// Сохранить не удалось: текст остаётся в редакторе, ошибка — у поля.
+    ///
+    /// Если правку успели отменить, возвращать нечего: черновика уже нет,
+    /// и остаётся только строка состояния.
+    fn save_failed(&mut self, key: &IssueKey, field: SavedField, message: String) {
+        if let Some(open) = self.open.as_mut().filter(|open| &open.key == key) {
+            match field {
+                SavedField::Title if !open.title_draft.trim().is_empty() => {
+                    open.title_editing = true;
+                    open.title_state = FieldState::Failed(message.clone());
+                }
+                SavedField::Description if !open.description_draft.trim().is_empty() => {
+                    open.description_editing = true;
+                    open.description_state = FieldState::Failed(message.clone());
+                }
+                _ => {}
+            }
+        }
+
+        self.status = Status::Failed(message);
+    }
+
     /// Начинает правку заголовка.
+    ///
+    /// Если у задачи остался черновик (панель закрыли, не сохранив), правим
+    /// его, а не серверный текст: иначе черновик считался бы пропавшим.
     pub fn start_title_edit(&mut self) {
+        let Some(key) = self.open.as_ref().map(|open| open.key.clone()) else {
+            return;
+        };
+        let draft = self.drafts.get(&key).and_then(|draft| draft.title.clone());
+
         let Some(open) = self.open.as_mut() else {
             return;
         };
         let Some(issue) = &open.issue else {
             return;
         };
-        open.title_draft = issue.summary.clone();
+
+        match draft {
+            Some(text) => {
+                open.title_draft = text;
+                open.title_state = FieldState::Failed(UNSAVED_DRAFT.to_owned());
+            }
+            None => {
+                open.title_draft = issue.summary.clone();
+                open.title_state = FieldState::Idle;
+            }
+        }
         open.title_editing = true;
     }
 
     pub fn cancel_title_edit(&mut self) {
-        if let Some(open) = self.open.as_mut() {
-            open.title_editing = false;
-            open.title_draft.clear();
+        let Some(key) = self.open.as_ref().map(|open| open.key.clone()) else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+
+        // Пока запрос в пути, отменять нечего: текст уже улетел, а ответ
+        // придёт всё равно. Кнопка «Отмена» в это время недоступна.
+        if open.title_state.is_saving() {
+            return;
         }
+
+        open.title_editing = false;
+        open.title_draft.clear();
+        open.title_state = FieldState::Idle;
+        self.drop_draft(&key, SavedField::Title);
     }
 
     /// Отправляет новый заголовок на сохранение.
+    ///
+    /// Редактор не закрывается: он ждёт подтверждения сервера. При ошибке
+    /// текст остаётся на месте — иначе правка терялась бы молча.
     pub fn save_title(&mut self, summary: String) -> Vec<Effect> {
         let Some(open) = self.open.as_mut() else {
             return Vec::new();
         };
+
+        if open.title_state.is_saving() || summary.trim().is_empty() {
+            return Vec::new();
+        }
+
         let key = open.key.clone();
-        open.title_editing = false;
-        open.title_draft.clear();
+        open.title_draft = summary.clone();
+        open.title_sent = summary.clone();
+        open.title_editing = true;
+        open.title_state = FieldState::Saving;
+
+        // Место в нижней строке занимает состояние правки: прошлое
+        // сообщение к ней уже не относится.
+        self.notice = None;
 
         vec![Effect::Worker(Command::SetSummary { key, summary })]
     }
@@ -1383,7 +1829,10 @@ impl BoardModel {
     }
 
     /// Выбирает критерий сортировки; повторный выбор переключает направление.
-    pub fn set_sort(&mut self, key: SortKey) {
+    ///
+    /// Порядок сразу уходит в настройки: перезапуск должен открыть доску
+    /// отсортированной так же.
+    pub fn set_sort(&mut self, key: SortKey) -> Vec<Effect> {
         if self.sort.key == key {
             self.sort.descending = !self.sort.descending;
         } else {
@@ -1392,11 +1841,49 @@ impl BoardModel {
                 descending: false,
             };
         }
+        self.remember_board_view()
     }
 
     /// Переключает направление сортировки.
-    pub fn toggle_sort_direction(&mut self) {
+    pub fn toggle_sort_direction(&mut self) -> Vec<Effect> {
         self.sort.descending = !self.sort.descending;
+        self.remember_board_view()
+    }
+
+    /// Сворачивает или разворачивает колонку доски.
+    ///
+    /// Состояние относится к текущей доске и сохраняется сразу: свернуть
+    /// ненужные колонки достаточно один раз.
+    pub fn set_column_collapsed(&mut self, column_id: &str, collapsed: bool) -> Vec<Effect> {
+        let changed = if collapsed {
+            self.collapsed.insert(column_id.to_owned())
+        } else {
+            self.collapsed.remove(column_id)
+        };
+        if !changed {
+            return Vec::new();
+        }
+        self.remember_board_view()
+    }
+
+    /// Запоминает состояние отображения текущей доски в настройках.
+    ///
+    /// Без выбранной доски писать некуда: но вид меняют только тогда, когда
+    /// доска уже открыта, поэтому в интерфейсе этот случай не встречается.
+    fn remember_board_view(&mut self) -> Vec<Effect> {
+        let (Some(organization), Some(board)) = (self.config.selected.clone(), self.config.board)
+        else {
+            return Vec::new();
+        };
+
+        let mut view = self.config.board_view(&organization, board);
+        self.sort.write_to(&mut view);
+        view.collapsed = self.collapsed.iter().cloned().collect();
+        // Порядок колонок в файле не важен, но стабильный список проще читать.
+        view.collapsed.sort();
+        self.config.remember_board_view(view);
+
+        vec![Effect::Persist]
     }
 
     /// Задачи доски в порядке сортировки.
@@ -1436,6 +1923,35 @@ impl BoardModel {
     /// Сколько уведомлений ещё не прочитано.
     pub fn unread_notifications(&self) -> usize {
         self.notifications.iter().filter(|item| item.unread).count()
+    }
+
+    /// Спрашивает у GitHub, вышла ли новая версия.
+    ///
+    /// Повторное нажатие во время проверки или скачивания ничего не делает:
+    /// второй запрос ничего не уточнит, а сеть займёт зря.
+    pub fn check_updates(&mut self) -> Vec<Effect> {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading(_)
+        ) {
+            return Vec::new();
+        }
+
+        self.update = UpdateState::Checking;
+        vec![Effect::Worker(Command::CheckUpdate)]
+    }
+
+    /// Скачивает обновление и перезапускает приложение.
+    ///
+    /// Настройки сохраняются до перезапуска: установка закрывает процесс,
+    /// и всё, что не успело лечь на диск, пропало бы.
+    pub fn install_update(&mut self) -> Vec<Effect> {
+        let UpdateState::Available(version) = self.update.clone() else {
+            return Vec::new();
+        };
+
+        self.update = UpdateState::Downloading(version);
+        vec![Effect::Persist, Effect::Worker(Command::InstallUpdate)]
     }
 
     /// Просит проверить изменения в задачах, где я исполнитель или наблюдатель.
@@ -1652,36 +2168,71 @@ impl BoardModel {
     }
 
     pub fn start_description_edit(&mut self) {
+        let Some(key) = self.open.as_ref().map(|open| open.key.clone()) else {
+            return;
+        };
+        let draft = self
+            .drafts
+            .get(&key)
+            .and_then(|draft| draft.description.clone());
+
         let Some(open) = self.open.as_mut() else {
             return;
         };
         let Some(issue) = &open.issue else {
             return;
         };
-        open.description_draft = issue.description.clone();
+
+        match draft {
+            Some(text) => {
+                open.description_draft = text;
+                open.description_state = FieldState::Failed(UNSAVED_DRAFT.to_owned());
+            }
+            None => {
+                open.description_draft = issue.description.clone();
+                open.description_state = FieldState::Idle;
+            }
+        }
         open.description_editing = true;
     }
 
     pub fn cancel_description_edit(&mut self) {
-        if let Some(open) = self.open.as_mut() {
-            open.description_editing = false;
-            open.description_draft.clear();
+        let Some(key) = self.open.as_ref().map(|open| open.key.clone()) else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+
+        if open.description_state.is_saving() {
+            return;
         }
+
+        open.description_editing = false;
+        open.description_draft.clear();
+        open.description_state = FieldState::Idle;
+        self.drop_draft(&key, SavedField::Description);
     }
 
     /// Сохраняет описание открытой задачи.
+    ///
+    /// Как и заголовок, редактор закрывается только по ответу сервера:
+    /// при обрыве сети текст остаётся на месте.
     pub fn save_description(&mut self) -> Vec<Effect> {
-        let Some(open) = &self.open else {
-            return Vec::new();
-        };
-
-        let key = open.key.clone();
-
         let Some(open) = self.open.as_mut() else {
             return Vec::new();
         };
-        let description = std::mem::take(&mut open.description_draft);
-        open.description_editing = false;
+
+        if open.description_state.is_saving() {
+            return Vec::new();
+        }
+
+        let key = open.key.clone();
+        let description = open.description_draft.clone();
+        open.description_sent = description.clone();
+        open.description_editing = true;
+        open.description_state = FieldState::Saving;
+        self.notice = None;
 
         vec![Effect::Worker(Command::SetDescription { key, description })]
     }
@@ -1993,6 +2544,70 @@ mod tests {
     }
 
     #[test]
+    fn mcp_created_issue_appears_on_board_immediately() {
+        let mut model = model(Some(5));
+        model.on_event(Event::Board {
+            board: board(5, "Пять"),
+            issues: vec![issue("A-1")],
+            has_more: false,
+        });
+
+        let mut created = issue("A-2");
+        created.board_ids = vec![5];
+
+        model.on_event(Event::ExternalIssue {
+            issue: Box::new(created),
+            created: true,
+        });
+
+        assert!(
+            model.issues.iter().any(|card| card.key == key("A-2")),
+            "карточка созданной через MCP задачи видна сразу"
+        );
+    }
+
+    #[test]
+    fn mcp_created_issue_appears_on_an_empty_board() {
+        let mut model = model(Some(5));
+        model.on_event(Event::Board {
+            board: board(5, "Пять"),
+            issues: Vec::new(),
+            has_more: false,
+        });
+
+        let created = issue("A-2");
+        model.on_event(Event::ExternalIssue {
+            issue: Box::new(created),
+            created: true,
+        });
+
+        assert_eq!(model.issues.len(), 1);
+        assert_eq!(model.issues[0].key, key("A-2"));
+    }
+
+    #[test]
+    fn mcp_changed_issue_updates_its_card() {
+        let mut model = model(Some(5));
+        model.on_event(Event::Board {
+            board: board(5, "Пять"),
+            issues: vec![issue("A-1")],
+            has_more: false,
+        });
+
+        let mut changed = issue("A-1");
+        changed.summary = "Новый заголовок".to_owned();
+        changed.status = EntityRef::new("2", "inProgress", "В работе");
+
+        model.on_event(Event::ExternalIssue {
+            issue: Box::new(changed),
+            created: false,
+        });
+
+        assert_eq!(model.issues[0].summary, "Новый заголовок");
+        assert_eq!(model.issues[0].status.key, "inProgress");
+    }
+
+    #[test]
     fn directory_organizations_are_added_to_the_list() {
         let mut config = Config::default();
         config.add_organization(SavedOrganization::new("1", OrgKind::Yandex360, "Первая"));
@@ -2071,7 +2686,10 @@ mod tests {
         let mut model = BoardModel::new(Config::default());
         assert_eq!(
             model.startup(),
-            vec![Effect::Worker(Command::LoadOrganizations)]
+            vec![
+                Effect::Worker(Command::LoadOrganizations),
+                Effect::Worker(Command::CheckUpdate),
+            ]
         );
     }
 
@@ -2341,7 +2959,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_title_sends_command_and_closes_editor() {
+    fn saving_title_waits_for_confirmation() {
         let mut model = model(Some(5));
         model.on_event(Event::Board {
             board: board(5, "Пять"),
@@ -2364,8 +2982,212 @@ mod tests {
             [Effect::Worker(Command::SetSummary { .. })]
         ));
         let open = model.open.as_ref().expect("открыта");
+        assert!(
+            open.title_editing,
+            "редактор закрывается только по ответу сервера"
+        );
+        assert_eq!(open.title_draft, "Новый заголовок");
+        assert_eq!(open.title_state, FieldState::Saving);
+
+        // Второе нажатие, пока запрос в пути, второй запрос не отправляет.
+        assert!(model.save_title("Новый заголовок".to_owned()).is_empty());
+
+        let mut saved = issue("A-1");
+        saved.summary = "Новый заголовок".to_owned();
+        model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Title,
+            issue: Box::new(saved),
+        });
+
+        let open = model.open.as_ref().expect("открыта");
         assert!(!open.title_editing);
         assert!(open.title_draft.is_empty());
+        assert_eq!(open.title_state, FieldState::Idle);
+        assert_eq!(
+            model.issues[0].summary, "Новый заголовок",
+            "карточка на доске тоже обновилась"
+        );
+    }
+
+    #[test]
+    fn failed_title_save_keeps_the_text() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+
+        model.save_title("Новый заголовок".to_owned());
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Title,
+            message: "сетевая ошибка".to_owned(),
+        });
+
+        let open = model.open.as_ref().expect("открыта");
+        assert!(open.title_editing, "редактор не закрывается при ошибке");
+        assert_eq!(open.title_draft, "Новый заголовок", "текст не потерян");
+        assert_eq!(
+            open.title_state,
+            FieldState::Failed("сетевая ошибка".to_owned())
+        );
+        assert_eq!(model.status, Status::Failed("сетевая ошибка".to_owned()));
+        assert!(
+            model.status_line().starts_with("Ошибка:"),
+            "провал виден в нижней строке"
+        );
+    }
+
+    #[test]
+    fn typing_during_save_keeps_the_editor_open() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+        model.save_title("Новый заголовок".to_owned());
+
+        // Пока запрос в пути, текст дополнили: сервер этой версии не видел.
+        model.open.as_mut().expect("открыта").title_draft = "Новый заголовок, дописан".to_owned();
+
+        let mut saved = issue("A-1");
+        saved.summary = "Новый заголовок".to_owned();
+        model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Title,
+            issue: Box::new(saved),
+        });
+
+        let open = model.open.as_ref().expect("открыта");
+        assert!(open.title_editing, "дописанное нельзя выбрасывать");
+        assert_eq!(open.title_draft, "Новый заголовок, дописан");
+        assert_eq!(open.title_state, FieldState::Idle);
+        assert!(matches!(&model.notice, Some(text) if text.contains("не отправлен")));
+    }
+
+    #[test]
+    fn successful_retry_clears_the_error() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+        model.save_title("Новый заголовок".to_owned());
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Title,
+            message: "нет сети".to_owned(),
+        });
+
+        // Повторяем ту же правку: текст остался, запрос уходит снова.
+        let effects = model.save_title("Новый заголовок".to_owned());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::SetSummary { .. })]
+        ));
+
+        let mut saved = issue("A-1");
+        saved.summary = "Новый заголовок".to_owned();
+        model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Title,
+            issue: Box::new(saved),
+        });
+
+        assert_eq!(
+            model.status,
+            Status::Ready,
+            "прошлая ошибка не занимает нижнюю строку"
+        );
+        assert!(!model.status_line().starts_with("Ошибка:"));
+    }
+
+    #[test]
+    fn closing_panel_keeps_the_draft_and_restores_it() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+        model.save_title("Новый заголовок".to_owned());
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Title,
+            message: "нет сети".to_owned(),
+        });
+
+        model.close_issue();
+        assert!(model.open.is_none());
+
+        model.open_issue(key("A-1"));
+
+        let open = model.open.as_ref().expect("открыта");
+        assert!(open.title_editing, "черновик снова в редакторе");
+        assert_eq!(open.title_draft, "Новый заголовок");
+        assert_eq!(
+            open.title_state.error().map(str::to_owned),
+            Some(UNSAVED_DRAFT.to_owned())
+        );
+    }
+
+    #[test]
+    fn closed_editor_without_changes_makes_no_draft() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+        model.close_issue();
+        model.open_issue(key("A-1"));
+
+        {
+            let open = model.open.as_ref().expect("открыта");
+            assert!(!open.title_editing, "нечего восстанавливать");
+        }
+        assert!(model.drafts.is_empty());
+    }
+
+    #[test]
+    fn cancelling_drops_the_stored_draft() {
+        let mut model = opened_issue();
+        model.start_title_edit();
+        model.save_title("Новый заголовок".to_owned());
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Title,
+            message: "нет сети".to_owned(),
+        });
+
+        model.cancel_title_edit();
+        model.close_issue();
+        model.open_issue(key("A-1"));
+
+        let open = model.open.as_ref().expect("открыта");
+        assert!(!open.title_editing, "отменённый черновик не возвращается");
+        assert_eq!(open.title_draft, "");
+    }
+
+    #[test]
+    fn cancel_returns_to_the_server_text() {
+        let mut model = opened_issue();
+        model.start_description_edit();
+        model.save_description();
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Description,
+            message: "нет сети".to_owned(),
+        });
+
+        model.cancel_description_edit();
+        model.start_description_edit();
+
+        let open = model.open.as_ref().expect("открыта");
+        assert_eq!(open.description_draft, "Описание");
+        assert_eq!(open.description_state, FieldState::Idle);
+    }
+
+    #[test]
+    fn error_wins_over_a_previous_notice() {
+        let mut model = model(Some(5));
+        model.notice = Some("Ссылка скопирована".to_owned());
+        model.status = Status::Failed("сетевая ошибка".to_owned());
+
+        assert_eq!(model.status_line(), "Ошибка: сетевая ошибка");
+    }
+
+    #[test]
+    fn notice_is_shown_when_nothing_failed() {
+        let mut model = model(Some(5));
+        model.status = Status::Ready;
+        model.notice = Some("Задача создана".to_owned());
+
+        assert_eq!(model.status_line(), "Задача создана");
     }
 
     #[test]
@@ -2476,6 +3298,17 @@ mod tests {
             board,
             issues: vec![task],
             has_more: false,
+        });
+        model
+    }
+
+    /// Доска с открытой задачей: панель уже показывает её текст.
+    fn opened_issue() -> BoardModel {
+        let mut model = board_with_issue();
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
         });
         model
     }
@@ -2842,7 +3675,7 @@ mod write_tests {
     }
 
     #[test]
-    fn description_edit_uses_the_draft() {
+    fn description_save_waits_for_confirmation() {
         let mut model = ready();
         model.start_description_edit();
 
@@ -2858,12 +3691,89 @@ mod write_tests {
             [Effect::Worker(Command::SetDescription { description, .. })]
                 if description == "Новое описание"
         ));
+        let open = model.open.as_ref().expect("задача открыта");
+        assert!(open.description_editing, "редактор ждёт ответа сервера");
+        assert_eq!(open.description_state, FieldState::Saving);
+
+        let mut saved = issue("A-1");
+        saved.description = "Новое описание".to_owned();
+        model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Description,
+            issue: Box::new(saved),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert!(!open.description_editing);
+        assert!(open.description_draft.is_empty());
+        assert_eq!(open.description_state, FieldState::Idle);
+    }
+
+    #[test]
+    fn saved_description_asks_for_its_new_images() {
+        let mut model = ready();
+        // Список вложений уже загружен: без него адрес картинки неизвестен.
+        model.open.as_mut().expect("задача открыта").attachments = Some(vec![Attachment {
+            id: "11".to_owned(),
+            name: "схема.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size: 1024,
+            content_url: "https://api.tracker.yandex.net/v3/issues/A-1/attachments/11".to_owned(),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+        }]);
+
+        let text = "![схема](/ajax/v2/attachments/11?inline=true)";
+        model.start_description_edit();
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .description_draft = text.to_owned();
+        model.save_description();
+
+        let mut saved = issue("A-1");
+        saved.description = text.to_owned();
+        let effects = model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Description,
+            issue: Box::new(saved),
+        });
+
         assert!(
-            !model
-                .open
-                .as_ref()
-                .expect("задача открыта")
-                .description_editing
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::LoadImage { url, .. })
+                    if url.ends_with("/attachments/11")
+            )),
+            "картинку из сохранённого описания нужно загрузить"
+        );
+    }
+
+    #[test]
+    fn failed_description_save_keeps_the_text() {
+        let mut model = ready();
+        model.start_description_edit();
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .description_draft = "Новое описание".to_owned();
+
+        model.save_description();
+        model.on_event(Event::SaveFailed {
+            key: key("A-1"),
+            field: SavedField::Description,
+            message: "сетевая ошибка".to_owned(),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert!(open.description_editing, "редактор остаётся открытым");
+        assert_eq!(open.description_draft, "Новое описание");
+        assert_eq!(
+            open.description_state,
+            FieldState::Failed("сетевая ошибка".to_owned())
         );
     }
 
@@ -4335,5 +5245,335 @@ mod sort_tests {
         });
 
         assert!(model.active_users().contains("42"));
+    }
+}
+
+/// Состояние отображения доски: порядок карточек и свёрнутые колонки
+/// переживают перезапуск, потому что хранятся в настройках.
+#[cfg(test)]
+mod board_view_tests {
+    use super::*;
+
+    fn config_with_views(views: Vec<SavedBoardView>) -> Config {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        for view in views {
+            config.remember_board_view(view);
+        }
+        config
+    }
+
+    fn saved(
+        board: u64,
+        sort: SavedSortKey,
+        descending: bool,
+        collapsed: &[&str],
+    ) -> SavedBoardView {
+        SavedBoardView {
+            organization: "7730273".to_owned(),
+            board,
+            sort,
+            descending,
+            collapsed: collapsed.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    fn plain_board(id: u64, name: &str) -> Board {
+        Board {
+            id,
+            name: name.to_owned(),
+            columns: Vec::new(),
+            use_ranking: false,
+        }
+    }
+
+    #[test]
+    fn board_opens_in_saved_order_with_collapsed_columns() {
+        let model = BoardModel::new(config_with_views(vec![saved(
+            5,
+            SavedSortKey::Updated,
+            true,
+            &["2", "4"],
+        )]));
+
+        assert_eq!(
+            model.sort,
+            BoardSort {
+                key: SortKey::Updated,
+                descending: true,
+            }
+        );
+        assert_eq!(model.collapsed.len(), 2);
+        assert!(model.collapsed.contains("2"));
+        assert!(model.collapsed.contains("4"));
+    }
+
+    #[test]
+    fn without_saved_view_board_opens_in_default_order() {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        let model = BoardModel::new(config);
+
+        assert_eq!(model.sort, BoardSort::default());
+        assert!(model.collapsed.is_empty());
+    }
+
+    #[test]
+    fn changing_sort_is_saved_for_the_board() {
+        let mut model = BoardModel::new(config_with_views(Vec::new()));
+
+        let effects = model.set_sort(SortKey::Priority);
+        assert!(effects.contains(&Effect::Persist), "изменение сохраняется");
+        let view = model.config().board_view("7730273", 5);
+        assert_eq!(view.sort, SavedSortKey::Priority);
+        assert!(!view.descending);
+
+        let effects = model.toggle_sort_direction();
+        assert!(effects.contains(&Effect::Persist));
+        assert!(model.config().board_view("7730273", 5).descending);
+        assert_eq!(model.sort.key, SortKey::Priority, "критерий не сбился");
+    }
+
+    #[test]
+    fn collapsing_a_column_is_saved_and_not_duplicated() {
+        let mut model = BoardModel::new(config_with_views(Vec::new()));
+
+        assert!(model
+            .set_column_collapsed("3", true)
+            .contains(&Effect::Persist));
+        assert_eq!(model.config().board_view("7730273", 5).collapsed, ["3"]);
+        assert!(model.collapsed.contains("3"));
+
+        assert!(
+            model.set_column_collapsed("3", true).is_empty(),
+            "повторный клик ничего не меняет и не пишет файл"
+        );
+        assert_eq!(model.config().board_view("7730273", 5).collapsed, ["3"]);
+
+        assert!(
+            model
+                .set_column_collapsed("3", false)
+                .contains(&Effect::Persist),
+            "разворачивание тоже сохраняется"
+        );
+        assert!(model.collapsed.is_empty());
+        assert!(model.config().board_view("7730273", 5).collapsed.is_empty());
+    }
+
+    #[test]
+    fn sorting_keeps_collapsed_columns_of_the_same_board() {
+        let mut model = BoardModel::new(config_with_views(Vec::new()));
+        model.set_column_collapsed("2", true);
+
+        model.set_sort(SortKey::Updated);
+
+        let view = model.config().board_view("7730273", 5);
+        assert_eq!(view.sort, SavedSortKey::Updated);
+        assert_eq!(view.collapsed, ["2"], "сортировка не затирает колонки");
+    }
+
+    #[test]
+    fn switching_board_restores_its_own_view() {
+        let mut model = BoardModel::new(config_with_views(vec![
+            saved(5, SavedSortKey::Updated, false, &["1"]),
+            saved(7, SavedSortKey::Priority, true, &["2"]),
+        ]));
+
+        model.on_event(Event::Board {
+            board: plain_board(5, "Пять"),
+            issues: Vec::new(),
+            has_more: false,
+        });
+
+        let effects = model.switch_board(7, "Семь".to_owned());
+        assert!(effects.contains(&Effect::Persist));
+        model.on_event(Event::Board {
+            board: plain_board(7, "Семь"),
+            issues: Vec::new(),
+            has_more: false,
+        });
+        assert_eq!(
+            model.sort,
+            BoardSort {
+                key: SortKey::Priority,
+                descending: true,
+            }
+        );
+        assert!(model.collapsed.contains("2"));
+        assert!(!model.collapsed.contains("1"));
+
+        model.switch_board(5, "Пять".to_owned());
+        model.on_event(Event::Board {
+            board: plain_board(5, "Пять"),
+            issues: Vec::new(),
+            has_more: false,
+        });
+        assert_eq!(
+            model.sort,
+            BoardSort {
+                key: SortKey::Updated,
+                descending: false,
+            }
+        );
+        assert!(model.collapsed.contains("1"));
+        assert!(!model.collapsed.contains("2"));
+    }
+
+    #[test]
+    fn switching_organization_forgets_board_view() {
+        let mut model = BoardModel::new(config_with_views(vec![saved(
+            5,
+            SavedSortKey::Priority,
+            true,
+            &["2"],
+        )]));
+
+        let effects =
+            model.switch_organization(SavedOrganization::new("bpf1", OrgKind::Cloud, "Облако"));
+
+        assert!(effects.contains(&Effect::Persist));
+        assert_eq!(model.sort, BoardSort::default());
+        assert!(model.collapsed.is_empty());
+        assert_eq!(
+            model.config().board_view("7730273", 5).collapsed,
+            ["2"],
+            "состояние прежней организации не стёрто"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn model() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        BoardModel::new(config)
+    }
+
+    #[test]
+    fn startup_checks_for_updates() {
+        let mut model = model();
+        let effects = model.startup();
+
+        assert!(
+            effects.contains(&Effect::Worker(Command::CheckUpdate)),
+            "версию проверяем сразу после запуска"
+        );
+    }
+
+    #[test]
+    fn check_sends_one_request_at_a_time() {
+        let mut model = model();
+
+        let effects = model.check_updates();
+        assert_eq!(effects, [Effect::Worker(Command::CheckUpdate)]);
+        assert_eq!(model.update, UpdateState::Checking);
+
+        assert!(
+            model.check_updates().is_empty(),
+            "повторное нажатие во время проверки второй запрос не шлёт"
+        );
+    }
+
+    #[test]
+    fn available_update_is_visible_without_opening_about() {
+        let mut model = model();
+        model.check_updates();
+
+        model.on_event(Event::UpdateAvailable {
+            version: "0.2.0".to_owned(),
+        });
+
+        assert_eq!(model.update, UpdateState::Available("0.2.0".to_owned()));
+        assert!(
+            model
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("0.2.0")),
+            "пользователь должен узнать о версии из строки состояния"
+        );
+    }
+
+    #[test]
+    fn install_saves_settings_before_restart() {
+        let mut model = model();
+        model.on_event(Event::UpdateAvailable {
+            version: "0.2.0".to_owned(),
+        });
+
+        let effects = model.install_update();
+
+        assert_eq!(
+            effects,
+            [Effect::Persist, Effect::Worker(Command::InstallUpdate)],
+            "установка перезапускает приложение, сохранить надо до неё"
+        );
+        assert_eq!(model.update, UpdateState::Downloading("0.2.0".to_owned()));
+    }
+
+    #[test]
+    fn install_without_a_known_version_does_nothing() {
+        let mut model = model();
+
+        assert!(model.install_update().is_empty());
+        assert_eq!(model.update, UpdateState::Idle);
+    }
+
+    #[test]
+    fn explicit_check_without_updates_says_so() {
+        let mut model = model();
+        model.check_updates();
+
+        model.on_event(Event::UpdateNotAvailable);
+
+        assert_eq!(model.update, UpdateState::Idle);
+        assert_eq!(model.notice.as_deref(), Some("Обновлений нет"));
+    }
+
+    #[test]
+    fn automatic_check_without_updates_stays_silent() {
+        let mut model = model();
+
+        model.on_event(Event::UpdateNotAvailable);
+
+        assert!(model.notice.is_none(), "фоновую проверку не анонсируем");
+    }
+
+    #[test]
+    fn failed_install_keeps_the_reason() {
+        let mut model = model();
+        model.on_event(Event::UpdateAvailable {
+            version: "0.2.0".to_owned(),
+        });
+        model.install_update();
+
+        model.on_event(Event::UpdateFailed {
+            message: "нет сети".to_owned(),
+        });
+
+        assert_eq!(model.update, UpdateState::Failed("нет сети".to_owned()));
+        assert!(model
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("нет сети")));
+    }
+
+    #[test]
+    fn copy_without_installer_is_not_an_error() {
+        let mut model = model();
+
+        model.on_event(Event::UpdateUnavailable {
+            reason: "запущено не из установленной копии".to_owned(),
+        });
+
+        assert_eq!(
+            model.update,
+            UpdateState::Unavailable("запущено не из установленной копии".to_owned())
+        );
+        assert!(model.notice.is_none(), "из исходников это обычное дело");
     }
 }

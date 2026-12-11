@@ -103,3 +103,37 @@ fasttracker write-test --org <идентификатор> --queue ARCHGAN [--key
 токен в вывод и коммитить нельзя.
 
 Рабочую доску менять нельзя — см. [api-notes.md](api-notes.md).
+
+## Установщик и обновления
+
+Установщик собирает [Velopack](https://docs.velopack.io/): он же отвечает за
+обновления и удаление. Нужен .NET SDK (только на машине сборки, в готовом
+продукте его нет) и инструмент `vpk`:
+
+```powershell
+dotnet tool install -g vpk
+.\packaging\pack.ps1 -Version 0.2.0
+```
+
+Скрипт собирает `target\release\fasttracker.exe` и кладёт в `build\releases`:
+
+| Файл | Что это |
+|---|---|
+| `FastTracker-win.msi` | установщик со страницей лицензии (`--instLicense`), ставит в профиль пользователя |
+| `FastTracker-win-Setup.exe` | тот же установщик в режиме «в один клик», без страниц |
+| `FastTracker-<версия>-full.nupkg` | полный пакет обновления |
+| `FastTracker-<версия>-delta.nupkg` | разница с прошлой версией (если прошлый релиз скачан) |
+| `releases.win.json` | лента релизов: по ней приложение узнаёт о новой версии |
+
+Версия должна совпадать с `[workspace.package].version` в `Cargo.toml`:
+приложение показывает её в «О программе», а Velopack по ней решает, что
+обновление новее.
+
+Релиз публикуется workflow `.github/workflows/release.yml` по тегу `v*`:
+он скачивает прошлый релиз (для разностного пакета), собирает MSI и
+выкладывает ассеты в GitHub Releases через `vpk upload github`.
+
+Приложение проверяет ленту при запуске и по пункту «Проверить обновления»
+в меню «⋯»; установка перезапускает его, после чего Velopack заменяет файлы.
+Подробности — в [docs/legal/PRIVACY.md](legal/PRIVACY.md).
+

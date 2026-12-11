@@ -3,7 +3,7 @@
 //! Здесь только egui: раскладка, виджеты, текстуры. Правила поведения живут
 //! в [`BoardModel`] и проверяются тестами без окна.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
@@ -20,7 +20,7 @@ use crate::issue_panel::{self, PanelAction};
 use crate::journal_window::{self, JournalAction, JournalUi};
 use crate::login::{ClientId, LoginFlow, LoginTab};
 use crate::mcp::UiMcp;
-use crate::model::{BoardModel, Effect, Status};
+use crate::model::{BoardModel, Effect, Status, UpdateState};
 use crate::theme::*;
 use crate::widgets::{
     avatar, brand, field, field_label, footnote, icon_button, mcp_button, menu_button, notice,
@@ -35,8 +35,6 @@ pub struct FastTrackerApp {
     /// Текстуры обложек: принадлежат отрисовке, поэтому живут здесь, а не в
     /// модели.
     images: HashMap<String, egui::TextureHandle>,
-    /// Свёрнутые колонки: набор живёт до перезапуска, как и ширина панели.
-    collapsed: HashSet<String>,
     /// Высота самой длинной колонки: по ней выравниваются остальные.
     board_height: f32,
     /// Номер открытия панели задачи: с ним сбрасывается её ширина.
@@ -117,13 +115,15 @@ impl FastTrackerApp {
             .board_scroll
             .map(|[x, y]| egui::Vec2::new(x, y))
             .filter(|offset| offset.is_finite());
+        // Геометрию прошлого запуска помним с первого кадра: если приложение
+        // закроют раньше, чем окно нарисуется, сохранять всё равно будет что.
+        let window_geometry = config.window.filter(|window| window.is_usable());
 
         let mut app = Self {
             model: BoardModel::new(config),
             config_path,
             worker: None,
             images: HashMap::new(),
-            collapsed: HashSet::new(),
             board_height: 0.0,
             panel_generation: 0,
             panel_was_open: false,
@@ -150,7 +150,7 @@ impl FastTrackerApp {
             tracker_token: None,
             journal: JournalUi::default(),
             about_open: false,
-            window_geometry: None,
+            window_geometry,
             board_scroll: egui::Vec2::ZERO,
             board_scroll_restore,
             restore_issue,
@@ -219,10 +219,23 @@ impl FastTrackerApp {
     }
 
     /// Запоминает положение и размер окна: применяется при следующем запуске.
+    ///
+    /// Развёрнутость сохраняется сразу, а не только при выходе: именно из-за
+    /// неё окно и открывалось обычным. Обычные размеры при этом не затираются
+    /// размерами экрана — иначе после разворота обратно окно осталось бы во
+    /// весь экран.
     fn remember_geometry(&mut self, ctx: &egui::Context) {
         let info = ctx.input(|input| input.viewport().clone());
-        if let Some(geometry) = geometry_of(&info) {
-            self.window_geometry = Some(geometry);
+        let Some(geometry) = remembered_geometry(&info, self.window_geometry) else {
+            return;
+        };
+
+        let was_maximized = self.window_geometry.is_some_and(|window| window.maximized);
+        self.window_geometry = Some(geometry);
+
+        if geometry.maximized != was_maximized {
+            self.model.config_mut().window = Some(geometry);
+            self.persist();
         }
     }
 
@@ -270,6 +283,10 @@ impl FastTrackerApp {
             }
         }
 
+        if events.is_empty() {
+            return;
+        }
+
         for event in events {
             // Картинки — забота отрисовки: модель о текстурах не знает.
             if let Event::Cover { key, image } = event {
@@ -282,6 +299,11 @@ impl FastTrackerApp {
             let effects = self.model.on_event(event);
             self.apply(effects);
         }
+
+        // Ответ пришёл не по вводу: без этой просьбы окно показало бы его
+        // только при следующем движении мыши (или через минуту), и ожидание
+        // сохранения выглядело бы зависшим.
+        ctx.request_repaint();
     }
 
     /// Передаёт MCP-серверу то, что он берёт из окна: доску и учётные данные.
@@ -388,9 +410,13 @@ impl FastTrackerApp {
                         key: event.key.clone(),
                     });
                 }
-                if let Some(board) = &self.model.board {
-                    worker.send(Command::ReconcileBoard { board_id: board.id });
-                }
+                // Карточку обновляем по самой задаче, а не полной перезагрузкой
+                // доски: перезагрузка приходит раньше индекса Трекера и может
+                // стереть только что созданную задачу.
+                worker.send(Command::RefreshIssue {
+                    key: event.key.clone(),
+                    created: event.action == "создана",
+                });
             }
         }
         ctx.request_repaint();
@@ -538,6 +564,46 @@ impl FastTrackerApp {
                                     ui.close();
                                 }
                                 ui.separator();
+
+                                // Обновления: пункт меняется по состоянию.
+                                match self.model.update.clone() {
+                                    UpdateState::Available(version) => {
+                                        if ui
+                                            .button(format!("Обновить до {version}"))
+                                            .on_hover_text(
+                                                "Скачать и установить: приложение перезапустится",
+                                            )
+                                            .clicked()
+                                        {
+                                            let effects = self.model.install_update();
+                                            self.apply(effects);
+                                            ui.close();
+                                        }
+                                    }
+                                    UpdateState::Downloading(version) => {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new(format!("Загрузка {version}…")),
+                                        );
+                                    }
+                                    UpdateState::Unavailable(reason) => {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Обновления недоступны"),
+                                        )
+                                        .on_disabled_hover_text(reason);
+                                    }
+                                    _ => {
+                                        if ui.button("Проверить обновления").clicked()
+                                        {
+                                            let effects = self.model.check_updates();
+                                            self.apply(effects);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+
+                                ui.separator();
                                 if ui.button("Открыть папку настроек").clicked()
                                 {
                                     open_settings_folder();
@@ -625,7 +691,8 @@ impl FastTrackerApp {
                                         )
                                         .clicked()
                                     {
-                                        self.model.set_sort(key);
+                                        let effects = self.model.set_sort(key);
+                                        self.apply(effects);
                                         ui.close();
                                     }
                                 }
@@ -640,7 +707,8 @@ impl FastTrackerApp {
                                     .button(RichText::new(direction).font(regular(12.0)))
                                     .clicked()
                                 {
-                                    self.model.toggle_sort_direction();
+                                    let effects = self.model.toggle_sort_direction();
+                                    self.apply(effects);
                                     ui.close();
                                 }
                             },
@@ -998,7 +1066,7 @@ impl FastTrackerApp {
             &organization,
             self.model.selected.as_ref(),
             self.model.myself.as_ref(),
-            &mut self.collapsed,
+            &self.model.collapsed,
             &mut self.board_height,
             restore,
         );
@@ -1015,6 +1083,10 @@ impl FastTrackerApp {
             }
             Some(BoardAction::Deselect) => {
                 let effects = self.model.close_issue();
+                self.apply(effects);
+            }
+            Some(BoardAction::ToggleColumn { id, collapsed }) => {
+                let effects = self.model.set_column_collapsed(&id, collapsed);
                 self.apply(effects);
             }
             Some(BoardAction::CardMenu { key, action }) => self.card_menu(ui.ctx(), key, action),
@@ -1052,22 +1124,9 @@ impl FastTrackerApp {
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 6)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Сообщение о результате действия важнее счётчика.
-                    let text = match (&self.model.notice, &self.model.status) {
-                        (Some(notice), _) => notice.clone(),
-                        (None, Status::Loading) => "Загрузка…".to_owned(),
-                        (None, Status::Ready) if self.model.is_searching() => {
-                            format!(
-                                "Найдено: {} по запросу «{}»",
-                                self.model.issues.len(),
-                                self.model.search_text.trim()
-                            )
-                        }
-                        (None, Status::Ready) => {
-                            format!("Задач на доске: {}", self.model.issues.len())
-                        }
-                        (None, Status::Failed(message)) => format!("Ошибка: {message}"),
-                    };
+                    // Текст строки собирает модель: в ней же проверяется,
+                    // что ошибка важнее сообщения о прошлом действии.
+                    let text = self.model.status_line();
                     ui.label(RichText::new(text).font(regular(11.5)).color(MUTED));
 
                     if self.model.has_more
@@ -1241,6 +1300,17 @@ impl FastTrackerApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Просьба закрыться от установщика.
+    ///
+    /// Перед заменой файлов и удалением экземпляр должен выйти: иначе папка
+    /// установки занята, и установщик не сможет её обновить или снести.
+    fn pump_quit_request(&mut self, ctx: &egui::Context) {
+        if crate::single::take_quit_request() {
+            ft_log::info("app", "закрытие по просьбе установщика");
+            self.quit(ctx);
+        }
     }
 
     /// Ищет после короткой паузы в наборе: на каждую букву запрос не шлём.
@@ -2545,16 +2615,20 @@ fn close_action(closing: bool, quitting: bool, has_tray: bool) -> CloseAction {
     }
 }
 
-/// Геометрия окна по сведениям о видовом экране.
+/// Обычная геометрия окна по сведениям о видовом экране.
 ///
-/// `None` — окно свёрнуто, развёрнуто или размеры ещё не известны: такую
-/// геометрию сохранять нельзя, иначе следующий запуск откроет окно не таким,
-/// каким его оставили (развёрнутое — но не развёрнутым).
+/// `None` — окно свёрнуто, развёрнуто или размеры ещё не известны: такой
+/// прямоугольник нельзя считать обычным местом окна.
 fn geometry_of(info: &egui::ViewportInfo) -> Option<WindowGeometry> {
     if info.maximized == Some(true) || info.minimized == Some(true) {
         return None;
     }
 
+    rect_of(info)
+}
+
+/// Место и размер окна из сведений о видовом экране, без учёта состояния.
+fn rect_of(info: &egui::ViewportInfo) -> Option<WindowGeometry> {
     let (outer, inner) = (info.outer_rect?, info.inner_rect?);
     if outer.width() < 200.0 || outer.height() < 200.0 {
         return None;
@@ -2565,7 +2639,39 @@ fn geometry_of(info: &egui::ViewportInfo) -> Option<WindowGeometry> {
         y: outer.min.y,
         width: inner.width(),
         height: inner.height(),
+        maximized: false,
     })
+}
+
+/// Что запомнить о геометрии окна: `None` — оставить прежнее.
+///
+/// Развёрнутое окно отдаёт размеры экрана, а не своё обычное место: записать
+/// их как обычные значило бы открыть следующий запуск большим окном без
+/// разворота. Поэтому при развороте меняется только признак, а место и размер
+/// остаются от последнего обычного состояния.
+fn remembered_geometry(
+    info: &egui::ViewportInfo,
+    previous: Option<WindowGeometry>,
+) -> Option<WindowGeometry> {
+    if info.minimized == Some(true) {
+        return None;
+    }
+
+    match info.maximized {
+        Some(true) => {
+            let base = previous
+                .filter(|window| window.is_usable())
+                .or_else(|| rect_of(info))?;
+            Some(WindowGeometry {
+                maximized: true,
+                ..base
+            })
+        }
+        // Пока состояние окна неизвестно, обычную геометрию не пишем: иначе
+        // сохранённый признак разворота мог бы стереться в первом кадре.
+        None => None,
+        Some(false) => geometry_of(info),
+    }
 }
 
 /// Открывает каталог в проводнике.
@@ -2632,6 +2738,7 @@ impl eframe::App for FastTrackerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_tray(ctx);
         self.pump_show_request(ctx);
+        self.pump_quit_request(ctx);
         self.keep_in_tray(ctx);
 
         if self.worker.is_none() {
@@ -2711,7 +2818,10 @@ fn to_color_image(image: &DecodedImage) -> egui::ColorImage {
 mod tests {
     use eframe::egui;
 
-    use super::{close_action, geometry_of, take_shortcuts, CloseAction, Shortcuts};
+    use super::{
+        close_action, geometry_of, remembered_geometry, take_shortcuts, CloseAction, Shortcuts,
+    };
+    use crate::config::WindowGeometry;
 
     #[test]
     fn closing_hides_to_tray_unless_quitting() {
@@ -2819,7 +2929,105 @@ mod tests {
                 y: 64.0,
                 width: 1280.0,
                 height: 800.0,
+                maximized: false,
             })
+        );
+    }
+
+    /// Окно было обычным: запоминается место, размер и что разворота нет.
+    fn normal_window() -> WindowGeometry {
+        WindowGeometry {
+            x: 120.0,
+            y: 64.0,
+            width: 1280.0,
+            height: 800.0,
+            maximized: false,
+        }
+    }
+
+    /// Сведения о развёрнутом окне: система отдаёт в них размеры экрана.
+    fn maximized_info() -> egui::ViewportInfo {
+        egui::ViewportInfo {
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1080.0),
+            )),
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(8.0, 31.0),
+                egui::vec2(1904.0, 1041.0),
+            )),
+            maximized: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maximized_window_keeps_its_normal_place_and_size() {
+        let geometry = remembered_geometry(&maximized_info(), Some(normal_window()))
+            .expect("развёрнутое окно тоже запоминаем");
+
+        assert!(geometry.maximized, "признак разворота сохраняется");
+        assert_eq!(
+            (geometry.x, geometry.y, geometry.width, geometry.height),
+            (120.0, 64.0, 1280.0, 800.0),
+            "размеры экрана не подменяют обычные: иначе разворот обратно оставил бы окно во весь экран"
+        );
+    }
+
+    #[test]
+    fn maximized_window_without_normal_geometry_uses_its_own_rect() {
+        let geometry = remembered_geometry(&maximized_info(), None)
+            .expect("развёрнутое окно без прошлого вида всё равно запоминается");
+
+        assert!(geometry.maximized);
+        assert_eq!((geometry.width, geometry.height), (1904.0, 1041.0));
+    }
+
+    #[test]
+    fn unmaximized_window_clears_the_flag() {
+        let previous = WindowGeometry {
+            maximized: true,
+            ..normal_window()
+        };
+        let info = egui::ViewportInfo {
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(40.0, 30.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(48.0, 61.0),
+                egui::vec2(984.0, 660.0),
+            )),
+            maximized: Some(false),
+            ..Default::default()
+        };
+
+        let geometry = remembered_geometry(&info, Some(previous)).expect("обычное окно");
+        assert!(!geometry.maximized);
+        assert_eq!((geometry.x, geometry.y), (40.0, 30.0));
+        assert_eq!((geometry.width, geometry.height), (984.0, 660.0));
+    }
+
+    #[test]
+    fn unknown_or_minimized_state_keeps_previous_geometry() {
+        let unknown = egui::ViewportInfo {
+            maximized: None,
+            ..maximized_info()
+        };
+        assert_eq!(
+            remembered_geometry(&unknown, Some(normal_window())),
+            None,
+            "пока состояние неизвестно, сохранённое не трогаем"
+        );
+
+        let minimized = egui::ViewportInfo {
+            minimized: Some(true),
+            ..maximized_info()
+        };
+        assert_eq!(
+            remembered_geometry(&minimized, Some(normal_window())),
+            None,
+            "свёрнутое окно не запоминаем"
         );
     }
 

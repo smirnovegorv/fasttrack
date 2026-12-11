@@ -194,6 +194,12 @@ pub enum Command {
     LoadIssue {
         key: IssueKey,
     },
+    /// Перечитать задачу после правки из MCP и обновить её карточку.
+    RefreshIssue {
+        key: IssueKey,
+        /// Задача только что создана: даже пустая доска должна её показать.
+        created: bool,
+    },
     /// Заранее подтянуть тексты задач, чтобы первый клик был мгновенным.
     Prefetch {
         keys: Vec<IssueKey>,
@@ -284,10 +290,25 @@ pub enum Command {
         key: String,
         url: String,
     },
+    /// Проверить, вышла ли новая версия приложения.
+    CheckUpdate,
+    /// Скачать обновление и установить его: приложение перезапустится.
+    InstallUpdate,
     /// Остановить фоновые потоки при закрытии окна.
     ///
     /// Команда служебная: модель её не отправляет.
     Shutdown,
+}
+
+/// Поле задачи, которое сохраняется отдельно от остальных.
+///
+/// Нужно, чтобы модель знала, какой редактор закрывать по ответу сервера:
+/// общий `Event::Failed` не говорил, чей это провал, и панель не могла
+/// показать ошибку у поля.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedField {
+    Title,
+    Description,
 }
 
 #[derive(Debug)]
@@ -370,6 +391,12 @@ pub enum Event {
         issue: Box<Issue>,
         cached: bool,
     },
+    /// Задача изменилась вне интерфейса (MCP): карточку нужно обновить.
+    ExternalIssue {
+        issue: Box<Issue>,
+        /// Задача только что создана, а не изменена.
+        created: bool,
+    },
     /// Подъехали комментарии и вложения.
     IssueExtras {
         key: IssueKey,
@@ -395,6 +422,18 @@ pub enum Event {
         priorities: Vec<ft_core::EntityRef>,
         issue_types: Vec<ft_core::EntityRef>,
     },
+    /// Поле сохранено сервером: только по этому событию редактор закрывается.
+    Saved {
+        key: IssueKey,
+        field: SavedField,
+        issue: Box<Issue>,
+    },
+    /// Поле сохранить не удалось: набранный текст остаётся в редакторе.
+    SaveFailed {
+        key: IssueKey,
+        field: SavedField,
+        message: String,
+    },
     /// Переход не удался: карточку нужно вернуть на место.
     MoveFailed {
         key: IssueKey,
@@ -403,6 +442,24 @@ pub enum Event {
     Cover {
         key: String,
         image: Arc<DecodedImage>,
+    },
+    /// Вышла новая версия.
+    UpdateAvailable {
+        version: String,
+    },
+    /// Новых версий нет.
+    UpdateNotAvailable,
+    /// Обновления недоступны: копия запущена не из установленного места.
+    UpdateUnavailable {
+        reason: String,
+    },
+    /// Обновление скачивается.
+    UpdateDownloading {
+        version: String,
+    },
+    /// Проверка или установка не удалась.
+    UpdateFailed {
+        message: String,
     },
     Failed(String),
 }
@@ -560,6 +617,8 @@ struct Runtime {
     pending_extras: Mutex<HashSet<(u64, IssueKey)>>,
     /// Счётчик записей: фоновое обновление, начатое до записи, устарело.
     mutations: AtomicU64,
+    /// Найденное обновление: проверка и установка — два разных шага.
+    pending_update: Mutex<Option<velopack::UpdateInfo>>,
 }
 
 impl Runtime {
@@ -589,6 +648,7 @@ impl Runtime {
             extras,
             pending_extras: Mutex::new(HashSet::new()),
             mutations: AtomicU64::new(0),
+            pending_update: Mutex::new(None),
         }
     }
 
@@ -763,6 +823,8 @@ fn is_background(command: &Command) -> bool {
             | Command::ReconcileBoard { .. }
             | Command::LoadMore { .. }
             | Command::DownloadAttachment { .. }
+            | Command::CheckUpdate
+            | Command::InstallUpdate
     )
 }
 
@@ -934,9 +996,93 @@ fn run_extras_worker(receiver: Arc<Mutex<Receiver<ExtrasJob>>>, runtime: Arc<Run
 }
 
 /// Выполняет команду, у которой есть клиент и сессия.
+/// Спрашивает GitHub, вышла ли новая версия, и запоминает ответ.
+///
+/// Найденное обновление лежит в [`Runtime::pending_update`]: установка —
+/// отдельный шаг, и заново скачивать ленту релизов для неё не нужно.
+fn check_update(runtime: &Runtime) {
+    match crate::updates::check() {
+        Ok(crate::updates::Check::Available(info)) => {
+            let version = crate::updates::version(&info);
+            *runtime
+                .pending_update
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(*info);
+            notify(runtime, Event::UpdateAvailable { version });
+        }
+        Ok(crate::updates::Check::UpToDate) => notify(runtime, Event::UpdateNotAvailable),
+        Ok(crate::updates::Check::NotInstalled(reason)) => {
+            notify(runtime, Event::UpdateUnavailable { reason });
+        }
+        Err(message) => notify(runtime, Event::UpdateFailed { message }),
+    }
+}
+
+/// Скачивает и устанавливает обновление.
+///
+/// Успешный вызов не возвращается: Velopack запускает установку, завершает
+/// процесс и открывает приложение заново.
+fn install_update(runtime: &Runtime) {
+    let known = runtime
+        .pending_update
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+
+    let info = match known {
+        Some(info) => info,
+        // Между проверкой и установкой приложение могло перезапуститься:
+        // тогда найденное обновление потеряно, и его ищут заново.
+        None => match crate::updates::check() {
+            Ok(crate::updates::Check::Available(info)) => *info,
+            Ok(crate::updates::Check::UpToDate) => {
+                notify(runtime, Event::UpdateNotAvailable);
+                return;
+            }
+            Ok(crate::updates::Check::NotInstalled(reason)) => {
+                notify(runtime, Event::UpdateUnavailable { reason });
+                return;
+            }
+            Err(message) => {
+                notify(runtime, Event::UpdateFailed { message });
+                return;
+            }
+        },
+    };
+
+    let version = crate::updates::version(&info);
+    notify(runtime, Event::UpdateDownloading { version });
+
+    if let Err(message) = crate::updates::install(&info) {
+        notify(runtime, Event::UpdateFailed { message });
+    }
+}
+
+/// Отправляет событие вне сеанса: обновления не зависят от организации,
+/// поэтому номер сеанса здесь не проверяется.
+fn notify(runtime: &Runtime, event: Event) {
+    if runtime.events.send(event).is_ok() {
+        runtime.ctx.request_repaint();
+    }
+}
+
 fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJob>) {
     if is_write(&command) {
         runtime.note_mutation();
+    }
+
+    // Обновления не зависят от Трекера: их проверяют и без выбранной
+    // организации, поэтому до проверки сеанса.
+    match &command {
+        Command::CheckUpdate => {
+            check_update(runtime);
+            return;
+        }
+        Command::InstallUpdate => {
+            install_update(runtime);
+            return;
+        }
+        _ => {}
     }
 
     let Some(snapshot) = runtime.snapshot() else {
@@ -948,7 +1094,9 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
         Command::Shutdown
         | Command::SwitchOrganization(_)
         | Command::LoadOrganizations
-        | Command::LoadImage { .. } => {}
+        | Command::LoadImage { .. }
+        | Command::CheckUpdate
+        | Command::InstallUpdate => {}
 
         Command::LoadBoards => {
             // Список досок и сведения о себе независимы — запрашиваем
@@ -1049,6 +1197,8 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
 
         Command::LoadIssue { key } => load_issue(runtime, &snapshot, key),
 
+        Command::RefreshIssue { key, created } => refresh_issue(runtime, &snapshot, key, created),
+
         Command::Prefetch { keys } => prefetch(runtime, &snapshot, keys),
 
         Command::SetSummary { key, summary } => {
@@ -1061,13 +1211,22 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
                     emit(
                         runtime,
                         snapshot.epoch,
-                        Event::IssueOpened {
+                        Event::Saved {
+                            key,
+                            field: SavedField::Title,
                             issue: Box::new(issue),
-                            cached: false,
                         },
                     );
                 }
-                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                Err(error) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::SaveFailed {
+                        key,
+                        field: SavedField::Title,
+                        message: describe(&error),
+                    },
+                ),
             }
         }
 
@@ -1079,13 +1238,22 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
                     emit(
                         runtime,
                         snapshot.epoch,
-                        Event::IssueOpened {
+                        Event::Saved {
+                            key,
+                            field: SavedField::Description,
                             issue: Box::new(issue),
-                            cached: false,
                         },
                     );
                 }
-                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                Err(error) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::SaveFailed {
+                        key,
+                        field: SavedField::Description,
+                        message: describe(&error),
+                    },
+                ),
             }
         }
 
@@ -1488,6 +1656,32 @@ fn load_issue(runtime: &Runtime, snapshot: &Snapshot, key: IssueKey) {
     // Комментарии, вложения и связи — уже не в диспетчере: описание
     // показывается сразу, а панель не блокирует следующие клики.
     runtime.enqueue_extras(snapshot.epoch, key);
+}
+
+/// Перечитывает задачу после правки из MCP: карточка на доске должна
+/// измениться сразу, а не после ежеминутного опроса.
+fn refresh_issue(runtime: &Runtime, snapshot: &Snapshot, key: IssueKey, created: bool) {
+    match snapshot.client.issue(&key) {
+        Ok(issue) => {
+            remember_issue(&snapshot.issues, &issue);
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::ExternalIssue {
+                    issue: Box::new(issue),
+                    created,
+                },
+            );
+        }
+        Err(error) => {
+            // Не трогаем строку состояния: MCP-вызов всё равно уже ответил
+            // агенту, а карточка догонит при следующем обновлении доски.
+            ft_log::warn(
+                "mcp",
+                format!("не удалось перечитать {key} после правки: {error}"),
+            );
+        }
+    }
 }
 
 /// Комментарии, вложения и связи открытой задачи.

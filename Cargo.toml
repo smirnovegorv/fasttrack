@@ -29,6 +29,9 @@ url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 dirs = "6"
+# Установщик, обновления и удаление: MSI собирает vpk, признак установки
+# и проверку версий — этот крейт. Внутри тот же ureq, что и у API.
+velopack = "1.2"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "links", "clipboard"] }
 rand = "0.9"
 sha2 = "0.10"

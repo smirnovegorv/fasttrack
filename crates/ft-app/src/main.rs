@@ -27,6 +27,8 @@ mod single;
 mod smoke;
 mod theme;
 mod tray;
+mod uninstall;
+mod updates;
 mod widgets;
 mod worker;
 mod write_test;
@@ -55,6 +57,12 @@ FastTracker
 Журнал: %LOCALAPPDATA%\\FastTracker\\logs. Подробнее — FASTTRACKER_LOG=debug.";
 
 fn main() {
+    // Velopack первым: при установке, обновлении и удалении он запускает
+    // приложение с особыми аргументами (`--veloapp-*`) и ждёт быстрого
+    // выхода. До удаления вызывается наш хук: он стирает настройки и токен,
+    // которые лежат вне папки установки.
+    velopack_startup();
+
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
     // Журнал настраивается до всего остального: иначе ошибка запуска не
@@ -66,6 +74,22 @@ fn main() {
         eprintln!("Ошибка: {error}");
         std::process::exit(1);
     }
+}
+
+/// Обрабатывает события установки, обновления и удаления.
+///
+/// На Windows Velopack умеет вызывать наш код перед удалением; на других
+/// системах установщика нет, и вызов остаётся холостым.
+#[cfg(windows)]
+fn velopack_startup() {
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_version| uninstall::run())
+        .run();
+}
+
+#[cfg(not(windows))]
+fn velopack_startup() {
+    velopack::VelopackApp::build().run();
 }
 
 fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -98,7 +122,10 @@ fn viewport_builder(config: &Config) -> egui::ViewportBuilder {
     if let Some(window) = config.window.filter(|window| window.is_usable()) {
         builder = builder
             .with_inner_size([window.width, window.height])
-            .with_position([window.x, window.y]);
+            .with_position([window.x, window.y])
+            // Развёрнутое окно открывается развёрнутым: размер и место нужны
+            // как запасные — к ним окно вернётся, если его развернуть обратно.
+            .with_maximized(window.maximized);
     }
 
     match tray::window_icon() {

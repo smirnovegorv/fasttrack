@@ -42,6 +42,11 @@ pub fn load_mcp_token() -> Option<String> {
     load_from(SERVICE, MCP_ACCOUNT)
 }
 
+/// Удаляет токен MCP: при удалении приложения не должно оставаться записей.
+pub fn clear_mcp_token() {
+    clear_in(SERVICE, MCP_ACCOUNT);
+}
+
 fn save_as(service: &str, account: &str, token: &str) -> Result<(), String> {
     Entry::new(service, account)
         .and_then(|entry| entry.set_password(token))

@@ -1,0 +1,68 @@
+name: Release
+
+# Публикация установщика: тег v0.2.0 → MSI и пакеты обновлений в релизе.
+# Приложение берёт обновления из этих же ассетов через GitHub Releases.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Установщик и релиз
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # vpk — инструмент .NET; сам установщик от него не зависит.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Версия из тега
+        id: version
+        shell: bash
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Проверки перед сборкой
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Установить vpk
+        run: dotnet tool install -g vpk
+
+      # Прошлый релиз нужен для разностного обновления: без него каждый
+      # пользователь качает полный пакет.
+      - name: Скачать прошлый релиз
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }}
+
+      - name: Собрать MSI
+        run: .\packaging\pack.ps1 -Version ${{ steps.version.outputs.value }}
+
+      - name: Опубликовать релиз
+        run: >
+          vpk upload github
+          --repoUrl https://github.com/${{ github.repository }}
+          --publish
+          --tag ${{ github.ref_name }}
+          --releaseName "FastTracker ${{ steps.version.outputs.value }}"
+
+      - name: Сохранить установщик в артефактах
+        uses: actions/upload-artifact@v4
+        with:
+          name: fasttracker-${{ steps.version.outputs.value }}
+          path: build/releases/*
+          if-no-files-found: error

@@ -23,6 +23,7 @@ chrono.workspace = true
 dirs.workspace = true
 tray-icon.workspace = true
 rand.workspace = true
+velopack.workspace = true
 
 # Дата сборки, коммит и версия egui для окна «О программе» и `--version`.
 [build-dependencies]

@@ -49,6 +49,12 @@ pub enum BoardAction {
         key: IssueKey,
         action: CardMenuAction,
     },
+    /// Колонку свернули или развернули: набор свёрнутых хранит модель,
+    /// потому что он сохраняется в настройках.
+    ToggleColumn {
+        id: String,
+        collapsed: bool,
+    },
 }
 
 /// Действия в меню карточки.
@@ -74,8 +80,8 @@ pub struct BoardOutput {
 
 /// Рисует доску и возвращает действие пользователя, если оно было.
 ///
-/// `collapsed` хранит свёрнутые колонки: набор живёт между кадрами и
-/// переживает переключение доски в пределах сеанса.
+/// `collapsed` — свёрнутые колонки из модели: доска их только читает, а
+/// решение о сворачивании возвращает действием `BoardAction::ToggleColumn`.
 /// `restore_offset` — прокрутка из прошлого запуска: применяется один раз,
 /// в первом кадре после запуска.
 #[allow(clippy::too_many_arguments)]
@@ -87,7 +93,7 @@ pub fn show(
     organization: &str,
     selected: Option<&IssueKey>,
     me: Option<&User>,
-    collapsed: &mut HashSet<String>,
+    collapsed: &HashSet<String>,
     height_hint: &mut f32,
     restore_offset: Option<Vec2>,
 ) -> BoardOutput {
@@ -262,16 +268,17 @@ fn column_view(
     organization: &str,
     selected: Option<&IssueKey>,
     me: Option<&User>,
-    collapsed: &mut HashSet<String>,
+    collapsed: &HashSet<String>,
     min_height: f32,
 ) -> (Option<BoardAction>, f32) {
     // Свёрнутая колонка — узкая полоса: задачи в ней не показываются.
     if collapsed.contains(&column.id) {
         let (expand, height) = collapsed_column(ui, column, issues.len(), min_height);
-        if expand {
-            collapsed.remove(&column.id);
-        }
-        return (None, height);
+        let action = expand.then(|| BoardAction::ToggleColumn {
+            id: column.id.clone(),
+            collapsed: false,
+        });
+        return (action, height);
     }
 
     let mut action = None;
@@ -303,7 +310,10 @@ fn column_view(
 
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, Icon::Collapse, "Свернуть колонку") {
-                            collapsed.insert(column.id.clone());
+                            action = Some(BoardAction::ToggleColumn {
+                                id: column.id.clone(),
+                                collapsed: true,
+                            });
                         }
                     });
                 });
