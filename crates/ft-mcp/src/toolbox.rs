@@ -29,10 +29,11 @@ const MAX_FILE_CHARS: usize = 128_000;
 const LOG_CAPACITY: usize = 50;
 /// Сколько файлов можно приложить одним вызовом.
 const MAX_FILES: usize = 10;
-/// Предел на один файл: больше Трекер примет, но агенту это уже не нужно.
-const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Предел на один файл. Трекер примет и больше, но 50 МБ — разумная граница
+/// для одного вызова: файл целиком читается в память и уходит одним запросом.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Предел на все файлы одного вызова.
-const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Параметры инструмента `tasks`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -102,8 +103,8 @@ pub struct MoveArgs {
 pub struct CommentArgs {
     /// Ключ задачи.
     pub key: String,
-    /// Текст комментария в разметке YFM. Может быть пустым, если есть файлы.
-    pub text: String,
+    /// Текст комментария в разметке YFM. Можно не передавать, если есть файлы.
+    pub text: Option<String>,
     /// Абсолютные пути к файлам, которые нужно приложить к комментарию.
     /// Каждый файл загружается в задачу, а в текст добавляется ссылка.
     pub files: Option<Vec<String>>,
@@ -990,43 +991,32 @@ impl Toolbox {
 
         let created = self.api.create_issue(&draft)?;
 
-        let mut uploaded = Vec::new();
-        for file in files {
-            match self.api.upload(
-                &created.key,
-                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
-            ) {
-                Ok(attachment) => uploaded.push(attachment),
-                Err(error) => {
-                    // Задача уже есть: сообщаем её ключ, чтобы агент не создал
-                    // вторую такую же при повторе.
-                    self.link.changed(Change {
-                        key: created.key.clone(),
-                        action: "создана".to_owned(),
-                    });
-                    return Err(ToolError::new(format!(
-                        "задача {} создана, но файл «{}» не загрузился: {error}. \
-                         Приложите его отдельно через comment",
-                        created.key, file.name
-                    )));
-                }
-            }
-        }
+        let batch = self.upload_files(&created.key, files);
 
-        if !uploaded.is_empty() {
-            let references = uploaded
-                .iter()
-                .map(attachment_reference)
-                .collect::<Vec<_>>()
-                .join("\n");
+        if !batch.uploaded.is_empty() {
+            let references = attachment_references(&batch.uploaded);
             let base = args.description.clone().unwrap_or_default();
             let description = if base.trim().is_empty() {
                 references
             } else {
                 format!("{}\n\n{references}", base.trim_end())
             };
-            self.api
-                .update(&created.key, &IssuePatch::new().description(description))?;
+            if let Err(error) = self
+                .api
+                .update(&created.key, &IssuePatch::new().description(description))
+            {
+                let problems = self.rollback_uploads(&created.key, &batch.uploaded);
+                self.link.changed(Change {
+                    key: created.key.clone(),
+                    action: "создана".to_owned(),
+                });
+                return Err(ToolError::new(format!(
+                    "задача {} создана, но ссылки в описание не добавлены: {error}{}. \
+                     Задача осталась без файлов",
+                    created.key,
+                    rollback_note(&problems)
+                )));
+            }
         }
 
         self.link.changed(Change {
@@ -1043,15 +1033,15 @@ impl Toolbox {
         if let Some(parent) = &created.parent {
             text.push_str(&format!("\nРодитель: {} ({})", parent.key, parent.display));
         }
-        if !uploaded.is_empty() {
+        if !batch.uploaded.is_empty() {
             text.push_str(&format!(
                 "\nФайлов: {}. В описание добавлены ссылки:\n",
-                uploaded.len()
+                batch.uploaded.len()
             ));
-            for attachment in &uploaded {
-                text.push_str(&format!("- {} (att-{})\n", attachment.name, attachment.id));
-            }
+            text.push_str(&uploaded_lines(&batch.uploaded));
+            text.push('\n');
         }
+        text.push_str(&batch.failure_note());
         Ok(ToolOutcome::text(text))
     }
 
@@ -1060,7 +1050,7 @@ impl Toolbox {
         let key = parse_key(&args.key)?;
 
         let files = read_files(args.files.as_deref().unwrap_or(&[]))?;
-        let text = args.text.trim();
+        let text = args.text.as_deref().unwrap_or_default().trim();
         if text.is_empty() && files.is_empty() {
             return Err(ToolError::new(
                 "комментарий пустой: добавьте текст или файлы",
@@ -1072,47 +1062,83 @@ impl Toolbox {
             ));
         }
 
-        let mut uploaded = Vec::new();
-        for file in files {
-            match self.api.upload(
-                &key,
-                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
-            ) {
-                Ok(attachment) => uploaded.push(attachment),
-                Err(error) => {
-                    return Err(ToolError::new(format!(
-                        "файл «{}» не загрузился: {error}. Комментарий не добавлен",
-                        file.name
-                    )));
-                }
-            }
+        let batch = self.upload_files(&key, files);
+
+        // Если текста нет и ни один файл не загрузился, комментировать нечего.
+        if batch.uploaded.is_empty() && !batch.failed.is_empty() && text.is_empty() {
+            return Err(ToolError::new(format!(
+                "комментарий не добавлен: ни один файл не загрузился{}",
+                batch.failure_note()
+            )));
         }
 
         let mut body = text.to_owned();
-        if !uploaded.is_empty() {
+        if !batch.uploaded.is_empty() {
             if !body.is_empty() {
                 body.push_str("\n\n");
             }
-            body.push_str(
-                &uploaded
-                    .iter()
-                    .map(attachment_reference)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            body.push_str(&attachment_references(&batch.uploaded));
         }
 
-        let comment = self.api.add_comment(&key, &body)?;
+        let comment = match self.api.add_comment(&key, &body) {
+            Ok(comment) => comment,
+            Err(error) => {
+                let note = if batch.uploaded.is_empty() {
+                    String::new()
+                } else {
+                    let problems = self.rollback_uploads(&key, &batch.uploaded);
+                    rollback_note(&problems)
+                };
+                return Err(ToolError::new(format!(
+                    "комментарий не добавлен: {error}{note}"
+                )));
+            }
+        };
+
         self.link.changed(Change {
             key: key.clone(),
             action: "комментарий".to_owned(),
         });
 
         Ok(ToolOutcome::text(format!(
-            "{key}: комментарий добавлен (id {}), файлов: {}",
+            "{key}: комментарий добавлен (id {}), файлов: {}{}",
             comment.id,
-            uploaded.len()
+            batch.uploaded.len(),
+            batch.failure_note()
         )))
+    }
+
+    fn upload_files(&self, key: &IssueKey, files: Vec<PreparedFile>) -> UploadBatch {
+        let mut batch = UploadBatch::default();
+        for file in files {
+            let PreparedFile { name, mime, bytes } = file;
+            let size = bytes.len() as u64;
+            match self
+                .api
+                .upload(key, &AttachmentUpload::new(name.clone(), mime, bytes))
+            {
+                Ok(attachment) => batch.uploaded.push(attachment),
+                Err(error) => batch.failed.push(UploadFailure { name, size, error }),
+            }
+        }
+        batch
+    }
+
+    /// Удаляет уже загруженные файлы, если операция не может их использовать.
+    ///
+    /// Возвращает описания тех вложений, которые удалить не удалось: оставить
+    /// их молча нельзя, иначе в задаче повиснут файлы без пояснения.
+    fn rollback_uploads(&self, key: &IssueKey, uploaded: &[Attachment]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for attachment in uploaded {
+            if let Err(error) = self.api.remove_attachment(key, &attachment.id) {
+                problems.push(format!(
+                    "att-{} «{}»: {error}",
+                    attachment.id, attachment.name
+                ));
+            }
+        }
+        problems
     }
 
     fn resolve_assignee(&self, input: &str) -> Result<(String, String), ToolError> {
@@ -1245,24 +1271,15 @@ impl Toolbox {
             _ => Target::Description(self.api.issue(&key)?.description),
         };
 
-        let mut uploaded = Vec::new();
-        for file in files {
-            match self.api.upload(
-                &key,
-                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
-            ) {
-                Ok(attachment) => uploaded.push(attachment),
-                Err(error) => {
-                    return Err(ToolError::new(format!(
-                        "файл «{}» не загрузился: {error}. Ссылки не добавлены{}",
-                        file.name,
-                        uploaded_note(&uploaded)
-                    )));
-                }
-            }
+        let batch = self.upload_files(&key, files);
+        if batch.uploaded.is_empty() {
+            return Err(ToolError::new(format!(
+                "файлы не загрузились, ссылки не добавлены{}",
+                batch.failure_note()
+            )));
         }
 
-        let references = attachment_references(&uploaded);
+        let references = attachment_references(&batch.uploaded);
         let where_to = match target {
             Target::Description(text) => {
                 let body = append_references(&text, &references);
@@ -1272,10 +1289,11 @@ impl Toolbox {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Err(error) = self.api.update(&key, &IssuePatch::new().description(body)) {
+                    let problems = self.rollback_uploads(&key, &batch.uploaded);
                     return Err(ToolError::new(format!(
-                        "{key}: файлы загружены ({}), но ссылки в описание не добавлены: \
-                         {error}. Повторите attach",
-                        uploaded_lines(&uploaded)
+                        "{key}: ссылки в описание не добавлены: {error}{}. \
+                         Файлы не приложены",
+                        rollback_note(&problems)
                     )));
                 }
                 "описание".to_owned()
@@ -1288,10 +1306,11 @@ impl Toolbox {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Err(error) = self.api.update_comment(&key, &id, &body) {
+                    let problems = self.rollback_uploads(&key, &batch.uploaded);
                     return Err(ToolError::new(format!(
-                        "{key}: файлы загружены ({}), но ссылки в комментарий {id} не \
-                         добавлены: {error}. Повторите attach",
-                        uploaded_lines(&uploaded)
+                        "{key}: ссылки в комментарий {id} не добавлены: {error}{}. \
+                         Файлы не приложены",
+                        rollback_note(&problems)
                     )));
                 }
                 format!("комментарий {id}")
@@ -1304,9 +1323,10 @@ impl Toolbox {
         });
 
         Ok(ToolOutcome::text(format!(
-            "{key}: файлов загружено: {}. Ссылки добавлены в {where_to}.\n{}",
-            uploaded.len(),
-            uploaded_lines(&uploaded)
+            "{key}: файлов загружено: {}. Ссылки добавлены в {where_to}.\n{}{}",
+            batch.uploaded.len(),
+            uploaded_lines(&batch.uploaded),
+            batch.failure_note()
         )))
     }
 
@@ -1442,12 +1462,33 @@ impl Toolbox {
         }
 
         if !failed.is_empty() {
+            // Новый файл удаляем, только если на него ещё никто не ссылается.
+            // Если часть ссылок уже обновлена, он нужен: удаление оставило бы
+            // битые ссылки, поэтому остаются оба вложения.
+            let note = if updated.is_empty() {
+                let problems = self.rollback_uploads(&key, std::slice::from_ref(&fresh));
+                if problems.is_empty() {
+                    ". Новый файл удалён, старое вложение оставлено".to_owned()
+                } else {
+                    format!(
+                        ". Новый файл att-{} остался: {}; старое вложение att-{} тоже \
+                         оставлено",
+                        fresh.id,
+                        problems.join("; "),
+                        old.id
+                    )
+                }
+            } else {
+                format!(
+                    ". Новый файл att-{} остался там, где ссылки обновились; старое \
+                     вложение att-{} оставлено для остальных мест",
+                    fresh.id, old.id
+                )
+            };
             return Err(ToolError::new(format!(
-                "новый файл загружен как att-{}, но ссылки обновлены не все: {}. \
-                 Старое вложение att-{} оставлено, чтобы не оставить битые ссылки",
+                "новый файл загружен как att-{}, но ссылки обновлены не все: {}{note}",
                 fresh.id,
-                failed.join("; "),
-                old.id
+                failed.join("; ")
             )));
         }
 
@@ -1891,13 +1932,14 @@ fn uploaded_lines(items: &[Attachment]) -> String {
         .join("\n")
 }
 
-fn uploaded_note(items: &[Attachment]) -> String {
-    if items.is_empty() {
-        String::new()
+fn rollback_note(problems: &[String]) -> String {
+    if problems.is_empty() {
+        ". Уже загруженные файлы удалены".to_owned()
     } else {
         format!(
-            ". Уже загруженные файлы остались во вложениях: {}",
-            uploaded_lines(items)
+            ". Уже загруженные файлы удалить не удалось: {} — они остались во \
+             вложениях задачи",
+            problems.join("; ")
         )
     }
 }
@@ -2052,6 +2094,49 @@ struct PreparedFile {
     bytes: Vec<u8>,
 }
 
+/// Результат загрузки нескольких файлов.
+///
+/// Один неудачный файл не отменяет остальные: успешные получают ссылки,
+/// а неудачные перечисляются в ответе — иначе загруженные вложения остались
+/// бы без пояснения, кому они нужны.
+#[derive(Default)]
+struct UploadBatch {
+    uploaded: Vec<Attachment>,
+    failed: Vec<UploadFailure>,
+}
+
+struct UploadFailure {
+    name: String,
+    size: u64,
+    error: String,
+}
+
+impl UploadBatch {
+    fn failure_note(&self) -> String {
+        if self.failed.is_empty() {
+            return String::new();
+        }
+        let lines = self
+            .failed
+            .iter()
+            .map(|failure| {
+                format!(
+                    "- «{}» — {}: {}",
+                    failure.name,
+                    size_and_bytes(failure.size),
+                    failure.error
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\nНе загрузились ({}):\n{lines}", self.failed.len())
+    }
+}
+
+fn size_and_bytes(bytes: u64) -> String {
+    format!("{} ({} Б)", format::human_size(bytes), bytes)
+}
+
 /// Читает файлы и проверяет ограничения до обращения к Трекеру.
 fn read_files(paths: &[String]) -> Result<Vec<PreparedFile>, ToolError> {
     if paths.len() > MAX_FILES {
@@ -2081,16 +2166,19 @@ fn read_files(paths: &[String]) -> Result<Vec<PreparedFile>, ToolError> {
         }
         if metadata.len() > MAX_FILE_BYTES {
             return Err(ToolError::new(format!(
-                "файл {} больше {} МБ",
+                "файл «{}» — {}, а предел — {} на файл. Разбейте его или загрузите \
+                 по частям",
                 path.display(),
-                MAX_FILE_BYTES / (1024 * 1024)
+                size_and_bytes(metadata.len()),
+                format::human_size(MAX_FILE_BYTES)
             )));
         }
         total += metadata.len();
         if total > MAX_TOTAL_BYTES {
             return Err(ToolError::new(format!(
-                "файлы вместе больше {} МБ",
-                MAX_TOTAL_BYTES / (1024 * 1024)
+                "файлы вместе — {}, а предел — {} за вызов. Загрузите их по частям",
+                size_and_bytes(total),
+                format::human_size(MAX_TOTAL_BYTES)
             )));
         }
 
@@ -2434,6 +2522,21 @@ mod tests {
 
     /// Кладёт файл во временный каталог и возвращает абсолютный путь.
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let directory = temp_dir();
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).expect("временный файл");
+        path
+    }
+
+    /// Создаёт файл нужного размера, не занимая память под содержимое.
+    fn sparse_file(name: &str, size: u64) -> std::path::PathBuf {
+        let path = temp_dir().join(name);
+        let file = std::fs::File::create(&path).expect("временный файл");
+        file.set_len(size).expect("размер файла");
+        path
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
             "ft-mcp-files-{}-{}",
@@ -2441,9 +2544,7 @@ mod tests {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&directory).expect("временный каталог");
-        let path = directory.join(name);
-        std::fs::write(&path, bytes).expect("временный файл");
-        path
+        directory
     }
 
     #[derive(Default)]
@@ -2472,6 +2573,12 @@ mod tests {
         attachments_removed: Mutex<Vec<(IssueKey, String)>>,
         /// id комментария, правку которого нужно смоделировать как отказ.
         comment_update_fail: Option<String>,
+        /// Имя файла, загрузку которого нужно смоделировать как отказ.
+        upload_fail_name: Option<String>,
+        /// Создание комментария нужно смоделировать как отказ.
+        add_comment_fail: bool,
+        /// Правку описания нужно смоделировать как отказ.
+        description_update_fail: bool,
         current: Mutex<Option<Issue>>,
         next_attachment: AtomicUsize,
     }
@@ -2584,6 +2691,10 @@ mod tests {
                 .expect("загрузки не отравлены")
                 .push((key.clone(), upload.clone()));
 
+            if self.upload_fail_name.as_deref() == Some(upload.name.as_str()) {
+                return Err("Трекер отклонил файл".to_owned());
+            }
+
             let id = self.next_attachment.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(Attachment {
                 id: id.to_string(),
@@ -2601,6 +2712,9 @@ mod tests {
         }
 
         fn update(&self, _key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
+            if self.description_update_fail && patch.description.is_some() {
+                return Err("описание не сохранилось".to_owned());
+            }
             self.updates
                 .lock()
                 .expect("патчи не отравлены")
@@ -2661,6 +2775,9 @@ mod tests {
         }
 
         fn add_comment(&self, _key: &IssueKey, text: &str) -> Result<Comment, String> {
+            if self.add_comment_fail {
+                return Err("комментарий не принят".to_owned());
+            }
             self.comments_added
                 .lock()
                 .expect("комментарии не отравлены")
@@ -3197,7 +3314,7 @@ mod tests {
         let error = toolbox
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
-                text: "привет".into(),
+                text: Some("привет".into()),
                 files: None,
             })
             .expect_err("запись запрещена");
@@ -3210,7 +3327,7 @@ mod tests {
         let error = toolbox
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
-                text: "   ".into(),
+                text: Some("   ".into()),
                 files: None,
             })
             .expect_err("пустой комментарий");
@@ -3362,7 +3479,7 @@ mod tests {
         let outcome = toolbox
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
-                text: "Смотрите".into(),
+                text: Some("Смотрите".into()),
                 files: Some(vec![path.display().to_string()]),
             })
             .expect("комментарий добавлен");
@@ -3387,7 +3504,7 @@ mod tests {
         toolbox
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
-                text: String::new(),
+                text: None,
                 files: Some(vec![path.display().to_string()]),
             })
             .expect("комментарий с файлом");
@@ -3808,8 +3925,8 @@ mod tests {
     }
 
     #[test]
-    fn attach_reports_uploaded_files_when_comment_cannot_be_edited() {
-        let api = FakeApi {
+    fn attach_rolls_back_upload_when_comment_cannot_be_edited() {
+        let api = Arc::new(FakeApi {
             issue: Some(issue()),
             comments: vec![Comment {
                 id: "1791".into(),
@@ -3819,8 +3936,8 @@ mod tests {
             }],
             comment_update_fail: Some("1791".into()),
             ..FakeApi::default()
-        };
-        let (toolbox, _, _) = toolbox(api, false);
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
 
         let error = toolbox
             .attach(&AttachArgs {
@@ -3830,9 +3947,10 @@ mod tests {
             })
             .expect_err("комментарий чужой");
 
-        assert!(error.message.contains("файлы загружены"));
-        assert!(error.message.contains("att-1"));
-        assert!(error.message.contains("Повторите attach"));
+        assert!(error.message.contains("Уже загруженные файлы удалены"));
+        assert!(error.message.contains("Файлы не приложены"));
+        // Файл не остался сиротой: его удалили после неудачной правки.
+        assert_eq!(api.attachments_removed.lock().expect("удаления")[0].1, "1");
     }
 
     #[test]
@@ -3983,8 +4101,208 @@ mod tests {
             .expect_err("комментарий не правится");
 
         assert!(error.message.contains("ссылки обновлены не все"));
-        assert!(error.message.contains("Старое вложение"));
+        assert!(error.message.contains("Новый файл att-1 остался"));
+        assert!(error.message.contains("старое вложение att-1638 оставлено"));
+        // Описание уже ссылается на новый файл, поэтому его не удаляем.
         assert!(api.attachments_removed.lock().expect("удаления").is_empty());
+    }
+
+    #[test]
+    fn replace_attachment_removes_new_file_when_nothing_was_updated() {
+        let old = file_attachment("1638", "old.txt");
+        let reference =
+            ":file[old.txt](/ajax/v2/attachments/1638?inline=true){type=\"text/plain\"}";
+        let api = Arc::new(FakeApi {
+            issue: Some(Issue {
+                description: format!("До\n\n{reference}"),
+                ..issue()
+            }),
+            attachments: vec![old],
+            description_update_fail: true,
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("new.txt", b"new");
+
+        let error = toolbox
+            .replace_attachment(&ReplaceAttachmentArgs {
+                key: "ARCHGAN-142".into(),
+                attachment: "1638".into(),
+                file: path.display().to_string(),
+            })
+            .expect_err("описание не сохранилось");
+
+        assert!(error.message.contains("Новый файл удалён"));
+        // Удалён только новый файл; старое вложение осталось на месте.
+        let removed = api.attachments_removed.lock().expect("удаления");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].1, "1");
+    }
+
+    #[test]
+    fn comment_keeps_good_files_and_reports_failed_ones() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            upload_fail_name: Some("bad.txt".into()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let good = temp_file("good.txt", b"ok");
+        let bad = temp_file("bad.txt", b"no");
+
+        let outcome = toolbox
+            .comment(&CommentArgs {
+                key: "ARCHGAN-142".into(),
+                text: Some("Смотрите".into()),
+                files: Some(vec![good.display().to_string(), bad.display().to_string()]),
+            })
+            .expect("комментарий создан с удачным файлом");
+
+        assert!(outcome.text.contains("файлов: 1"));
+        assert!(outcome.text.contains("Не загрузились (1)"));
+        assert!(outcome.text.contains("«bad.txt»"));
+        assert!(outcome.text.contains("Трекер отклонил файл"));
+
+        let added = api.comments_added.lock().expect("комментарии");
+        assert_eq!(added.len(), 1);
+        assert!(added[0].contains(":file[good.txt]"));
+        assert!(!added[0].contains("bad.txt"));
+    }
+
+    #[test]
+    fn comment_without_text_fails_when_no_file_uploaded() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            upload_fail_name: Some("bad.txt".into()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let bad = temp_file("bad.txt", b"no");
+
+        let error = toolbox
+            .comment(&CommentArgs {
+                key: "ARCHGAN-142".into(),
+                text: None,
+                files: Some(vec![bad.display().to_string()]),
+            })
+            .expect_err("комментировать нечем");
+
+        assert!(error.message.contains("ни один файл не загрузился"));
+        assert!(error.message.contains("«bad.txt»"));
+        assert!(api.comments_added.lock().expect("комментарии").is_empty());
+    }
+
+    #[test]
+    fn comment_rolls_back_upload_when_tracker_rejects_it() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            add_comment_fail: true,
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let good = temp_file("good.txt", b"ok");
+
+        let error = toolbox
+            .comment(&CommentArgs {
+                key: "ARCHGAN-142".into(),
+                text: Some("Смотрите".into()),
+                files: Some(vec![good.display().to_string()]),
+            })
+            .expect_err("Трекер не принял комментарий");
+
+        assert!(error.message.contains("комментарий не принят"));
+        assert!(error.message.contains("Уже загруженные файлы удалены"));
+        assert_eq!(api.attachments_removed.lock().expect("удаления")[0].1, "1");
+    }
+
+    #[test]
+    fn create_task_reports_failed_files_but_keeps_task() {
+        let api = Arc::new(FakeApi {
+            upload_fail_name: Some("bad.txt".into()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let good = temp_file("good.txt", b"ok");
+        let bad = temp_file("bad.txt", b"no");
+
+        let mut args = create_args();
+        args.files = Some(vec![good.display().to_string(), bad.display().to_string()]);
+
+        let outcome = toolbox
+            .create_task(&args)
+            .expect("задача создана, несмотря на сбой одного файла");
+
+        assert!(outcome.text.contains("задача создана"));
+        assert!(outcome.text.contains("Файлов: 1"));
+        assert!(outcome.text.contains("Не загрузились (1)"));
+        assert_eq!(api.created.lock().expect("созданные").len(), 1);
+    }
+
+    #[test]
+    fn attach_reports_failed_files_but_keeps_good_ones() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            upload_fail_name: Some("bad.txt".into()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let good = temp_file("good.txt", b"ok");
+        let bad = temp_file("bad.txt", b"no");
+
+        let outcome = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![good.display().to_string(), bad.display().to_string()],
+                comment_id: None,
+            })
+            .expect("удачный файл приложен");
+
+        assert!(outcome.text.contains("файлов загружено: 1"));
+        assert!(outcome.text.contains("Не загрузились (1)"));
+        let updates = api.updates.lock().expect("правки");
+        let description = updates
+            .last()
+            .and_then(|patch| patch.description.as_deref())
+            .expect("описание обновлено");
+        assert!(description.contains(":file[good.txt]"), "{description}");
+        assert!(!description.contains("bad.txt"), "{description}");
+    }
+
+    #[test]
+    fn file_over_limit_reports_size_and_limit() {
+        let size = MAX_FILE_BYTES + 1;
+        let path = sparse_file("big.zip", size);
+
+        let error = read_files(&[path.display().to_string()])
+            .map(|_| ())
+            .expect_err("файл слишком велик");
+
+        assert!(error.message.contains("big.zip"));
+        assert!(
+            error.message.contains(&format!("{size} Б")),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("50.0 МБ"), "{}", error.message);
+    }
+
+    #[test]
+    fn comment_text_is_optional_in_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(CommentArgs)).expect("схема");
+        let required = schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .expect("required есть");
+
+        assert!(required.iter().any(|value| value == "key"));
+        assert!(!required.iter().any(|value| value == "text"));
+    }
+
+    #[test]
+    fn comment_args_accept_missing_text() {
+        let args: CommentArgs =
+            serde_json::from_str(r#"{"key":"ARCHGAN-142","files":[]}"#).expect("без text");
+        assert!(args.text.is_none());
     }
 
     #[test]
