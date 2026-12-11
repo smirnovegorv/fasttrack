@@ -32,6 +32,14 @@ pub const OAUTH_REDIRECT_ENV: &str = "FASTTRACKER_OAUTH_REDIRECT";
 /// было сверить с настройками OAuth-приложения.
 pub const DEFAULT_REDIRECT: &str = "http://127.0.0.1:21332/callback";
 
+/// Версия формата снимка [`Config::watch`].
+///
+/// Снимок прошлой версии не знает о заголовке, приоритете и сроке: после
+/// обновления любое такое поле выглядело бы изменённым, и уведомления
+/// посыпались бы на все задачи. Поэтому снимок другой версии только
+/// запоминается заново, без сравнения.
+pub const WATCH_SNAPSHOT_VERSION: u32 = 2;
+
 /// Состояние задачи в прошлую проверку: по нему видно, что изменилось.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchedIssue {
@@ -45,6 +53,17 @@ pub struct WatchedIssue {
     pub assignee: Option<String>,
     #[serde(default)]
     pub comments: u32,
+    /// Заголовок на прошлую проверку: по нему видно переименование.
+    #[serde(default)]
+    pub summary: String,
+    /// Ключ приоритета и его название: `None` — приоритет не задан.
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub priority_display: Option<String>,
+    /// Срок в виде `ГГГГ-ММ-ДД`: так его проще сравнивать, чем дату.
+    #[serde(default)]
+    pub deadline: Option<String>,
 }
 
 /// Организация, которую пользователь добавил вручную.
@@ -166,8 +185,14 @@ pub struct Config {
     #[serde(default)]
     pub last_watch: Option<String>,
     /// Задачи, за которыми следим: снимок на момент прошлой проверки.
+    ///
+    /// Хранится не одним ответом, а накопленным состоянием: проверка отдаёт
+    /// только изменившиеся задачи, и по её ответу не понять, что было раньше.
     #[serde(default)]
     pub watch: Vec<WatchedIssue>,
+    /// Версия формата снимка `watch`.
+    #[serde(default)]
+    pub watch_version: u32,
     /// Идентификатор OAuth-приложения Яндекса для входа через браузер.
     ///
     /// Выдаётся при регистрации приложения на `oauth.yandex.ru`.

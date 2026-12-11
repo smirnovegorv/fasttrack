@@ -35,11 +35,17 @@ const SEARCH_PAGE_SIZE: u32 = 50;
 const WATCH_PAGE_SIZE: u32 = 50;
 
 /// Поля изменённой задачи: только то, что нужно для сравнения.
-const WATCH_FIELDS: [&str; 6] = [
+///
+/// Уведомление показывает вид события, поэтому в проекцию входит всё, что
+/// сравнивается со снимком в настройках: заголовок, приоритет и срок. Без них
+/// поле в ответе всегда пустое, и изменение нельзя заметить.
+const WATCH_FIELDS: [&str; 8] = [
     "key",
     "summary",
     "status",
     "assignee",
+    "priority",
+    "deadline",
     "updatedAt",
     "commentWithExternalMessageCount",
 ];
@@ -2263,5 +2269,22 @@ mod tests {
             BOARD_FIELDS.contains(&"priority"),
             "нужен приоритет: по нему тоже сортируют"
         );
+    }
+
+    #[test]
+    fn watch_request_asks_for_everything_it_compares() {
+        // Снимок сравнивает заголовок, статус, исполнителя, приоритет, срок и
+        // число комментариев. Поля, которого нет в проекции, в ответе нет, и
+        // изменение такого атрибута прошло бы молча.
+        for field in [
+            "summary",
+            "status",
+            "assignee",
+            "priority",
+            "deadline",
+            "commentWithExternalMessageCount",
+        ] {
+            assert!(WATCH_FIELDS.contains(&field), "нужно поле {field}");
+        }
     }
 }

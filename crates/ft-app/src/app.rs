@@ -21,6 +21,7 @@ use crate::journal_window::{self, JournalAction, JournalUi};
 use crate::login::{ClientId, LoginFlow, LoginTab};
 use crate::mcp::UiMcp;
 use crate::model::{BoardModel, Effect, Status, UpdateState};
+use crate::notifications;
 use crate::theme::*;
 use crate::widgets::{
     avatar, brand, field, field_label, footnote, icon_button, mcp_button, menu_button, notice,
@@ -1657,63 +1658,20 @@ impl FastTrackerApp {
             return;
         }
 
-        let mut keep_open = true;
-        let mut close_clicked = false;
-        let mut open_issue = None;
+        // Окно само решает, как его показать; модель получает только выбор:
+        // какую задачу открыть и закрыли ли список.
+        let picked = notifications::window(
+            ctx,
+            &mut self.model.notifications_open,
+            &self.model.notifications,
+        );
 
-        egui::Window::new("Уведомления")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .open(&mut keep_open)
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-
-                if self.model.notifications.is_empty() {
-                    ui.label(
-                        RichText::new("Пока ничего нового")
-                            .font(regular(12.5))
-                            .color(MUTED),
-                    );
-                }
-
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for (index, item) in self.model.notifications.iter().enumerate() {
-                            let title = format!("{} · {}", item.key, item.title);
-                            let response = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("{}\n{}", item.text, title))
-                                        .font(regular(12.0)),
-                                )
-                                .wrap()
-                                .fill(if item.unread {
-                                    GHOST
-                                } else {
-                                    PANEL
-                                }),
-                            );
-                            if response.clicked() {
-                                open_issue = Some(index);
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-
-                ui.add_space(6.0);
-                if ui.button("Закрыть").clicked() {
-                    close_clicked = true;
-                }
-            });
-
-        if let Some(index) = open_issue {
+        if let Some(index) = picked.open {
             let effects = self.model.open_notification(index);
             self.apply(effects);
         }
 
-        if !keep_open || close_clicked {
-            self.model.notifications_open = false;
+        if picked.closed {
             self.model.read_notifications();
         }
     }

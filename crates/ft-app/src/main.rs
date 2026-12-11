@@ -22,6 +22,7 @@ mod journal_window;
 mod login;
 mod mcp;
 mod model;
+mod notifications;
 mod secret;
 mod single;
 mod smoke;

@@ -5,13 +5,15 @@
 //! настройки. Благодаря этому поведение доски проверяется тестами без окна
 //! и без сети.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ft_api::{DirectoryOrganization, IssuePatch, NewIssue, OrgKind};
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
 
-use crate::config::{Config, SavedBoardView, SavedOrganization, SavedSortKey};
+use crate::config::{
+    Config, SavedBoardView, SavedOrganization, SavedSortKey, WatchedIssue, WATCH_SNAPSHOT_VERSION,
+};
 use crate::worker::{Command, Event, SavedField};
 
 /// Команда снаружи, которую нужно выполнить после изменения состояния.
@@ -431,6 +433,118 @@ fn notification(issue: &Issue, text: &str) -> Notification {
         text: text.to_owned(),
         unread: true,
     }
+}
+
+/// Сколько задач помним между проверками.
+///
+/// Снимок дополняется, а не заменяется ответом проверки, поэтому его надо
+/// ограничивать: иначе файл настроек растёт вместе с числом задач, за
+/// которыми когда-либо следили.
+const WATCH_SNAPSHOT_LIMIT: usize = 500;
+
+/// Снимок задачи для следующей проверки.
+fn watched(issue: &Issue) -> WatchedIssue {
+    WatchedIssue {
+        key: issue.key.as_str().to_owned(),
+        status: issue.status.key.clone(),
+        status_display: issue.status.display.clone(),
+        assignee: issue.assignee.as_ref().map(|user| user.id.clone()),
+        comments: issue.comments_count,
+        summary: issue.summary.clone(),
+        priority: issue.priority.as_ref().map(|priority| priority.key.clone()),
+        priority_display: issue
+            .priority
+            .as_ref()
+            .map(|priority| priority.display.clone()),
+        deadline: deadline_key(issue),
+    }
+}
+
+/// Срок в том виде, в каком он лежит в снимке: по нему видно изменение.
+fn deadline_key(issue: &Issue) -> Option<String> {
+    issue
+        .deadline
+        .map(|date| date.format("%Y-%m-%d").to_string())
+}
+
+/// Назначена ли задача на меня.
+fn is_mine(issue: &Issue, me: Option<&str>) -> bool {
+    match (issue.assignee.as_ref(), me) {
+        (Some(user), Some(me)) => user.id == me,
+        _ => false,
+    }
+}
+
+/// Что изменилось в задаче с прошлой проверки: по строке на изменение.
+///
+/// Сравниваем только то, что запрошено у Трекера в `WATCH_FIELDS`: поле,
+/// которого нет в ответе, всегда выглядело бы изменённым.
+fn watch_changes(old: &WatchedIssue, issue: &Issue, me: Option<&str>) -> Vec<String> {
+    let mut texts = Vec::new();
+
+    if old.status != issue.status.key {
+        // У снимка без названия статуса остаётся ключ: «ожидает» лучше пустого
+        // места в уведомлении.
+        let was = if old.status_display.is_empty() {
+            old.status.as_str()
+        } else {
+            old.status_display.as_str()
+        };
+        texts.push(format!("Статус: {was} → {}", issue.status.display));
+    }
+
+    if issue.comments_count > old.comments {
+        let added = issue.comments_count - old.comments;
+        texts.push(if added == 1 {
+            "Новый комментарий".to_owned()
+        } else {
+            format!("Новых комментариев: {added}")
+        });
+    }
+
+    let assignee = issue.assignee.as_ref().map(|user| user.id.as_str());
+    if old.assignee.as_deref() != assignee {
+        if assignee.is_some() && assignee == me {
+            texts.push("Вам назначили задачу".to_owned());
+        } else if me.is_some() && old.assignee.as_deref() == me {
+            texts.push("Задачу сняли с вас".to_owned());
+        } else {
+            let name = issue
+                .assignee
+                .as_ref()
+                .map_or("не назначен", |user| user.display.as_str());
+            texts.push(format!("Исполнитель: {name}"));
+        }
+    }
+
+    let priority = issue
+        .priority
+        .as_ref()
+        .map(|priority| priority.key.as_str());
+    if old.priority.as_deref() != priority {
+        let was = old.priority_display.as_deref().unwrap_or("без приоритета");
+        let now = issue
+            .priority
+            .as_ref()
+            .map_or("без приоритета", |priority| {
+                priority.display.as_str()
+            });
+        texts.push(format!("Приоритет: {was} → {now}"));
+    }
+
+    let deadline = deadline_key(issue);
+    if old.deadline != deadline {
+        texts.push(match issue.deadline {
+            Some(date) => format!("Срок: {}", date.format("%d.%m.%Y")),
+            None => "Срок снят".to_owned(),
+        });
+    }
+
+    if old.summary != issue.summary {
+        texts.push("Заголовок изменён".to_owned());
+    }
+
+    texts
 }
 
 /// Момент в формате языка запросов Трекера: `ГГГГ-ММ-ДД ЧЧ:ММ:СС`.
@@ -2049,76 +2163,81 @@ impl BoardModel {
     ///
     /// Первая проверка только запоминает состояние: иначе при первом запуске
     /// посыпались бы уведомления обо всех старых изменениях.
+    ///
+    /// Снимок дополняется, а не заменяется ответом проверки. Запрос отдаёт
+    /// только задачи, изменённые за последнее окно, поэтому при замене задача,
+    /// которую правили после паузы в опросе, выглядела бы новой — и любое
+    /// изменение приходило бы как «Вам назначили задачу». Именно так и было.
     pub fn apply_watch(&mut self, issues: Vec<Issue>) -> Vec<Effect> {
-        use crate::config::WatchedIssue;
-
-        let first_run = self.config.last_watch.is_none();
-        let previous: std::collections::HashMap<String, WatchedIssue> = self
-            .config
-            .watch
-            .iter()
-            .cloned()
-            .map(|item| (item.key.clone(), item))
-            .collect();
+        // Снимок старого формата не годится для сравнения: в нём нет половины
+        // полей. Такой ответ, как и первый, только запоминаем.
+        let rearm =
+            self.config.last_watch.is_none() || self.config.watch_version < WATCH_SNAPSHOT_VERSION;
         let me = self.myself.as_ref().map(|user| user.id.clone());
 
+        let previous: HashMap<String, WatchedIssue> = if rearm {
+            // Снимок другой версии не годится и как основа: в нём нет полей,
+            // о которых снимок этой версии знает, и они выглядели бы новыми.
+            HashMap::new()
+        } else {
+            self.config
+                .watch
+                .iter()
+                .cloned()
+                .map(|item| (item.key.clone(), item))
+                .collect()
+        };
+
         let mut fresh = Vec::new();
-        let mut snapshot = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next = Vec::with_capacity(issues.len() + previous.len());
 
         for issue in &issues {
             let key = issue.key.as_str().to_owned();
-            let assignee = issue.assignee.as_ref().map(|user| user.id.clone());
-            let assignee_name = issue
-                .assignee
-                .as_ref()
-                .map_or_else(|| "не назначен".to_owned(), |user| user.display.clone());
-            let comments = issue.comments_count;
-
-            if !first_run {
+            if !rearm {
                 match previous.get(&key) {
-                    None => {
-                        if assignee.is_some() && assignee == me {
-                            fresh.push(notification(issue, "Вам назначили задачу"));
+                    Some(old) => {
+                        for text in watch_changes(old, issue, me.as_deref()) {
+                            fresh.push(notification(issue, &text));
                         }
                     }
-                    Some(old) => {
-                        if old.status != issue.status.key {
-                            fresh.push(notification(
-                                issue,
-                                &format!(
-                                    "Статус: {} → {}",
-                                    old.status_display, issue.status.display
-                                ),
-                            ));
-                        }
-                        if comments > old.comments {
-                            fresh.push(notification(issue, "Новый комментарий"));
-                        }
-                        if old.assignee != assignee {
-                            fresh.push(notification(
-                                issue,
-                                &format!("Исполнитель: {assignee_name}"),
-                            ));
-                        }
+                    None => {
+                        // Задачи в снимке не было: известно только, что она
+                        // попала в мои. Что именно изменилось, Трекер не
+                        // рассказывает — канала событий у него нет.
+                        let text = if is_mine(issue, me.as_deref()) {
+                            "Вам назначили задачу"
+                        } else {
+                            "Изменения в задаче"
+                        };
+                        fresh.push(notification(issue, text));
                     }
                 }
             }
-
-            snapshot.push(WatchedIssue {
-                key,
-                status: issue.status.key.clone(),
-                status_display: issue.status.display.clone(),
-                assignee,
-                comments,
-            });
+            seen.insert(key);
+            next.push(watched(issue));
         }
+
+        // Задачи, которых не было в ответе, остаются в снимке: их состояние
+        // по-прежнему нужно, чтобы следующее изменение получило верный вид.
+        if !rearm {
+            for old in &self.config.watch {
+                if !seen.contains(&old.key) {
+                    next.push(old.clone());
+                }
+            }
+        }
+        // Свежие в начале списка: при переполнении уходят давно не попадавшиеся
+        // задачи, а не те, что изменились только что.
+        next.truncate(WATCH_SNAPSHOT_LIMIT);
 
         // Новые сверху, старые не копим бесконечно.
         fresh.append(&mut self.notifications);
         fresh.truncate(50);
         self.notifications = fresh;
 
-        self.config.watch = snapshot;
+        self.config.watch = next;
+        self.config.watch_version = WATCH_SNAPSHOT_VERSION;
         self.config.last_watch = Some(watch_moment(
             chrono::Local::now() - chrono::Duration::minutes(10),
         ));
@@ -5241,6 +5360,25 @@ mod watch_tests {
         model
     }
 
+    /// Тексты сегодняшних уведомлений: по ним видно, каким вышел вид события.
+    fn texts(model: &BoardModel) -> Vec<&str> {
+        model
+            .notifications
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect()
+    }
+
+    fn with_priority(mut issue: Issue, title: &str) -> Issue {
+        issue.priority = Some(EntityRef::new("3", "normal", title));
+        issue
+    }
+
+    fn with_deadline(mut issue: Issue, date: (i32, u32, u32)) -> Issue {
+        issue.deadline = chrono::NaiveDate::from_ymd_opt(date.0, date.1, date.2);
+        issue
+    }
+
     #[test]
     fn first_check_only_remembers_state() {
         let mut model = model();
@@ -5249,6 +5387,11 @@ mod watch_tests {
 
         assert!(model.notifications.is_empty(), "первый раз не шумим");
         assert_eq!(model.config.watch.len(), 1);
+        assert_eq!(
+            model.config.watch_version,
+            crate::config::WATCH_SNAPSHOT_VERSION,
+            "формат снимка записан"
+        );
         assert!(model.config.last_watch.is_some());
         assert!(matches!(effects.as_slice(), [Effect::Persist]));
     }
@@ -5256,7 +5399,7 @@ mod watch_tests {
     #[test]
     fn new_comment_and_status_change_are_reported() {
         let mut model = model();
-        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 1, Some("me"))]);
 
         model.apply_watch(vec![issue(
             "A-1",
@@ -5265,11 +5408,7 @@ mod watch_tests {
             Some("me"),
         )]);
 
-        let texts: Vec<&str> = model
-            .notifications
-            .iter()
-            .map(|item| item.text.as_str())
-            .collect();
+        let texts = texts(&model).to_vec();
         assert!(
             texts.contains(&"Новый комментарий"),
             "комментарий: {texts:?}"
@@ -5281,22 +5420,55 @@ mod watch_tests {
         assert_eq!(model.unread_notifications(), 2);
     }
 
+    /// Главная причина жалобы «на любое обновление пишет, что назначили
+    /// задачу»: ответ проверки содержит только изменившиеся задачи, поэтому
+    /// задача, которую правили после паузы в опросе, приходила как новая.
     #[test]
-    fn assignment_is_reported_once() {
+    fn change_after_a_gap_keeps_its_kind() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        // Проверка, в ответ которой задача не попала: за последние 10 минут
+        // её не меняли, и снимок прошлой версии её бы потерял.
+        model.apply_watch(Vec::new());
+        assert_eq!(model.config.watch.len(), 1, "снимок переживает проверку");
+
+        model.apply_watch(vec![issue(
+            "A-1",
+            ("inProgress", "В работе"),
+            0,
+            Some("me"),
+        )]);
+
+        assert_eq!(
+            texts(&model),
+            vec!["Статус: Открыт → В работе"],
+            "изменение статуса не должно выглядеть назначением"
+        );
+    }
+
+    #[test]
+    fn assignment_to_me_is_named() {
         let mut model = model();
 
         model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("other"))]);
         model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
 
-        let texts: Vec<&str> = model
-            .notifications
-            .iter()
-            .map(|item| item.text.as_str())
-            .collect();
-        assert!(
-            texts.iter().any(|text| text.starts_with("Исполнитель:")),
-            "смена исполнителя: {texts:?}"
+        assert_eq!(
+            texts(&model),
+            vec!["Вам назначили задачу"],
+            "смена исполнителя на себя"
         );
+    }
+
+    #[test]
+    fn task_taken_off_me_is_reported() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("other"))]);
+
+        assert_eq!(texts(&model), vec!["Задачу сняли с вас"]);
     }
 
     #[test]
@@ -5312,6 +5484,60 @@ mod watch_tests {
         );
     }
 
+    /// Задача из наблюдения впервые попала в ответ: что именно изменилось,
+    /// Трекер не рассказывает, поэтому вид события честно общий.
+    #[test]
+    fn first_sight_of_a_followed_issue_is_a_generic_change() {
+        let mut model = model();
+        model.apply_watch(Vec::new());
+
+        model.apply_watch(vec![issue("A-2", ("open", "Открыт"), 3, Some("other"))]);
+
+        assert_eq!(texts(&model), vec!["Изменения в задаче"]);
+    }
+
+    #[test]
+    fn priority_deadline_and_title_changes_are_reported() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        let mut renamed =
+            with_priority(issue("A-1", ("open", "Открыт"), 0, Some("me")), "Критичный");
+        renamed.summary = "Другое название".to_owned();
+        model.apply_watch(vec![with_deadline(renamed, (2026, 12, 20))]);
+
+        let texts = texts(&model).to_vec();
+        assert!(
+            texts.contains(&"Приоритет: без приоритета → Критичный"),
+            "приоритет: {texts:?}"
+        );
+        assert!(texts.contains(&"Срок: 20.12.2026"), "срок: {texts:?}");
+        assert!(texts.contains(&"Заголовок изменён"), "заголовок: {texts:?}");
+    }
+
+    #[test]
+    fn deadline_removal_is_reported() {
+        let mut model = model();
+        model.apply_watch(vec![with_deadline(
+            issue("A-1", ("open", "Открыт"), 0, Some("me")),
+            (2026, 12, 20),
+        )]);
+
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+
+        assert_eq!(texts(&model), vec!["Срок снят"]);
+    }
+
+    #[test]
+    fn several_new_comments_are_counted() {
+        let mut model = model();
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 1, Some("me"))]);
+
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 4, Some("me"))]);
+
+        assert_eq!(texts(&model), vec!["Новых комментариев: 3"]);
+    }
+
     #[test]
     fn nothing_changed_gives_no_notifications() {
         let mut model = model();
@@ -5320,6 +5546,98 @@ mod watch_tests {
         model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 1, Some("me"))]);
 
         assert!(model.notifications.is_empty());
+    }
+
+    /// Снимок старого формата не знает о новых полях: по нему любое изменение
+    /// приоритета или срока выглядело бы настоящим.
+    #[test]
+    fn old_snapshot_format_is_only_remembered() {
+        let mut model = model();
+        model.config.last_watch = Some("2026-12-09 10:00:00".to_owned());
+        model.config.watch_version = 1;
+        model.config.watch = vec![
+            WatchedIssue {
+                key: "A-1".to_owned(),
+                status: "open".to_owned(),
+                status_display: "Открыт".to_owned(),
+                assignee: Some("me".to_owned()),
+                comments: 0,
+                ..WatchedIssue::default()
+            },
+            WatchedIssue {
+                key: "A-2".to_owned(),
+                status: "open".to_owned(),
+                status_display: "Открыт".to_owned(),
+                assignee: Some("me".to_owned()),
+                comments: 0,
+                ..WatchedIssue::default()
+            },
+        ];
+
+        model.apply_watch(vec![with_priority(
+            with_deadline(
+                issue("A-1", ("inProgress", "В работе"), 1, Some("me")),
+                (2026, 12, 20),
+            ),
+            "Критичный",
+        )]);
+
+        assert!(
+            model.notifications.is_empty(),
+            "после обновления не шумим: {:?}",
+            texts(&model)
+        );
+        assert_eq!(
+            model.config.watch_version,
+            crate::config::WATCH_SNAPSHOT_VERSION
+        );
+        assert_eq!(
+            model.config.watch.len(),
+            1,
+            "старый снимок заменён, а не дополнен: у его записей нет новых полей"
+        );
+        let saved = &model.config.watch[0];
+        assert_eq!(saved.key, "A-1");
+        assert_eq!(saved.status, "inProgress");
+        assert_eq!(saved.priority.as_deref(), Some("normal"));
+        assert_eq!(saved.deadline.as_deref(), Some("2026-12-20"));
+    }
+
+    /// Снимок не растёт бесконечно: давно не попадавшиеся задачи уходят.
+    #[test]
+    fn snapshot_is_capped() {
+        let mut model = model();
+        let watched = WATCH_SNAPSHOT_LIMIT - 100;
+        let first: Vec<Issue> = (0..watched)
+            .map(|index| issue(&format!("A-{index}"), ("open", "Открыт"), 0, Some("me")))
+            .collect();
+        model.apply_watch(first);
+        assert_eq!(model.config.watch.len(), watched);
+
+        // Вторая проверка приносит столько же новых задач: вместе их больше
+        // предела, и уходят как раз давно не попадавшиеся.
+        let fresh: Vec<Issue> = (0..watched)
+            .map(|index| issue(&format!("B-{index}"), ("open", "Открыт"), 0, Some("me")))
+            .collect();
+        model.apply_watch(fresh);
+
+        assert_eq!(model.config.watch.len(), WATCH_SNAPSHOT_LIMIT);
+        let keys: Vec<&str> = model
+            .config
+            .watch
+            .iter()
+            .map(|item| item.key.as_str())
+            .collect();
+        let newest = format!("B-{}", watched - 1);
+        assert!(keys.contains(&newest.as_str()), "свежие задачи остаются");
+        assert!(
+            keys.contains(&"A-0"),
+            "старые уходят только при переполнении"
+        );
+        assert!(
+            !keys.contains(&"A-199"),
+            "давно не попадавшиеся задачи вытеснены"
+        );
     }
 
     #[test]
