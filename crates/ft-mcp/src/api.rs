@@ -110,13 +110,7 @@ impl TrackerApi {
 impl Api for TrackerApi {
     fn issues(&self, query: &IssuesQuery) -> Result<Vec<Issue>, String> {
         let text = match query.text.as_deref().map(str::trim) {
-            Some(text) if !text.is_empty() => {
-                let text = escape_query(text);
-                format!(
-                    "Boards: {board} AND (Summary: \"{text}\" OR Description: \"{text}\" OR Comment: \"{text}\")",
-                    board = query.board_id
-                )
-            }
+            Some(text) if !text.is_empty() => search_query(query.board_id, &escape_query(text)),
             _ => format!("Boards: {}", query.board_id),
         };
 
@@ -199,6 +193,17 @@ fn describe(error: ApiError) -> String {
     format!("{error}. {}", error.user_hint())
 }
 
+/// Запрос поиска задач доски: заголовок, описание, комментарии и ключ.
+///
+/// `Key:` Трекер сравнивает только с точным ключом, поэтому номер задачи сам
+/// по себе («1362») так не находится — инструменту передают полный ключ.
+fn search_query(board_id: u64, text: &str) -> String {
+    format!(
+        "Boards: {board_id} AND (Summary: \"{text}\" OR Description: \"{text}\" \
+         OR Comment: \"{text}\" OR Key: \"{text}\")"
+    )
+}
+
 /// Экранирует текст для языка запросов Трекера.
 ///
 /// Кавычки и обратная косая черта ломают строку запроса, переводы строк в
@@ -224,6 +229,17 @@ mod tests {
     fn query_text_is_escaped() {
         assert_eq!(escape_query(r#"кавычка "тут""#), r#"кавычка \"тут\""#);
         assert_eq!(escape_query("строка\nвторая"), "строка вторая");
+    }
+
+    #[test]
+    fn search_query_finds_the_key_too() {
+        let query = search_query(63, "BACKEND-1362");
+
+        assert_eq!(
+            query,
+            "Boards: 63 AND (Summary: \"BACKEND-1362\" OR Description: \"BACKEND-1362\" \
+             OR Comment: \"BACKEND-1362\" OR Key: \"BACKEND-1362\")"
+        );
     }
 
     #[test]

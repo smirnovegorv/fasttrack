@@ -316,13 +316,31 @@ fn watch_moment(moment: chrono::DateTime<chrono::Local>) -> String {
     moment.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Насколько хорошо задача отвечает на запрос: 0 — заголовок, 1 — текст,
-/// 2 — комментарии, 3 — исполнитель.
+/// Отвечает ли ключ задачи на введённый текст: сам ключ или его номер.
+///
+/// Трекер ищет по `Key:` только точный ключ, а пользователь часто вводит один
+/// номер: «1362» вместо `BACKEND-1362`. Сравнение с ключом повторяет это
+/// правило, чтобы найденная по номеру задача не терялась при расстановке.
+fn key_answers(key: &IssueKey, needle: &str) -> bool {
+    let key = key.as_str().to_lowercase();
+    if key == needle {
+        return true;
+    }
+
+    let digits = !needle.is_empty() && needle.chars().all(|character| character.is_ascii_digit());
+    digits
+        && key
+            .rsplit_once('-')
+            .is_some_and(|(_, number)| number == needle)
+}
+
+/// Насколько хорошо задача отвечает на запрос: 0 — ключ или заголовок,
+/// 1 — текст, 2 — комментарии, 3 — исполнитель.
 ///
 /// Комментарии проверяет сервер: в ответе их нет, поэтому всё, что нашлось
 /// не по видимым полям, считается совпадением в комментариях.
 fn search_rank(issue: &Issue, needle: &str) -> u8 {
-    if issue.summary.to_lowercase().contains(needle) {
+    if key_answers(&issue.key, needle) || issue.summary.to_lowercase().contains(needle) {
         0
     } else if issue.description.to_lowercase().contains(needle) {
         1
@@ -953,11 +971,32 @@ impl BoardModel {
         }
 
         self.status = Status::Loading;
+        let keys = self.key_matches(&text);
         vec![Effect::Worker(Command::SearchBoard {
             board_id,
             text,
+            keys,
             request_id,
         })]
+    }
+
+    /// Полные ключи задач доски для введённого номера.
+    ///
+    /// `Key:` в языке запросов Трекера сравнивает только точный ключ, поэтому
+    /// «1362» само по себе не находит `BACKEND-1362`. Номер разрешаем по уже
+    /// загруженной доске: карточка на экране есть, и пользователь ждёт её,
+    /// а не пустой список.
+    fn key_matches(&self, text: &str) -> Vec<IssueKey> {
+        let needle = text.trim().to_lowercase();
+        if needle.is_empty() || !needle.chars().all(|character| character.is_ascii_digit()) {
+            return Vec::new();
+        }
+
+        self.board_issues
+            .iter()
+            .filter(|issue| key_answers(&issue.key, &needle))
+            .map(|issue| issue.key.clone())
+            .collect()
     }
 
     /// Показываются ли сейчас результаты поиска.
@@ -3307,9 +3346,63 @@ mod search_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::SearchBoard { board_id: 5, text, request_id: 2 })] if text == "рельеф"
+            [Effect::Worker(Command::SearchBoard { board_id: 5, text, request_id: 2, .. })] if text == "рельеф"
         ));
         assert!(model.is_searching());
+    }
+
+    #[test]
+    fn number_search_is_resolved_to_the_full_key() {
+        let mut model = model();
+        model.on_event(Event::BoardRefreshed {
+            board_id: 5,
+            issues: vec![
+                issue("A-1", "Рельеф участка", "", None),
+                issue("BACKEND-1362", "Не хватает локализации моделей", "", None),
+            ],
+        });
+
+        let effects = model.search("1362");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Worker(Command::SearchBoard { text, keys, .. })]
+                    if text == "1362"
+                        && keys.len() == 1
+                        && keys[0].as_str() == "BACKEND-1362"
+            ),
+            "номер ключа должен разрешиться по загруженной доске: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn key_match_ranks_above_comment_matches() {
+        let mut model = model();
+        model.search("1362");
+
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![
+                issue("A-1", "Ничего", "", None),
+                issue("BACKEND-1362", "Не хватает локализации моделей", "", None),
+            ],
+        });
+
+        assert_eq!(
+            model.issues[0].key.as_str(),
+            "BACKEND-1362",
+            "задача, найденная по ключу, стоит первой"
+        );
+    }
+
+    #[test]
+    fn key_answer_accepts_the_full_key_and_its_number() {
+        assert!(key_answers(&key("BACKEND-1362"), "backend-1362"));
+        assert!(key_answers(&key("BACKEND-1362"), "1362"));
+        assert!(!key_answers(&key("BACKEND-1362"), "1363"));
+        assert!(!key_answers(&key("BACKEND-1362"), ""));
     }
 
     #[test]

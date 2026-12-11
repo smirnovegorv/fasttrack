@@ -52,6 +52,32 @@ fn board_query(board_id: u64) -> String {
     format!("Boards: {board_id}")
 }
 
+/// Запрос поиска по доске.
+///
+/// `Key:` в языке запросов Трекера сравнивает только точный ключ, поэтому
+/// сам текст туда тоже попадает: набранный полностью `BACKEND-1362` находится
+/// без всякой догадки. Номер, введённый отдельно («1362»), модель разрешает
+/// по загруженной доске и передаёт полные ключи в [`Command::SearchBoard`].
+fn search_query(board_id: u64, text: &str, keys: &[IssueKey]) -> String {
+    let quoted = text.replace('"', "");
+    let mut terms = vec![
+        format!("Summary: \"{quoted}\""),
+        format!("Description: \"{quoted}\""),
+        format!("Comment: \"{quoted}\""),
+        format!("Assignee: \"{quoted}\""),
+        format!("Key: \"{quoted}\""),
+    ];
+
+    for key in keys {
+        // Полный ключ, совпавший с текстом, уже есть в запросе.
+        if !key.as_str().eq_ignore_ascii_case(&quoted) {
+            terms.push(format!("Key: \"{key}\""));
+        }
+    }
+
+    format!("Boards: {board_id} AND ({})", terms.join(" OR "))
+}
+
 /// Поля результата поиска: описание нужно для расстановки по важности.
 const SEARCH_FIELDS: [&str; 13] = [
     "key",
@@ -145,10 +171,12 @@ pub enum Command {
         name: String,
     },
     /// Найти задачи доски по тексту: заголовок, описание, комментарии,
-    /// исполнитель.
+    /// исполнитель и ключ.
     SearchBoard {
         board_id: u64,
         text: String,
+        /// Полные ключи, которые модель разрешила из введённого номера.
+        keys: Vec<IssueKey>,
         /// Номер запроса: ответ на устаревший поиск модель отбрасывает.
         request_id: u64,
     },
@@ -1095,20 +1123,14 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
         Command::SearchBoard {
             board_id,
             text,
+            keys,
             request_id,
         } => {
             if snapshot.board.as_ref().map(|board| board.id) != Some(board_id) {
                 return;
             }
 
-            let quoted = text.replace('"', "");
-            let query = format!(
-                "Boards: {board_id} AND (Summary: \"{quoted}\" \
-                 OR Description: \"{quoted}\" OR Comment: \"{quoted}\" \
-                 OR Assignee: \"{quoted}\")"
-            );
-
-            let search = IssueQuery::new(query)
+            let search = IssueQuery::new(search_query(board_id, &text, &keys))
                 .per_page(SEARCH_PAGE_SIZE)
                 .fields(SEARCH_FIELDS)
                 .expand(["sfDecoration"]);
@@ -1822,11 +1844,37 @@ mod tests {
     }
 
     #[test]
+    fn search_query_looks_for_the_key_too() {
+        let keys = vec![IssueKey::parse("BACKEND-1362").expect("ключ")];
+
+        assert_eq!(
+            search_query(63, "1362", &keys),
+            "Boards: 63 AND (Summary: \"1362\" OR Description: \"1362\" \
+             OR Comment: \"1362\" OR Assignee: \"1362\" OR Key: \"1362\" \
+             OR Key: \"BACKEND-1362\")"
+        );
+    }
+
+    #[test]
+    fn search_query_does_not_repeat_the_typed_key() {
+        let keys = vec![IssueKey::parse("BACKEND-1362").expect("ключ")];
+
+        assert_eq!(
+            search_query(63, "backend-1362", &keys)
+                .matches("Key:")
+                .count(),
+            1,
+            "полный ключ, совпавший с текстом, попадает в запрос один раз"
+        );
+    }
+
+    #[test]
     fn user_requests_are_not_routed_to_background() {
         assert!(!is_background(&Command::LoadIssue { key: key() }));
         assert!(!is_background(&Command::SearchBoard {
             board_id: 1,
             text: "рельеф".to_owned(),
+            keys: Vec::new(),
             request_id: 1,
         }));
         assert!(!is_background(&Command::SetSummary {
