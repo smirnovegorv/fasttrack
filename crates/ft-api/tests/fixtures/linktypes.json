@@ -1,0 +1,20 @@
+[
+  {
+    "self": "https://api.tracker.yandex.net/v3/linktypes/relates",
+    "id": "relates",
+    "inward": "Связана с",
+    "outward": "Связана с"
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/linktypes/dependsOn",
+    "id": "dependsOn",
+    "inward": "Зависит от",
+    "outward": "От неё зависит"
+  },
+  {
+    "self": "https://api.tracker.yandex.net/v3/linktypes/subtask",
+    "id": "subtask",
+    "inward": "Подзадача",
+    "outward": "Родительская задача"
+  }
+]

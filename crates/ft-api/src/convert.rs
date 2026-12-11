@@ -6,12 +6,12 @@
 
 use ft_core::{
     Attachment, Board, BoardColumn, Comment, Cover, EntityRef, Issue, IssueKey, Link,
-    LinkDirection, Transition, User,
+    LinkDirection, LinkType, Transition, User,
 };
 
 use crate::dto::{
     self, AttachmentDto, BoardColumnDto, BoardDto, CommentDto, DecorationDto, EntityDto, IssueDto,
-    LinkDto, TransitionDto, UserDto,
+    LinkDto, LinkTypeDto, TransitionDto, UserDto,
 };
 use crate::error::ApiError;
 
@@ -218,12 +218,9 @@ pub fn link(dto: LinkDto) -> Option<Link> {
                 LinkDirection::Inward => kind.inward.clone(),
                 LinkDirection::Outward => kind.outward.clone(),
             };
-            let label = if label.is_empty() {
-                kind.id.clone()
-            } else {
-                label
-            };
-            (kind.id.clone(), label)
+            let key = kind.key_or_id();
+            let label = if label.is_empty() { key.clone() } else { label };
+            (key, label)
         }
         None => (String::new(), String::new()),
     };
@@ -235,6 +232,21 @@ pub fn link(dto: LinkDto) -> Option<Link> {
         label,
         target_key,
         target_summary: object.display_name(),
+    })
+}
+
+/// Тип связи из справочника организации.
+///
+/// Возвращает `None` для записи без ключа: показать её в списке нельзя.
+pub fn link_type(dto: LinkTypeDto) -> Option<LinkType> {
+    let key = dto.key_or_id();
+    if key.is_empty() {
+        return None;
+    }
+    Some(LinkType {
+        key,
+        inward: dto.inward,
+        outward: dto.outward,
     })
 }
 
@@ -417,6 +429,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(link(dto).unwrap().label, "relates");
+    }
+
+    #[test]
+    fn link_type_uses_key_when_id_is_missing() {
+        let dto: LinkTypeDto = serde_json::from_str(
+            r#"{"key":"dependsOn","inward":"Зависит от","outward":"От неё зависит"}"#,
+        )
+        .unwrap();
+        let kind = link_type(dto).expect("тип разобран");
+        assert_eq!(kind.key, "dependsOn");
+        assert_eq!(kind.title(), "Зависит от");
+    }
+
+    #[test]
+    fn link_type_without_any_key_is_skipped() {
+        let dto: LinkTypeDto = serde_json::from_str(r#"{"inward":"Связь"}"#).unwrap();
+        assert!(link_type(dto).is_none());
     }
 }
 

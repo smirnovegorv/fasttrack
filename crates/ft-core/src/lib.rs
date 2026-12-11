@@ -17,7 +17,7 @@ pub use board::{Board, BoardColumn, BoardGrouping, ColumnGroup};
 pub use cover::Cover;
 pub use entity::EntityRef;
 pub use error::DomainError;
-pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, Transition};
+pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, LinkType, Transition};
 pub use user::User;
 
 /// Адрес веб-версии Трекера. Задачи открываются по `{WEB_BASE}/{ключ}`.

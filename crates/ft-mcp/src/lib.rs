@@ -8,12 +8,14 @@
 //! - [`link`] — единственная связь с приложением;
 //! - [`api`] — доступ к Трекеру, заменяемый заглушкой в тестах;
 //! - [`toolbox`] — правила инструментов;
+//! - [`refs`] — ссылки на вложения в разметке YFM;
 //! - [`format`] — текст ответов для модели;
 //! - [`server`] — протокол и HTTP (`rmcp` + axum).
 
 pub mod api;
 pub mod format;
 pub mod link;
+pub mod refs;
 pub mod scan;
 pub mod server;
 pub mod toolbox;

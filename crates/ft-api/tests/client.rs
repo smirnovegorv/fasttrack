@@ -231,6 +231,50 @@ fn board_columns_contain_statuses() {
 }
 
 #[test]
+fn queues_are_parsed_from_the_queue_list() {
+    let transport = FakeTransport::ok("queues.json");
+    let probe = transport.clone();
+    let queues = cloud_client(transport).queues().expect("ответ разбирается");
+
+    assert_eq!(queues.len(), 2);
+    assert_eq!(queues[0].key, "ARCHGAN");
+    assert_eq!(queues[0].display, "Генератор озеленения");
+    assert_eq!(queues[1].key, "BACKEND");
+
+    let request = probe.last_request();
+    assert_eq!(request.method.as_str(), "GET");
+    assert!(
+        request
+            .url
+            .starts_with("https://api.tracker.yandex.net/v3/queues?"),
+        "{}",
+        request.url
+    );
+    assert!(request.url.contains("perPage=100"));
+    assert!(request.url.contains("page=1"));
+}
+
+#[test]
+fn link_types_carry_names_from_both_sides() {
+    let transport = FakeTransport::ok("linktypes.json");
+    let probe = transport.clone();
+    let types = cloud_client(transport)
+        .link_types()
+        .expect("ответ разбирается");
+
+    assert_eq!(types.len(), 3);
+    assert_eq!(types[1].key, "dependsOn");
+    assert_eq!(types[1].inward, "Зависит от");
+    assert_eq!(types[1].outward, "От неё зависит");
+    assert_eq!(types[1].title(), "Зависит от");
+
+    assert_eq!(
+        probe.last_request().url,
+        "https://api.tracker.yandex.net/v3/linktypes"
+    );
+}
+
+#[test]
 fn search_passes_projection_in_query_string_and_text_in_body() {
     let transport = FakeTransport::ok("issues_search.json");
     let probe = transport.clone();

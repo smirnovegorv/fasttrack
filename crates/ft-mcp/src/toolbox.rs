@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
 use ft_api::{AttachmentUpload, IssuePatch, NewIssue};
-use ft_core::{Attachment, Board, EntityRef, IssueKey, Transition, User};
+use ft_core::{Attachment, Board, Comment, EntityRef, IssueKey, LinkType, Transition, User};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::api::{Api, IssuesQuery};
-use crate::format::{self, TaskView};
+use crate::format::{self, DictionaryView, TaskView};
 use crate::link::{AppLink, Change};
-use crate::scan;
+use crate::{refs, scan};
 
 /// Больше этой стороны картинку не отдаём: скриншот 4K иначе съедает
 /// контекст целиком.
@@ -81,6 +81,9 @@ pub struct UpdateTaskArgs {
     pub issue_type: Option<String>,
     /// Срок в формате ГГГГ-ММ-ДД. Пустая строка снимает срок.
     pub deadline: Option<String>,
+    /// Родительская задача: полный ключ, например ARCHGAN-5.
+    /// Пустая строка снимает родителя.
+    pub parent: Option<String>,
     /// Значение строки «Версия» из task: защита от затирания чужой правки.
     pub if_updated: Option<String>,
 }
@@ -125,6 +128,73 @@ pub struct CreateTaskArgs {
     pub issue_type: Option<String>,
     /// Срок в формате ГГГГ-ММ-ДД.
     pub deadline: Option<String>,
+    /// Родительская задача: полный ключ, например ARCHGAN-5.
+    pub parent: Option<String>,
+}
+
+/// Параметры инструмента `dictionaries`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct DictionariesArgs {
+    /// Что показать: users, priorities, issue_types, queues, link_types
+    /// или all. По умолчанию all.
+    pub kind: Option<String>,
+    /// Фильтр по названию, ключу или логину.
+    pub query: Option<String>,
+    /// Сколько строк показать в каждом разделе: от 1 до 200, по умолчанию 50.
+    pub limit: Option<u32>,
+}
+
+/// Параметры инструмента `add_link`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddLinkArgs {
+    /// Ключ задачи, от которой ставится связь.
+    pub key: String,
+    /// Тип связи: ключ или название из dictionaries (kind="link_types"),
+    /// например relates, depends on или «зависит от».
+    pub relationship: String,
+    /// Ключ второй задачи, например ARCHGAN-7.
+    pub target: String,
+}
+
+/// Параметры инструмента `remove_link`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct RemoveLinkArgs {
+    /// Ключ задачи.
+    pub key: String,
+    /// Связь: её id из task («5» или «link-5») либо ключ второй задачи.
+    pub link: String,
+}
+
+/// Параметры инструмента `attach`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AttachArgs {
+    /// Ключ задачи.
+    pub key: String,
+    /// Абсолютные пути к файлам.
+    pub files: Vec<String>,
+    /// Комментарий, к которому добавить ссылки: id из task (например, 1791).
+    /// Без него ссылки добавляются в описание задачи.
+    pub comment_id: Option<String>,
+}
+
+/// Параметры инструмента `remove_attachment`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct RemoveAttachmentArgs {
+    /// Ключ задачи.
+    pub key: String,
+    /// Вложение: «att-1638» или номер «1638» из ответа task.
+    pub attachment: String,
+}
+
+/// Параметры инструмента `replace_attachment`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ReplaceAttachmentArgs {
+    /// Ключ задачи.
+    pub key: String,
+    /// Старое вложение: «att-1638» или номер.
+    pub attachment: String,
+    /// Абсолютный путь к новому файлу.
+    pub file: String,
 }
 
 /// Что вернул инструмент.
@@ -328,6 +398,105 @@ impl Toolbox {
                 limit,
                 args.column.as_deref(),
             )))
+        })
+    }
+
+    /// Кто работает под учётной записью приложения.
+    pub fn me(&self) -> Result<ToolOutcome, ToolError> {
+        self.run("me", "текущий пользователь", || {
+            let user = self.api.me()?;
+            let organization = self
+                .link
+                .credentials()
+                .map(|credentials| credentials.organization.id);
+            Ok(ToolOutcome::text(format::me(
+                &user,
+                organization.as_deref(),
+            )))
+        })
+    }
+
+    /// Справочники организации.
+    pub fn dictionaries(&self, args: &DictionariesArgs) -> Result<ToolOutcome, ToolError> {
+        let target = args.kind.clone().unwrap_or_else(|| "все".to_owned());
+        self.run("dictionaries", target, || {
+            let kind = DictionaryKind::parse(args.kind.as_deref())?;
+            let limit = usize::try_from(args.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(200);
+            let filter = non_empty(args.query.as_deref());
+
+            let users = if kind.users {
+                Some(self.api.users()?)
+            } else {
+                None
+            };
+            let priorities = if kind.priorities {
+                Some(self.api.priorities()?)
+            } else {
+                None
+            };
+            let issue_types = if kind.issue_types {
+                Some(self.api.issue_types()?)
+            } else {
+                None
+            };
+            let queues = if kind.queues {
+                Some(self.api.queues()?)
+            } else {
+                None
+            };
+            let (link_types, link_types_note) = if kind.link_types {
+                (Some(link_relationships()), None::<String>)
+            } else {
+                (None, None)
+            };
+
+            Ok(ToolOutcome::text(format::dictionaries(&DictionaryView {
+                users: users.as_deref(),
+                priorities: priorities.as_deref(),
+                issue_types: issue_types.as_deref(),
+                queues: queues.as_deref(),
+                link_types: link_types.as_deref(),
+                link_types_note: link_types_note.as_deref(),
+                filter,
+                limit,
+            })))
+        })
+    }
+
+    /// Добавляет связь между задачами.
+    pub fn add_link(&self, args: &AddLinkArgs) -> Result<ToolOutcome, ToolError> {
+        let target = format!("{} → {}", args.key, args.target);
+        self.run("add_link", target, || self.add_link_impl(args))
+    }
+
+    /// Удаляет связь между задачами.
+    pub fn remove_link(&self, args: &RemoveLinkArgs) -> Result<ToolOutcome, ToolError> {
+        let target = format!("{} / {}", args.key, args.link);
+        self.run("remove_link", target, || self.remove_link_impl(args))
+    }
+
+    /// Прикладывает файлы к описанию или существующему комментарию.
+    pub fn attach(&self, args: &AttachArgs) -> Result<ToolOutcome, ToolError> {
+        let target = args.key.clone();
+        self.run("attach", target, || self.attach_impl(args))
+    }
+
+    /// Удаляет вложение и ссылки на него.
+    pub fn remove_attachment(&self, args: &RemoveAttachmentArgs) -> Result<ToolOutcome, ToolError> {
+        let target = format!("{} / {}", args.key, args.attachment);
+        self.run("remove_attachment", target, || {
+            self.remove_attachment_impl(args)
+        })
+    }
+
+    /// Заменяет вложение, сохраняя ссылки в тексте.
+    pub fn replace_attachment(
+        &self,
+        args: &ReplaceAttachmentArgs,
+    ) -> Result<ToolOutcome, ToolError> {
+        let target = format!("{} / {}", args.key, args.attachment);
+        self.run("replace_attachment", target, || {
+            self.replace_attachment_impl(args)
         })
     }
 
@@ -613,7 +782,7 @@ impl Toolbox {
                 patch = patch.clear_assignee();
                 changed.push("исполнитель снят".to_owned());
             } else {
-                let (login, display) = resolve_user(&self.api.users()?, assignee)?;
+                let (login, display) = self.resolve_assignee(assignee)?;
                 patch = patch.assignee(login);
                 changed.push(format!("исполнитель → {display}"));
             }
@@ -650,10 +819,21 @@ impl Toolbox {
                 changed.push(format!("срок → {deadline}"));
             }
         }
+        if let Some(parent) = args.parent.as_deref() {
+            let parent = parent.trim();
+            if parent.is_empty() {
+                patch = patch.clear_parent();
+                changed.push("родитель снят".to_owned());
+            } else {
+                let parent = parse_parent(&key, parent)?;
+                patch = patch.parent(parent.as_str());
+                changed.push(format!("родитель → {parent}"));
+            }
+        }
         if changed.is_empty() {
             return Err(ToolError::new(
                 "нечего менять: передайте хотя бы одно из полей summary, description, \
-                 assignee, priority, issue_type, deadline",
+                 assignee, priority, issue_type, deadline, parent",
             ));
         }
 
@@ -678,7 +858,7 @@ impl Toolbox {
 
         Ok(ToolOutcome::text(format!(
             "{key}: изменено — {}.\nЗаголовок: «{}»\nОписание: {} символов.\n\
-             Исполнитель: {} · Приоритет: {} · Тип: {} · Срок: {}",
+             Исполнитель: {} · Приоритет: {} · Тип: {} · Срок: {}\nРодитель: {}",
             changed.join(", "),
             updated.summary,
             updated.description.chars().count(),
@@ -700,7 +880,12 @@ impl Toolbox {
             updated
                 .deadline
                 .map(|deadline| deadline.format("%d.%m.%Y").to_string())
-                .unwrap_or_else(|| "—".to_owned())
+                .unwrap_or_else(|| "—".to_owned()),
+            updated
+                .parent
+                .as_ref()
+                .map(|parent| format!("{} ({})", parent.key, parent.display))
+                .unwrap_or_else(|| "нет".to_owned())
         )))
     }
 
@@ -785,7 +970,7 @@ impl Toolbox {
             draft = draft.description(description);
         }
         if let Some(assignee) = non_empty(args.assignee.as_deref()) {
-            let (login, _) = resolve_user(&self.api.users()?, assignee)?;
+            let (login, _) = self.resolve_assignee(assignee)?;
             draft = draft.assignee(login);
         }
         if let Some(priority) = non_empty(args.priority.as_deref()) {
@@ -798,6 +983,9 @@ impl Toolbox {
         }
         if let Some(deadline) = non_empty(args.deadline.as_deref()) {
             draft = draft.deadline(parse_deadline(deadline)?);
+        }
+        if let Some(parent) = non_empty(args.parent.as_deref()) {
+            draft = draft.parent(parse_parent_key(parent)?.as_str());
         }
 
         let created = self.api.create_issue(&draft)?;
@@ -852,6 +1040,9 @@ impl Toolbox {
             created.summary,
             created.web_url()
         );
+        if let Some(parent) = &created.parent {
+            text.push_str(&format!("\nРодитель: {} ({})", parent.key, parent.display));
+        }
         if !uploaded.is_empty() {
             text.push_str(&format!(
                 "\nФайлов: {}. В описание добавлены ссылки:\n",
@@ -922,6 +1113,368 @@ impl Toolbox {
             comment.id,
             uploaded.len()
         )))
+    }
+
+    fn resolve_assignee(&self, input: &str) -> Result<(String, String), ToolError> {
+        if is_me(input) {
+            return login_of(&self.api.me()?);
+        }
+        resolve_user(&self.api.users()?, input)
+    }
+
+    fn add_link_impl(&self, args: &AddLinkArgs) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+        let key = parse_key(&args.key)?;
+        let target = parse_key(&args.target)?;
+        if key == target {
+            return Err(ToolError::new("нельзя связать задачу с самой собой"));
+        }
+
+        let relationship = resolve_relationship(&args.relationship)?;
+
+        let link = {
+            let _guard = self
+                .shared
+                .writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.api.add_link(&key, &relationship, target.as_str())?
+        };
+
+        self.link.changed(Change {
+            key: key.clone(),
+            action: "связь".to_owned(),
+        });
+
+        let kind = if link.label.trim().is_empty() {
+            relationship
+        } else {
+            link.label
+        };
+        Ok(ToolOutcome::text(format!(
+            "{key}: связь «{kind}» с {target} создана (id {})",
+            link.id
+        )))
+    }
+
+    fn remove_link_impl(&self, args: &RemoveLinkArgs) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+        let key = parse_key(&args.key)?;
+        let links = self.api.links(&key)?;
+        let input = args.link.trim().to_owned();
+
+        let link = if let Some(link) = links.iter().find(|link| link.id == link_id(&input)) {
+            link
+        } else {
+            let same: Vec<&ft_core::Link> = links
+                .iter()
+                .filter(|link| link.target_key.as_str() == input)
+                .collect();
+            match same.as_slice() {
+                [one] => *one,
+                [] => {
+                    return Err(ToolError::new(format!(
+                        "у задачи {key} нет связи «{input}». Есть: {}",
+                        link_options(&links)
+                    )));
+                }
+                many => {
+                    return Err(ToolError::new(format!(
+                        "с {input} несколько связей: {}. Укажите id",
+                        many.iter()
+                            .map(|link| format!("{} («{}»)", link.id, link.label))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+            }
+        };
+
+        {
+            let _guard = self
+                .shared
+                .writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.api.remove_link(&key, &link.id)?;
+        }
+
+        self.link.changed(Change {
+            key: key.clone(),
+            action: "связь".to_owned(),
+        });
+
+        Ok(ToolOutcome::text(format!(
+            "{key}: связь {} с {} удалена",
+            link.id, link.target_key
+        )))
+    }
+
+    fn attach_impl(&self, args: &AttachArgs) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+        let key = parse_key(&args.key)?;
+        if args.files.is_empty() {
+            return Err(ToolError::new(
+                "нечего прикладывать: передайте хотя бы один файл",
+            ));
+        }
+        let files = read_files(&args.files)?;
+
+        // Цель проверяем до загрузки: иначе файлы окажутся в задаче, а
+        // приложить их будет некуда.
+        enum Target {
+            Description(String),
+            Comment { id: String, text: String },
+        }
+
+        let target = match args.comment_id.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let id = normalize_comment_id(raw)?;
+                let comments = self.api.comments(&key)?;
+                let Some(comment) = comments.iter().find(|comment| comment.id == id) else {
+                    return Err(ToolError::new(format!(
+                        "у задачи {key} нет комментария {id}. Есть: {}",
+                        comment_options(&comments)
+                    )));
+                };
+                Target::Comment {
+                    id: comment.id.clone(),
+                    text: comment.text.clone(),
+                }
+            }
+            _ => Target::Description(self.api.issue(&key)?.description),
+        };
+
+        let mut uploaded = Vec::new();
+        for file in files {
+            match self.api.upload(
+                &key,
+                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
+            ) {
+                Ok(attachment) => uploaded.push(attachment),
+                Err(error) => {
+                    return Err(ToolError::new(format!(
+                        "файл «{}» не загрузился: {error}. Ссылки не добавлены{}",
+                        file.name,
+                        uploaded_note(&uploaded)
+                    )));
+                }
+            }
+        }
+
+        let references = attachment_references(&uploaded);
+        let where_to = match target {
+            Target::Description(text) => {
+                let body = append_references(&text, &references);
+                let _guard = self
+                    .shared
+                    .writes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = self.api.update(&key, &IssuePatch::new().description(body)) {
+                    return Err(ToolError::new(format!(
+                        "{key}: файлы загружены ({}), но ссылки в описание не добавлены: \
+                         {error}. Повторите attach",
+                        uploaded_lines(&uploaded)
+                    )));
+                }
+                "описание".to_owned()
+            }
+            Target::Comment { id, text } => {
+                let body = append_references(&text, &references);
+                let _guard = self
+                    .shared
+                    .writes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = self.api.update_comment(&key, &id, &body) {
+                    return Err(ToolError::new(format!(
+                        "{key}: файлы загружены ({}), но ссылки в комментарий {id} не \
+                         добавлены: {error}. Повторите attach",
+                        uploaded_lines(&uploaded)
+                    )));
+                }
+                format!("комментарий {id}")
+            }
+        };
+
+        self.link.changed(Change {
+            key: key.clone(),
+            action: "вложение".to_owned(),
+        });
+
+        Ok(ToolOutcome::text(format!(
+            "{key}: файлов загружено: {}. Ссылки добавлены в {where_to}.\n{}",
+            uploaded.len(),
+            uploaded_lines(&uploaded)
+        )))
+    }
+
+    fn remove_attachment_impl(
+        &self,
+        args: &RemoveAttachmentArgs,
+    ) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+        let key = parse_key(&args.key)?;
+        let attachments = self.api.attachments(&key)?;
+        let attachment = find_attachment(&key, &attachments, &args.attachment)?;
+
+        {
+            let _guard = self
+                .shared
+                .writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.api.remove_attachment(&key, &attachment.id)?;
+        }
+
+        let mut cleaned = Vec::new();
+        let mut failed = Vec::new();
+
+        // Ссылки убираем после удаления: если их не получится поправить,
+        // вложение всё равно уже удалено по просьбе агента, и об этом
+        // честно сказано в ответе.
+        match self.api.issue(&key) {
+            Ok(issue) => {
+                let (description, removed) = refs::remove(&issue.description, &attachment.id);
+                if removed > 0 {
+                    match self
+                        .api
+                        .update(&key, &IssuePatch::new().description(description))
+                    {
+                        Ok(_) => cleaned.push(format!("описание ({removed})")),
+                        Err(error) => failed.push(format!("описание: {error}")),
+                    }
+                }
+            }
+            Err(error) => failed.push(format!("описание не прочитано: {error}")),
+        }
+
+        match self.api.comments(&key) {
+            Ok(comments) => {
+                for comment in comments {
+                    let (text, removed) = refs::remove(&comment.text, &attachment.id);
+                    if removed == 0 {
+                        continue;
+                    }
+                    match self.api.update_comment(&key, &comment.id, &text) {
+                        Ok(_) => cleaned.push(format!("комментарий {}", comment.id)),
+                        Err(error) => {
+                            failed.push(format!("комментарий {} не обновлён: {error}", comment.id))
+                        }
+                    }
+                }
+            }
+            Err(error) => failed.push(format!("комментарии не прочитаны: {error}")),
+        }
+
+        self.link.changed(Change {
+            key: key.clone(),
+            action: "вложение".to_owned(),
+        });
+
+        let mut text = format!(
+            "{key}: вложение att-{} «{}» удалено",
+            attachment.id, attachment.name
+        );
+        if cleaned.is_empty() {
+            text.push_str(". Ссылок на него в тексте не было");
+        } else {
+            text.push_str(&format!(". Ссылки убраны: {}", cleaned.join(", ")));
+        }
+        if !failed.is_empty() {
+            text.push_str(&format!(
+                ". Не удалось обновить: {} — в этих местах остались битые ссылки",
+                failed.join("; ")
+            ));
+        }
+        Ok(ToolOutcome::text(text))
+    }
+
+    fn replace_attachment_impl(
+        &self,
+        args: &ReplaceAttachmentArgs,
+    ) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+        let key = parse_key(&args.key)?;
+        let files = read_files(std::slice::from_ref(&args.file))?;
+        let file = files
+            .into_iter()
+            .next()
+            .ok_or_else(|| ToolError::new("нужен файл для замены"))?;
+
+        let attachments = self.api.attachments(&key)?;
+        let old = find_attachment(&key, &attachments, &args.attachment)?;
+        let issue = self.api.issue(&key)?;
+        let comments = self.api.comments(&key)?;
+
+        let fresh = self.api.upload(
+            &key,
+            &AttachmentUpload::new(file.name, file.mime, file.bytes),
+        )?;
+        let reference = attachment_reference(&fresh);
+
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
+
+        let (description, in_description) = refs::replace(&issue.description, &old.id, &reference);
+        if in_description > 0 {
+            match self
+                .api
+                .update(&key, &IssuePatch::new().description(description))
+            {
+                Ok(_) => updated.push(format!("описание ({in_description})")),
+                Err(error) => failed.push(format!("описание: {error}")),
+            }
+        }
+
+        for comment in &comments {
+            let (text, replaced) = refs::replace(&comment.text, &old.id, &reference);
+            if replaced == 0 {
+                continue;
+            }
+            match self.api.update_comment(&key, &comment.id, &text) {
+                Ok(_) => updated.push(format!("комментарий {} ({replaced})", comment.id)),
+                Err(error) => {
+                    failed.push(format!("комментарий {} не обновлён: {error}", comment.id))
+                }
+            }
+        }
+
+        if !failed.is_empty() {
+            return Err(ToolError::new(format!(
+                "новый файл загружен как att-{}, но ссылки обновлены не все: {}. \
+                 Старое вложение att-{} оставлено, чтобы не оставить битые ссылки",
+                fresh.id,
+                failed.join("; "),
+                old.id
+            )));
+        }
+
+        {
+            let _guard = self
+                .shared
+                .writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.api.remove_attachment(&key, &old.id)?;
+        }
+
+        self.link.changed(Change {
+            key: key.clone(),
+            action: "вложение".to_owned(),
+        });
+
+        let mut text = format!(
+            "{key}: вложение att-{} «{}» заменено на att-{} «{}»",
+            old.id, old.name, fresh.id, fresh.name
+        );
+        if updated.is_empty() {
+            text.push_str(". В тексте ссылок на него не было");
+        } else {
+            text.push_str(&format!(". Ссылки обновлены: {}", updated.join(", ")));
+        }
+        Ok(ToolOutcome::text(text))
     }
 
     fn run<F>(
@@ -1016,6 +1569,337 @@ fn parse_key(text: &str) -> Result<IssueKey, ToolError> {
             "некорректный ключ задачи «{text}»: нужен вид ARCHGAN-142"
         ))
     })
+}
+
+/// Родительская задача: в отличие от key, номер без очереди не принимается.
+fn parse_parent_key(text: &str) -> Result<IssueKey, ToolError> {
+    IssueKey::parse(text).map_err(|_| {
+        ToolError::new(format!(
+            "родитель «{text}» — не ключ задачи: нужен полный ключ, например ARCHGAN-5"
+        ))
+    })
+}
+
+fn parse_parent(child: &IssueKey, text: &str) -> Result<IssueKey, ToolError> {
+    let parent = parse_parent_key(text)?;
+    if *child == parent {
+        return Err(ToolError::new("задача не может быть родителем самой себе"));
+    }
+    Ok(parent)
+}
+
+/// Что понимать под `@me` и «я» в поле исполнителя.
+fn is_me(value: &str) -> bool {
+    let value = value.trim().to_lowercase();
+    value == "@me" || value == "я"
+}
+
+/// Какие справочники запросил инструмент.
+#[derive(Clone, Copy, Debug, Default)]
+struct DictionaryKind {
+    users: bool,
+    priorities: bool,
+    issue_types: bool,
+    queues: bool,
+    link_types: bool,
+}
+
+impl DictionaryKind {
+    fn all() -> Self {
+        Self {
+            users: true,
+            priorities: true,
+            issue_types: true,
+            queues: true,
+            link_types: true,
+        }
+    }
+
+    fn parse(value: Option<&str>) -> Result<Self, ToolError> {
+        let Some(value) = non_empty(value) else {
+            return Ok(Self::all());
+        };
+        let kind = match value.to_lowercase().as_str() {
+            "all" | "все" | "всё" | "справочники" => Self::all(),
+            "users" | "user" | "сотрудники" | "пользователи" | "люди" => {
+                Self {
+                    users: true,
+                    ..Self::default()
+                }
+            }
+            "priorities" | "priority" | "приоритеты" => Self {
+                priorities: true,
+                ..Self::default()
+            },
+            "issue_types" | "types" | "типы" | "типы задач" => Self {
+                issue_types: true,
+                ..Self::default()
+            },
+            "queues" | "queue" | "очереди" | "очередь" => Self {
+                queues: true,
+                ..Self::default()
+            },
+            "link_types" | "links" | "связи" | "типы связей" => Self {
+                link_types: true,
+                ..Self::default()
+            },
+            _ => {
+                return Err(ToolError::new(format!(
+                    "не понимаю kind «{value}»: нужен users, priorities, issue_types, \
+                     queues, link_types или all"
+                )));
+            }
+        };
+        Ok(kind)
+    }
+}
+
+/// Значение `relationship`, которое принимает `POST /issues/{key}/links`.
+///
+/// Это английские фразы из документации API, а не id из `/linktypes`:
+/// Трекер отвечает 400 на `depends`, но принимает `depends on`.
+struct Relationship {
+    key: &'static str,
+    title: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const RELATIONSHIPS: [Relationship; 9] = [
+    Relationship {
+        key: "relates",
+        title: "связана с",
+        aliases: &["связана", "связь", "relates"],
+    },
+    Relationship {
+        key: "is dependent by",
+        title: "блокирует",
+        aliases: &["блокирует", "блокирующая", "blocks", "block"],
+    },
+    Relationship {
+        key: "depends on",
+        title: "зависит от",
+        aliases: &["зависит", "dependsOn", "depends", "depends on"],
+    },
+    Relationship {
+        key: "is subtask for",
+        title: "подзадача",
+        aliases: &["подзадача", "subtask"],
+    },
+    Relationship {
+        key: "is parent task for",
+        title: "родительская задача",
+        aliases: &["родительская", "родитель", "parent"],
+    },
+    Relationship {
+        key: "duplicates",
+        title: "дублирует",
+        aliases: &["дублирует", "дублировать"],
+    },
+    Relationship {
+        key: "is duplicated by",
+        title: "дублируется",
+        aliases: &["дублируется", "дубликат"],
+    },
+    Relationship {
+        key: "is epic of",
+        title: "эпик для",
+        aliases: &["эпик", "epic"],
+    },
+    Relationship {
+        key: "has epic",
+        title: "входит в эпик",
+        aliases: &["подэпик", "входит в эпик", "has epic"],
+    },
+];
+
+/// Строки для `dictionaries`: ключ связи и её русское название.
+fn link_relationships() -> Vec<LinkType> {
+    RELATIONSHIPS
+        .iter()
+        .map(|relationship| LinkType {
+            key: relationship.key.to_owned(),
+            inward: relationship.title.to_owned(),
+            outward: String::new(),
+        })
+        .collect()
+}
+
+fn resolve_relationship(input: &str) -> Result<String, ToolError> {
+    let needle = input.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err(ToolError::new(format!(
+            "нужен тип связи. Есть: {}",
+            relationship_options(&RELATIONSHIPS.iter().collect::<Vec<_>>())
+        )));
+    }
+
+    let matches = |relationship: &Relationship| {
+        relationship.key.to_lowercase() == needle
+            || relationship.title.to_lowercase() == needle
+            || relationship
+                .aliases
+                .iter()
+                .any(|alias| alias.to_lowercase() == needle)
+    };
+    if let Some(found) = RELATIONSHIPS
+        .iter()
+        .find(|relationship| matches(relationship))
+    {
+        return Ok(found.key.to_owned());
+    }
+
+    let partial: Vec<&Relationship> = RELATIONSHIPS
+        .iter()
+        .filter(|relationship| {
+            relationship.key.to_lowercase().contains(&needle)
+                || relationship.title.to_lowercase().contains(&needle)
+                || relationship
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.to_lowercase().contains(&needle))
+        })
+        .collect();
+    match partial.as_slice() {
+        [one] => Ok(one.key.to_owned()),
+        [] => Err(ToolError::new(format!(
+            "тип связи «{input}» не найден. Есть: {}",
+            relationship_options(&RELATIONSHIPS.iter().collect::<Vec<_>>())
+        ))),
+        _ => Err(ToolError::new(format!(
+            "тип связи «{input}» подходит к нескольким: {}. Уточните",
+            relationship_options(&partial)
+        ))),
+    }
+}
+
+fn relationship_options(items: &[&Relationship]) -> String {
+    let mut names: Vec<String> = items
+        .iter()
+        .take(12)
+        .map(|relationship| format!("{} («{}»)", relationship.key, relationship.title))
+        .collect();
+    if items.len() > names.len() {
+        names.push(format!("… всего {}", items.len()));
+    }
+    names.join(", ")
+}
+
+fn link_id(input: &str) -> String {
+    let text = input.trim();
+    let text = text.strip_prefix("link-").unwrap_or(text);
+    text.strip_prefix('#').unwrap_or(text).to_owned()
+}
+
+fn link_options(links: &[ft_core::Link]) -> String {
+    if links.is_empty() {
+        return "связей нет".to_owned();
+    }
+    links
+        .iter()
+        .map(|link| format!("{}: {} «{}»", link.id, link.label, link.target_key))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn normalize_comment_id(value: &str) -> Result<String, ToolError> {
+    let text = value.trim();
+    let text = text
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(text);
+    let text = text.strip_prefix("comment-").unwrap_or(text);
+    let text = text.strip_prefix('#').unwrap_or(text);
+    if text.is_empty() || !text.chars().all(|character| character.is_ascii_digit()) {
+        return Err(ToolError::new(format!(
+            "comment_id «{value}» — не номер: нужен id из task, например 1791"
+        )));
+    }
+    Ok(text.to_owned())
+}
+
+fn comment_options(comments: &[Comment]) -> String {
+    if comments.is_empty() {
+        return "комментариев нет".to_owned();
+    }
+    comments
+        .iter()
+        .take(10)
+        .map(|comment| {
+            format!(
+                "{} («{}»)",
+                comment.id,
+                first_line(&comment.text)
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ищет вложение по `att-1638` или `1638`.
+fn find_attachment<'a>(
+    key: &IssueKey,
+    attachments: &'a [Attachment],
+    input: &str,
+) -> Result<&'a Attachment, ToolError> {
+    let text = input.trim();
+    let id = text.strip_prefix("att-").unwrap_or(text);
+    attachments
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| {
+            let known = if attachments.is_empty() {
+                "вложений нет".to_owned()
+            } else {
+                attachments
+                    .iter()
+                    .take(10)
+                    .map(|item| format!("att-{} «{}»", item.id, item.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            ToolError::new(format!(
+                "у задачи {key} нет вложения «{input}». Есть: {known}"
+            ))
+        })
+}
+
+fn attachment_references(items: &[Attachment]) -> String {
+    items
+        .iter()
+        .map(attachment_reference)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn append_references(text: &str, references: &str) -> String {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        references.to_owned()
+    } else {
+        format!("{text}\n\n{references}")
+    }
+}
+
+fn uploaded_lines(items: &[Attachment]) -> String {
+    items
+        .iter()
+        .map(|item| format!("- {} (att-{})", item.name, item.id))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn uploaded_note(items: &[Attachment]) -> String {
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Уже загруженные файлы остались во вложениях: {}",
+            uploaded_lines(items)
+        )
+    }
 }
 
 /// Ищет значение справочника по ключу, названию или его части.
@@ -1533,6 +2417,21 @@ mod tests {
         out.into_inner()
     }
 
+    fn file_attachment(id: &str, name: &str) -> Attachment {
+        Attachment {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            mime_type: "text/plain".into(),
+            size: 10,
+            content_url: format!(
+                "https://api.tracker.yandex.net/v3/issues/ARCHGAN-142/attachments/{id}/{name}"
+            ),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+        }
+    }
+
     /// Кладёт файл во временный каталог и возвращает абсолютный путь.
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1558,13 +2457,21 @@ mod tests {
         users: Vec<User>,
         priorities: Vec<EntityRef>,
         issue_types: Vec<EntityRef>,
+        me: Option<User>,
+        queues: Vec<EntityRef>,
         file: Vec<u8>,
         updates: Mutex<Vec<IssuePatch>>,
         comments_added: Mutex<Vec<String>>,
+        comments_updated: Mutex<Vec<(String, String)>>,
         transitions_run: Mutex<Vec<String>>,
         downloads: AtomicUsize,
         created: Mutex<Vec<NewIssue>>,
         uploads: Mutex<Vec<(IssueKey, AttachmentUpload)>>,
+        links_added: Mutex<Vec<(IssueKey, String, String)>>,
+        links_removed: Mutex<Vec<(IssueKey, String)>>,
+        attachments_removed: Mutex<Vec<(IssueKey, String)>>,
+        /// id комментария, правку которого нужно смоделировать как отказ.
+        comment_update_fail: Option<String>,
         current: Mutex<Option<Issue>>,
         next_attachment: AtomicUsize,
     }
@@ -1606,12 +2513,22 @@ mod tests {
             Ok(self.users.clone())
         }
 
+        fn me(&self) -> Result<User, String> {
+            self.me
+                .clone()
+                .ok_or_else(|| "текущий пользователь неизвестен".to_owned())
+        }
+
         fn priorities(&self) -> Result<Vec<EntityRef>, String> {
             Ok(self.priorities.clone())
         }
 
         fn issue_types(&self) -> Result<Vec<EntityRef>, String> {
             Ok(self.issue_types.clone())
+        }
+
+        fn queues(&self) -> Result<Vec<EntityRef>, String> {
+            Ok(self.queues.clone())
         }
 
         fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String> {
@@ -1731,6 +2648,13 @@ mod tests {
                 Some(ft_api::FieldValue::Clear) => issue.deadline = None,
                 None => {}
             }
+            match &patch.parent {
+                Some(ft_api::FieldValue::Set(parent)) => {
+                    issue.parent = Some(EntityRef::new("", parent.clone(), parent.clone()));
+                }
+                Some(ft_api::FieldValue::Clear) => issue.parent = None,
+                None => {}
+            }
             issue.updated_at = Some(Local::now().fixed_offset());
             *self.current.lock().expect("задача не отравлена") = Some(issue.clone());
             Ok(issue)
@@ -1747,6 +2671,64 @@ mod tests {
                 author: None,
                 created_at: None,
             })
+        }
+
+        fn update_comment(
+            &self,
+            _key: &IssueKey,
+            comment_id: &str,
+            text: &str,
+        ) -> Result<Comment, String> {
+            if self.comment_update_fail.as_deref() == Some(comment_id) {
+                return Err("нельзя править чужой комментарий".to_owned());
+            }
+            self.comments_updated
+                .lock()
+                .expect("правки комментариев не отравлены")
+                .push((comment_id.to_owned(), text.to_owned()));
+            Ok(Comment {
+                id: comment_id.to_owned(),
+                text: text.to_owned(),
+                author: None,
+                created_at: None,
+            })
+        }
+
+        fn add_link(
+            &self,
+            key: &IssueKey,
+            relationship: &str,
+            target: &str,
+        ) -> Result<Link, String> {
+            self.links_added.lock().expect("связи не отравлены").push((
+                key.clone(),
+                relationship.to_owned(),
+                target.to_owned(),
+            ));
+            Ok(Link {
+                id: "900".into(),
+                direction: LinkDirection::Outward,
+                link_type: relationship.to_owned(),
+                label: relationship.to_owned(),
+                target_key: IssueKey::parse(target).map_err(|_| "плохой ключ".to_owned())?,
+                target_summary: "Вторая задача".into(),
+            })
+        }
+
+        fn remove_link(&self, key: &IssueKey, link_id: &str) -> Result<(), String> {
+            self.links_removed
+                .lock()
+                .expect("удалённые связи не отравлены")
+                .push((key.clone(), link_id.to_owned()));
+            Ok(())
+        }
+
+        fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), String> {
+            self.attachments_removed
+                .lock()
+                .expect("удалённые вложения не отравлены")
+                .push((key.clone(), attachment_id.to_owned()));
+            Ok(())
         }
 
         fn execute_transition(&self, _key: &IssueKey, transition_id: &str) -> Result<(), String> {
@@ -2007,6 +2989,7 @@ mod tests {
                 priority: None,
                 issue_type: None,
                 deadline: None,
+                parent: None,
                 if_updated: None,
             })
             .expect("текст изменён");
@@ -2030,6 +3013,7 @@ mod tests {
                 priority: None,
                 issue_type: None,
                 deadline: None,
+                parent: None,
                 if_updated: Some("2026-12-09T10:00:00+03:00".into()),
             })
             .expect_err("версия устарела");
@@ -2055,6 +3039,7 @@ mod tests {
             priority: None,
             issue_type: None,
             deadline: None,
+            parent: None,
             if_updated: None,
         }
     }
@@ -2286,6 +3271,7 @@ mod tests {
             priority: None,
             issue_type: None,
             deadline: None,
+            parent: None,
         }
     }
 
@@ -2408,6 +3394,597 @@ mod tests {
 
         let added = api.comments_added.lock().expect("комментарии");
         assert!(added[0].contains("![photo.png](/ajax/v2/attachments/1?inline=true)"));
+    }
+
+    #[test]
+    fn me_returns_the_current_user() {
+        let api = FakeApi {
+            me: Some(sample_user("Егор Смирнов", "smirnov")),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let text = toolbox.me().expect("пользователь получен").text;
+        assert!(text.contains("Вы — Егор Смирнов"));
+        assert!(text.contains("Логин: smirnov"));
+        assert!(text.contains("bpf0000000000000000"));
+    }
+
+    #[test]
+    fn dictionaries_show_requested_sections() {
+        let api = FakeApi {
+            users: vec![sample_user("Егор Смирнов", "smirnov")],
+            priorities: vec![EntityRef::new("3", "critical", "Критичный")],
+            issue_types: vec![EntityRef::new("1", "bug", "Ошибка")],
+            queues: vec![EntityRef::new("9", "ARCHGAN", "Генератор озеленения")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let text = toolbox
+            .dictionaries(&DictionariesArgs {
+                kind: None,
+                query: None,
+                limit: None,
+            })
+            .expect("справочники получены")
+            .text;
+
+        assert!(text.contains("Сотрудники (1):"));
+        assert!(text.contains("- Егор Смирнов — smirnov"));
+        assert!(text.contains("- Критичный (critical)"));
+        assert!(text.contains("- Ошибка (bug)"));
+        assert!(text.contains("- Генератор озеленения (ARCHGAN)"));
+        assert!(text.contains("- depends on — «зависит от»"));
+    }
+
+    #[test]
+    fn dictionaries_only_read_the_requested_kind() {
+        let api = FakeApi {
+            users: vec![sample_user("Егор Смирнов", "smirnov")],
+            priorities: vec![EntityRef::new("3", "critical", "Критичный")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let text = toolbox
+            .dictionaries(&DictionariesArgs {
+                kind: Some("пользователи".into()),
+                query: Some("смирн".into()),
+                limit: None,
+            })
+            .expect("сотрудники получены")
+            .text;
+
+        assert!(text.contains("Сотрудники (1):"));
+        assert!(!text.contains("Приоритеты"));
+    }
+
+    #[test]
+    fn dictionaries_explain_relationship_values() {
+        // В API уходит фраза `depends on`, а не id типа `depends`:
+        // именно её и должен увидеть агент в справочнике.
+        let (toolbox, _, _) = toolbox(FakeApi::default(), false);
+        let text = toolbox
+            .dictionaries(&DictionariesArgs {
+                kind: Some("link_types".into()),
+                query: None,
+                limit: None,
+            })
+            .expect("типы связей получены")
+            .text;
+
+        assert!(text.contains("- depends on — «зависит от»"));
+        assert!(!text.contains("- depends —"));
+        assert!(text.contains("- is dependent by — «блокирует»"));
+    }
+
+    #[test]
+    fn dictionaries_reject_unknown_kind() {
+        let (toolbox, _, _) = toolbox(FakeApi::default(), false);
+        let error = toolbox
+            .dictionaries(&DictionariesArgs {
+                kind: Some("статусы".into()),
+                query: None,
+                limit: None,
+            })
+            .expect_err("такого раздела нет");
+        assert!(error.message.contains("не понимаю kind"));
+        assert!(error.message.contains("link_types"));
+    }
+
+    #[test]
+    fn update_task_assigns_to_me() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![sample_user("Другой Сотрудник", "other")],
+            me: Some(sample_user("Егор Смирнов", "smirnov")),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let mut args = update_args();
+        args.assignee = Some("@me".into());
+        let outcome = toolbox.update_task(&args).expect("исполнитель назначен");
+
+        assert!(outcome.text.contains("исполнитель → Егор Смирнов"));
+    }
+
+    #[test]
+    fn update_task_assigns_to_ya() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            users: vec![sample_user("Другой Сотрудник", "other")],
+            me: Some(sample_user("Егор Смирнов", "smirnov")),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let mut args = update_args();
+        args.assignee = Some("я".into());
+        toolbox.update_task(&args).expect("исполнитель назначен");
+    }
+
+    #[test]
+    fn update_task_sets_and_clears_parent() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let mut args = update_args();
+        args.parent = Some("ARCHGAN-5".into());
+        let outcome = toolbox.update_task(&args).expect("родитель назначен");
+        assert!(outcome.text.contains("родитель → ARCHGAN-5"));
+        assert!(outcome.text.contains("Родитель: ARCHGAN-5"));
+
+        let mut clear = update_args();
+        clear.parent = Some(String::new());
+        let outcome = toolbox.update_task(&clear).expect("родитель снят");
+        assert!(outcome.text.contains("родитель снят"));
+        assert!(outcome.text.contains("Родитель: нет"));
+    }
+
+    #[test]
+    fn update_task_rejects_self_as_parent() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let mut args = update_args();
+        args.parent = Some("ARCHGAN-142".into());
+        let error = toolbox
+            .update_task(&args)
+            .expect_err("сам себе не родитель");
+        assert!(error.message.contains("самой себе"));
+    }
+
+    #[test]
+    fn create_task_sends_parent() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let mut args = create_args();
+        args.parent = Some("ARCHGAN-5".into());
+        toolbox.create_task(&args).expect("задача создана");
+
+        let created = api.created.lock().expect("созданные");
+        assert_eq!(created[0].to_value()["parent"], "ARCHGAN-5");
+    }
+
+    #[test]
+    fn add_link_resolves_russian_relationship_name() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let outcome = toolbox
+            .add_link(&AddLinkArgs {
+                key: "ARCHGAN-142".into(),
+                relationship: "зависит от".into(),
+                target: "ARCHGAN-7".into(),
+            })
+            .expect("связь создана");
+
+        assert!(outcome.text.contains("связь"));
+        assert!(outcome.text.contains("ARCHGAN-7"));
+        // В API уходит фраза из документации, а не id типа `depends`.
+        assert_eq!(api.links_added.lock().expect("связи")[0].1, "depends on");
+    }
+
+    #[test]
+    fn add_link_maps_legacy_and_english_names() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        for (input, expected) in [
+            ("dependsOn", "depends on"),
+            ("blocks", "is dependent by"),
+            ("subtask", "is subtask for"),
+            ("parent", "is parent task for"),
+        ] {
+            toolbox
+                .add_link(&AddLinkArgs {
+                    key: "ARCHGAN-142".into(),
+                    relationship: input.into(),
+                    target: "ARCHGAN-7".into(),
+                })
+                .unwrap_or_else(|error| panic!("{input}: {error}"));
+            let added = api.links_added.lock().expect("связи");
+            assert_eq!(added.last().expect("связь").1, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn add_link_accepts_any_spelling_of_known_relationship() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        toolbox
+            .add_link(&AddLinkArgs {
+                key: "ARCHGAN-142".into(),
+                relationship: "Зависит от".into(),
+                target: "ARCHGAN-7".into(),
+            })
+            .expect("связь создана");
+
+        let added = api.links_added.lock().expect("связи");
+        assert_eq!(added[0].1, "depends on");
+    }
+
+    #[test]
+    fn add_link_rejects_self_and_unknown_type() {
+        let (toolbox, _, _) = toolbox(FakeApi::default(), false);
+
+        let error = toolbox
+            .add_link(&AddLinkArgs {
+                key: "ARCHGAN-142".into(),
+                relationship: "relates".into(),
+                target: "ARCHGAN-142".into(),
+            })
+            .expect_err("сама с собой");
+        assert!(error.message.contains("самой собой"));
+
+        let error = toolbox
+            .add_link(&AddLinkArgs {
+                key: "ARCHGAN-142".into(),
+                relationship: "дружит".into(),
+                target: "ARCHGAN-7".into(),
+            })
+            .expect_err("типа нет");
+        assert!(error.message.contains("не найден"));
+        assert!(error.message.contains("relates"));
+    }
+
+    #[test]
+    fn remove_link_by_id_and_by_target() {
+        let api = FakeApi {
+            links: vec![Link {
+                id: "5".into(),
+                direction: LinkDirection::Outward,
+                link_type: "subtask".into(),
+                label: "Подзадача".into(),
+                target_key: IssueKey::parse("ARCHGAN-150").expect("ключ"),
+                target_summary: "Вторая".into(),
+            }],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        toolbox
+            .remove_link(&RemoveLinkArgs {
+                key: "ARCHGAN-142".into(),
+                link: "link-5".into(),
+            })
+            .expect("связь удалена");
+
+        let unknown = toolbox
+            .remove_link(&RemoveLinkArgs {
+                key: "ARCHGAN-142".into(),
+                link: "ARCHGAN-999".into(),
+            })
+            .expect_err("связи нет");
+        assert!(unknown.message.contains("5: Подзадача"));
+    }
+
+    #[test]
+    fn remove_link_reports_ambiguous_target() {
+        let link = |id: &str, label: &str| Link {
+            id: id.into(),
+            direction: LinkDirection::Outward,
+            link_type: "relates".into(),
+            label: label.into(),
+            target_key: IssueKey::parse("ARCHGAN-150").expect("ключ"),
+            target_summary: "Вторая".into(),
+        };
+        let api = FakeApi {
+            links: vec![link("5", "Связана с"), link("6", "Зависит от")],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let error = toolbox
+            .remove_link(&RemoveLinkArgs {
+                key: "ARCHGAN-142".into(),
+                link: "ARCHGAN-150".into(),
+            })
+            .expect_err("две связи");
+        assert!(error.message.contains("несколько связей"));
+        assert!(error.message.contains("5"));
+        assert!(error.message.contains("6"));
+    }
+
+    #[test]
+    fn attach_adds_file_to_description() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("note.txt", b"hello");
+
+        let outcome = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![path.display().to_string()],
+                comment_id: None,
+            })
+            .expect("файл приложен");
+
+        assert!(outcome.text.contains("в описание"));
+        let updates = api.updates.lock().expect("правки");
+        let description = updates
+            .last()
+            .and_then(|patch| patch.description.as_deref())
+            .expect("описание обновлено");
+        assert!(description.contains("![скрин]"), "{description}");
+        assert!(description.contains(":file[note.txt]"), "{description}");
+    }
+
+    #[test]
+    fn attach_adds_file_to_existing_comment() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: "Готово".into(),
+                author: None,
+                created_at: None,
+            }],
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("note.txt", b"hello");
+
+        let outcome = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![path.display().to_string()],
+                comment_id: Some("1791".into()),
+            })
+            .expect("файл приложен к комментарию");
+
+        assert!(outcome.text.contains("комментарий 1791"));
+        let updated = api.comments_updated.lock().expect("комментарии");
+        assert_eq!(updated[0].0, "1791");
+        assert!(updated[0].1.contains("Готово"));
+        assert!(updated[0].1.contains(":file[note.txt]"));
+    }
+
+    #[test]
+    fn attach_rejects_unknown_comment_and_empty_files() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: "Готово".into(),
+                author: None,
+                created_at: None,
+            }],
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let error = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![temp_file("a.txt", b"a").display().to_string()],
+                comment_id: Some("77".into()),
+            })
+            .expect_err("комментария нет");
+        assert!(error.message.contains("нет комментария 77"));
+        assert!(error.message.contains("1791"));
+
+        let error = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: Vec::new(),
+                comment_id: None,
+            })
+            .expect_err("файлов нет");
+        assert!(error.message.contains("хотя бы один файл"));
+    }
+
+    #[test]
+    fn attach_reports_uploaded_files_when_comment_cannot_be_edited() {
+        let api = FakeApi {
+            issue: Some(issue()),
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: "Готово".into(),
+                author: None,
+                created_at: None,
+            }],
+            comment_update_fail: Some("1791".into()),
+            ..FakeApi::default()
+        };
+        let (toolbox, _, _) = toolbox(api, false);
+
+        let error = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![temp_file("a.txt", b"a").display().to_string()],
+                comment_id: Some("1791".into()),
+            })
+            .expect_err("комментарий чужой");
+
+        assert!(error.message.contains("файлы загружены"));
+        assert!(error.message.contains("att-1"));
+        assert!(error.message.contains("Повторите attach"));
+    }
+
+    #[test]
+    fn attach_checks_file_before_uploading() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let error = toolbox
+            .attach(&AttachArgs {
+                key: "ARCHGAN-142".into(),
+                files: vec![r"C:\definitely-missing-ft\note.txt".into()],
+                comment_id: None,
+            })
+            .expect_err("файла нет");
+        assert!(error.message.contains("не читается"));
+        assert!(api.uploads.lock().expect("загрузки").is_empty());
+    }
+
+    #[test]
+    fn remove_attachment_cleans_description_and_comments() {
+        let attachment = file_attachment("1638", "note.txt");
+        let reference = "![note.txt](/ajax/v2/attachments/1638?inline=true)";
+        let api = Arc::new(FakeApi {
+            issue: Some(Issue {
+                description: format!("Текст\n\n{reference}"),
+                ..issue()
+            }),
+            attachments: vec![attachment],
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: format!("Смотрите:\n\n{reference}"),
+                author: None,
+                created_at: None,
+            }],
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let outcome = toolbox
+            .remove_attachment(&RemoveAttachmentArgs {
+                key: "ARCHGAN-142".into(),
+                attachment: "att-1638".into(),
+            })
+            .expect("вложение удалено");
+
+        assert!(outcome.text.contains("удалено"));
+        assert_eq!(
+            api.attachments_removed.lock().expect("удаления")[0].1,
+            "1638"
+        );
+        let updates = api.updates.lock().expect("правки");
+        assert_eq!(
+            updates.last().and_then(|patch| patch.description.clone()),
+            Some("Текст".to_owned())
+        );
+        let comments = api.comments_updated.lock().expect("комментарии");
+        assert_eq!(comments[0].1, "Смотрите:");
+    }
+
+    #[test]
+    fn remove_attachment_reports_missing_one() {
+        let (toolbox, _, _) = toolbox(FakeApi::default(), false);
+        let error = toolbox
+            .remove_attachment(&RemoveAttachmentArgs {
+                key: "ARCHGAN-142".into(),
+                attachment: "att-1".into(),
+            })
+            .expect_err("вложения нет");
+        assert!(error.message.contains("нет вложения"));
+    }
+
+    #[test]
+    fn replace_attachment_updates_references_and_deletes_old() {
+        let old = file_attachment("1638", "old.txt");
+        let reference =
+            ":file[old.txt](/ajax/v2/attachments/1638?inline=true){type=\"text/plain\"}";
+        let api = Arc::new(FakeApi {
+            issue: Some(Issue {
+                description: format!("До\n\n{reference}"),
+                ..issue()
+            }),
+            attachments: vec![old],
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: format!("Файл: {reference}"),
+                author: None,
+                created_at: None,
+            }],
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("new.txt", b"new");
+
+        let outcome = toolbox
+            .replace_attachment(&ReplaceAttachmentArgs {
+                key: "ARCHGAN-142".into(),
+                attachment: "att-1638".into(),
+                file: path.display().to_string(),
+            })
+            .expect("вложение заменено");
+
+        assert!(outcome.text.contains("заменено"));
+        let updates = api.updates.lock().expect("правки");
+        let description = updates
+            .last()
+            .and_then(|patch| patch.description.as_deref())
+            .expect("описание обновлено");
+        assert!(description.contains("attachments/1?"), "{description}");
+        assert!(!description.contains("1638"), "{description}");
+        assert_eq!(
+            api.attachments_removed.lock().expect("удаления")[0].1,
+            "1638"
+        );
+    }
+
+    #[test]
+    fn replace_attachment_keeps_old_when_comment_cannot_be_edited() {
+        let old = file_attachment("1638", "old.txt");
+        let reference =
+            ":file[old.txt](/ajax/v2/attachments/1638?inline=true){type=\"text/plain\"}";
+        let api = Arc::new(FakeApi {
+            issue: Some(Issue {
+                description: format!("До\n\n{reference}"),
+                ..issue()
+            }),
+            attachments: vec![old],
+            comments: vec![Comment {
+                id: "1791".into(),
+                text: format!("Файл: {reference}"),
+                author: None,
+                created_at: None,
+            }],
+            comment_update_fail: Some("1791".into()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("new.txt", b"new");
+
+        let error = toolbox
+            .replace_attachment(&ReplaceAttachmentArgs {
+                key: "ARCHGAN-142".into(),
+                attachment: "1638".into(),
+                file: path.display().to_string(),
+            })
+            .expect_err("комментарий не правится");
+
+        assert!(error.message.contains("ссылки обновлены не все"));
+        assert!(error.message.contains("Старое вложение"));
+        assert!(api.attachments_removed.lock().expect("удаления").is_empty());
     }
 
     #[test]

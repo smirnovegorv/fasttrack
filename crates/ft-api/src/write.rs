@@ -333,6 +333,7 @@ pub struct NewIssue {
     priority: Option<String>,
     assignee: Option<String>,
     deadline: Option<String>,
+    parent: Option<String>,
 }
 
 impl NewIssue {
@@ -345,6 +346,7 @@ impl NewIssue {
             priority: None,
             assignee: None,
             deadline: None,
+            parent: None,
         }
     }
 
@@ -377,6 +379,12 @@ impl NewIssue {
         self
     }
 
+    /// Родительская задача: ключ вида `ARCHGAN-5`.
+    pub fn parent(mut self, parent: impl Into<String>) -> Self {
+        self.parent = Some(parent.into());
+        self
+    }
+
     pub fn queue(&self) -> &str {
         &self.queue
     }
@@ -396,6 +404,7 @@ impl NewIssue {
             ("priority", &self.priority),
             ("assignee", &self.assignee),
             ("deadline", &self.deadline),
+            ("parent", &self.parent),
         ] {
             if let Some(value) = value {
                 object.insert(name.into(), Value::String(value.clone()));
@@ -442,6 +451,8 @@ pub struct IssuePatch {
     pub issue_type: Option<String>,
     /// Срок в формате `ГГГГ-ММ-ДД`.
     pub deadline: Option<FieldValue<String>>,
+    /// Родительская задача: ключ вида `ARCHGAN-5`.
+    pub parent: Option<FieldValue<String>>,
 }
 
 impl IssuePatch {
@@ -491,6 +502,18 @@ impl IssuePatch {
         self
     }
 
+    /// Назначить родительскую задачу.
+    pub fn parent(mut self, key: impl Into<String>) -> Self {
+        self.parent = Some(FieldValue::Set(key.into()));
+        self
+    }
+
+    /// Снять родительскую задачу.
+    pub fn clear_parent(mut self) -> Self {
+        self.parent = Some(FieldValue::Clear);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.summary.is_none()
             && self.description.is_none()
@@ -498,6 +521,7 @@ impl IssuePatch {
             && self.priority.is_none()
             && self.issue_type.is_none()
             && self.deadline.is_none()
+            && self.parent.is_none()
     }
 
     pub fn to_value(&self) -> Value {
@@ -519,6 +543,9 @@ impl IssuePatch {
         }
         if let Some(deadline) = &self.deadline {
             object.insert("deadline".into(), deadline.to_json());
+        }
+        if let Some(parent) = &self.parent {
+            object.insert("parent".into(), parent.to_json());
         }
         Value::Object(object)
     }

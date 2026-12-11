@@ -24,8 +24,9 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use crate::api::TrackerApi;
 use crate::link::AppLink;
 use crate::toolbox::{
-    CallRecord, CommentArgs, CreateTaskArgs, MoveArgs, ReferenceArgs, Shared, TaskArgs, TasksArgs,
-    ToolOptions, ToolOutcome, Toolbox, UpdateTaskArgs,
+    AddLinkArgs, AttachArgs, CallRecord, CommentArgs, CreateTaskArgs, DictionariesArgs, MoveArgs,
+    ReferenceArgs, RemoveAttachmentArgs, RemoveLinkArgs, ReplaceAttachmentArgs, Shared, TaskArgs,
+    TasksArgs, ToolOptions, ToolOutcome, Toolbox, UpdateTaskArgs,
 };
 
 /// Настройки запуска сервера.
@@ -282,6 +283,32 @@ impl FtMcp {
     }
 
     #[tool(
+        name = "me",
+        description = "Кто работает под учётной записью приложения: имя, логин, почта \
+                       и организация. Нужен, чтобы назначить задачу на себя: в assignee \
+                       можно передать «@me».",
+        annotations(read_only_hint = true)
+    )]
+    async fn me(&self) -> Result<CallToolResult, ErrorData> {
+        self.run(|toolbox| toolbox.me()).await
+    }
+
+    #[tool(
+        name = "dictionaries",
+        description = "Справочники организации: сотрудники, приоритеты, типы задач, \
+                       очереди и типы связей. Отсюда берутся допустимые значения для \
+                       assignee, priority, issue_type, queue и relationship. \
+                       kind сужает раздел, query фильтрует по названию, ключу или логину.",
+        annotations(read_only_hint = true)
+    )]
+    async fn dictionaries(
+        &self,
+        Parameters(args): Parameters<DictionariesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.dictionaries(&args)).await
+    }
+
+    #[tool(
         name = "tasks",
         description = "Задачи текущей доски. Поддерживает серверный поиск по тексту \
                        (заголовок, описание, комментарии) и фильтр по колонке. \
@@ -339,8 +366,9 @@ impl FtMcp {
     #[tool(
         name = "update_task",
         description = "Меняет любые поля задачи: заголовок, описание, исполнителя, приоритет, \
-                       тип и срок. Значения полей можно задавать ключом или названием \
-                       («Критичный», «Ошибка», «Егор Смирнов»); исполнитель и срок \
+                       тип, срок и родителя. Исполнителя можно указать как «@me» — это \
+                       текущий пользователь. Значения полей задаются ключом или названием \
+                       («Критичный», «Ошибка», «Егор Смирнов»); исполнитель, срок и родитель \
                        снимаются пустой строкой, приоритет и тип — только задаются. \
                        if_updated — строка «Версия» из task: защита от чужой правки.",
         annotations(read_only_hint = false, destructive_hint = false)
@@ -367,8 +395,9 @@ impl FtMcp {
 
     #[tool(
         name = "create_task",
-        description = "Создаёт задачу в очереди. Можно сразу приложить файлы: они появятся \
-                       во вложениях и ссылками в описании. Пути к файлам — абсолютные.",
+        description = "Создаёт задачу в очереди, при необходимости подзадачу (parent — полный \
+                       ключ). Можно сразу приложить файлы: они появятся во вложениях и \
+                       ссылками в описании. Пути к файлам — абсолютные.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn create_task(
@@ -379,10 +408,81 @@ impl FtMcp {
     }
 
     #[tool(
+        name = "add_link",
+        description = "Ставит связь между задачами: relationship — тип из dictionaries \
+                       (kind=\"link_types\"), например relates, depends on или «зависит от». \
+                       target — полный ключ второй задачи.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn add_link(
+        &self,
+        Parameters(args): Parameters<AddLinkArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.add_link(&args)).await
+    }
+
+    #[tool(
+        name = "remove_link",
+        description = "Удаляет связь задачи: link — id связи из task («5» или «link-5») либо \
+                       ключ второй задачи.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn remove_link(
+        &self,
+        Parameters(args): Parameters<RemoveLinkArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.remove_link(&args)).await
+    }
+
+    #[tool(
+        name = "attach",
+        description = "Загружает файлы в задачу и добавляет ссылки на них в описание или \
+                       в уже существующий комментарий (comment_id из task). Пути к файлам — \
+                       абсолютные. Для нового комментария используйте comment.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn attach(
+        &self,
+        Parameters(args): Parameters<AttachArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.attach(&args)).await
+    }
+
+    #[tool(
+        name = "remove_attachment",
+        description = "Удаляет вложение из задачи и убирает ссылки на него из описания \
+                       и комментариев. attachment — «att-1638» или номер из task.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn remove_attachment(
+        &self,
+        Parameters(args): Parameters<RemoveAttachmentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.remove_attachment(&args))
+            .await
+    }
+
+    #[tool(
+        name = "replace_attachment",
+        description = "Заменяет вложение новым файлом: загружает его, обновляет ссылки в \
+                       описании и комментариях и удаляет старое. Старое останется, если \
+                       ссылку не удалось обновить.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn replace_attachment(
+        &self,
+        Parameters(args): Parameters<ReplaceAttachmentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.replace_attachment(&args))
+            .await
+    }
+
+    #[tool(
         name = "comment",
-        description = "Добавляет комментарий к задаче в разметке YFM. Можно приложить файлы: \
-                       они загрузятся в задачу и появятся ссылками в комментарии. \
-                       Пути к файлам — абсолютные.",
+        description = "Добавляет новый комментарий к задаче в разметке YFM. Можно приложить \
+                       файлы: они загрузятся в задачу и появятся ссылками в комментарии. \
+                       Пути к файлам — абсолютные. К уже существующему комментарию файлы \
+                       добавляет attach.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn comment(
@@ -398,8 +498,10 @@ impl FtMcp {
     version = "0.1.0",
     instructions = "Инструменты FastTracker дают доступ к задачам Яндекс Трекера из запущенного \
                     приложения: список задач текущей доски, карточка задачи с комментариями и \
-                    вложениями, картинки и файлы, правка текста, перевод по колонкам и \
-                    комментарии. Ключ задачи — вида ARCHGAN-142. Перед правкой прочитайте task."
+                    вложениями, картинки и файлы, правка текста и любых полей, перевод по \
+                    колонкам, комментарии, связи и вложения. Справочники (сотрудники, приоритеты, \
+                    типы, очереди, типы связей) отдаёт dictionaries; кто вы — me (в assignee можно \
+                    передать «@me»). Ключ задачи — вида ARCHGAN-142. Перед правкой прочитайте task."
 )]
 impl ServerHandler for FtMcp {}
 
@@ -505,10 +607,17 @@ mod tests {
             "task",
             "image",
             "file",
+            "me",
+            "dictionaries",
             "create_task",
             "update_task",
             "move",
             "comment",
+            "add_link",
+            "remove_link",
+            "attach",
+            "remove_attachment",
+            "replace_attachment",
         ] {
             assert!(
                 listed.body.contains(&format!("\"name\":\"{tool}\"")),

@@ -180,6 +180,35 @@ pub struct Link {
     pub target_summary: String,
 }
 
+/// Тип связи между задачами из справочника Трекера.
+///
+/// Ключ (`relates`, `dependsOn`, `subtask`…) передаётся в API при создании
+/// связи, а `inward` и `outward` — это названия с двух сторон: одна и та же
+/// связь выглядит по-разному для каждой из задач.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkType {
+    pub key: String,
+    /// Название со стороны этой задачи: «Зависит от».
+    pub inward: String,
+    /// Название со стороны второй задачи: «От неё зависит».
+    pub outward: String,
+}
+
+impl LinkType {
+    /// Подпись для интерфейса и ответа инструмента: сначала прямое название.
+    pub fn title(&self) -> &str {
+        let inward = self.inward.trim();
+        if !inward.is_empty() {
+            return inward;
+        }
+        let outward = self.outward.trim();
+        if !outward.is_empty() {
+            return outward;
+        }
+        &self.key
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +313,22 @@ mod tests {
             status_start: None,
             cover: None,
         }
+    }
+
+    #[test]
+    fn link_type_title_falls_back_to_key() {
+        let mut kind = LinkType {
+            key: "relates".into(),
+            inward: "  ".into(),
+            outward: String::new(),
+        };
+        assert_eq!(kind.title(), "relates");
+
+        kind.outward = "Связана с".into();
+        assert_eq!(kind.title(), "Связана с");
+
+        kind.inward = "Зависит от".into();
+        assert_eq!(kind.title(), "Зависит от");
     }
 
     #[test]

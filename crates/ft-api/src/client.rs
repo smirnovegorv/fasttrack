@@ -4,7 +4,8 @@
 //! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
 
 use ft_core::{
-    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, Transition, User,
+    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkType,
+    Transition, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -21,6 +22,12 @@ use crate::transport::{
 
 /// Размер страницы для списков: максимум, который отдаёт API.
 const PAGE_SIZE: u32 = 100;
+
+/// Сколько страниц справочника читаем максимум.
+///
+/// Защита от бесконечного цикла, если API перестанет уменьшать страницу:
+/// 500 сотрудников или очередей для инструмента достаточно.
+const MAX_REFERENCE_PAGES: u32 = 5;
 
 /// Сколько символов ответа показывать в тексте ошибки.
 const ERROR_BODY_LIMIT: usize = 300;
@@ -173,13 +180,52 @@ impl<T: HttpTransport> TrackerClient<T> {
     ///
     /// Уволенные не попадают в список: у них остаётся аккаунт, но назначать
     /// им задачи бессмысленно. Признак — поле `dismissed` в ответе.
+    ///
+    /// Справочник читается страницами: в крупной организации сотрудников
+    /// больше одной страницы, и человек со второй страницы иначе «не
+    /// находился» бы при назначении.
     pub fn users(&self) -> Result<Vec<User>, ApiError> {
-        let dtos: Vec<dto::UserDto> = self.get("/users", &page_query())?;
-        Ok(dtos
-            .iter()
-            .filter(|user| !user.dismissed)
-            .map(convert::user)
-            .collect())
+        let mut users = Vec::new();
+        for page in 1..=MAX_REFERENCE_PAGES {
+            let dtos: Vec<dto::UserDto> = self.get("/users", &page_query_at(page))?;
+            let count = dtos.len();
+            users.extend(
+                dtos.iter()
+                    .filter(|user| !user.dismissed)
+                    .map(convert::user),
+            );
+            if count < PAGE_SIZE as usize {
+                break;
+            }
+        }
+        Ok(users)
+    }
+
+    /// Очереди организации: в них создаются задачи.
+    ///
+    /// `expand` не просим: типы задач и команда очереди нужны только при
+    /// настройке, а для создания задачи достаточно ключа и названия.
+    pub fn queues(&self) -> Result<Vec<EntityRef>, ApiError> {
+        let mut queues = Vec::new();
+        for page in 1..=MAX_REFERENCE_PAGES {
+            let dtos: Vec<dto::EntityDto> = self.get("/queues", &page_query_at(page))?;
+            let count = dtos.len();
+            queues.extend(dtos.iter().map(convert::entity));
+            if count < PAGE_SIZE as usize {
+                break;
+            }
+        }
+        Ok(queues)
+    }
+
+    /// Справочник типов связей: ключ и названия с двух сторон.
+    ///
+    /// Метод не описан в официальной документации API, но отвечает так же,
+    /// как `type` в связях задачи. Если Трекер его не отдаст, инструмент
+    /// покажет известные типы из приложения.
+    pub fn link_types(&self) -> Result<Vec<LinkType>, ApiError> {
+        let dtos: Vec<dto::LinkTypeDto> = self.get("/linktypes", &[])?;
+        Ok(dtos.into_iter().filter_map(convert::link_type).collect())
     }
 
     pub fn links(&self, key: &IssueKey) -> Result<Vec<Link>, ApiError> {
@@ -378,6 +424,14 @@ struct PassportInfoDto {
 
 fn page_query() -> Vec<(String, String)> {
     vec![("perPage".to_owned(), PAGE_SIZE.to_string())]
+}
+
+/// Страница справочника: номер нужен там, где список читается целиком.
+fn page_query_at(page: u32) -> Vec<(String, String)> {
+    vec![
+        ("perPage".to_owned(), PAGE_SIZE.to_string()),
+        ("page".to_owned(), page.to_string()),
+    ]
 }
 
 /// Достаёт из тела ошибки человекочитаемый текст.

@@ -169,6 +169,49 @@ fn create_issue_posts_queue_and_summary() {
 }
 
 #[test]
+fn create_issue_sends_parent_key() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    writer
+        .create_issue(&NewIssue::new("ARCHGAN", "Подзадача").parent("ARCHGAN-5"))
+        .expect("задача создана");
+
+    let request = probe.requests().pop().expect("запрос был");
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(body["parent"], "ARCHGAN-5");
+}
+
+#[test]
+fn patch_can_set_and_clear_parent() {
+    let transport = FakeTransport::new("issue.json");
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    writer
+        .update_issue(&key(), &IssuePatch::new().parent("TEAM-41"))
+        .expect("родитель назначен");
+
+    let request = probe.requests().pop().expect("запрос был");
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(body, serde_json::json!({ "parent": "TEAM-41" }));
+
+    writer
+        .update_issue(&key(), &IssuePatch::new().clear_parent())
+        .expect("родитель снят");
+
+    let request = probe.requests().pop().expect("запрос был");
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(body, serde_json::json!({ "parent": null }));
+}
+
+#[test]
 fn writes_go_to_any_queue() {
     // Ограничений по очередям нет: пишем в ту задачу, которую открыл пользователь.
     let transport = FakeTransport::new("issue.json");

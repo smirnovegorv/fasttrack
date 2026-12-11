@@ -265,10 +265,24 @@ pub struct TransitionDto {
 pub struct LinkTypeDto {
     #[serde(default)]
     pub id: String,
+    /// В справочнике `GET /linktypes` ключ может лежать и в `key`.
+    #[serde(default)]
+    pub key: String,
     #[serde(default)]
     pub inward: String,
     #[serde(default)]
     pub outward: String,
+}
+
+impl LinkTypeDto {
+    /// Машинное имя типа: `id`, если он есть, иначе `key`.
+    pub fn key_or_id(&self) -> String {
+        if self.id.trim().is_empty() {
+            self.key.trim().to_owned()
+        } else {
+            self.id.trim().to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

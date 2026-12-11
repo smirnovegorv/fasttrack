@@ -48,17 +48,22 @@
 | GET | `/v3/issues/{key}/comments` | комментарии |
 | GET | `/v3/issues/{key}/links` | связи |
 | GET | `/v3/issues/{key}/transitions` | доступные переходы статусов |
-| GET | `/v3/queues`, `/v3/statuses` | справочники |
+| GET | `/v3/queues` | очереди организации |
+| GET | `/v3/users` | сотрудники организации |
+| GET | `/v3/priorities`, `/v3/issuetypes` | приоритеты и типы задач |
+| GET | `/v3/linktypes` | типы связей (в документации не описан) |
 
 Запись:
 
-- `POST /v3/issues` — создание задачи;
-- `PATCH /v3/issues/{key}` — правка полей;
+- `POST /v3/issues` — создание задачи, в том числе с `parent`;
+- `PATCH /v3/issues/{key}` — правка полей, в том числе `parent`;
 - `POST /v3/issues/{key}/transitions/{id}/_execute` — смена статуса;
 - `POST /v3/issues/{key}/comments` — комментарий;
+- `PATCH /v3/issues/{key}/comments/{id}` — правка комментария;
 - `POST`/`DELETE /v3/issues/{key}/links` — связи;
 - `DELETE /v3/issues/{key}/links/{id}` — удаление связи;
-- `POST /v3/issues/{key}/attachments` — вложение (пока не реализовано).
+- `POST /v3/issues/{key}/attachments` — загрузка файла (`multipart/form-data`, поле `file`);
+- `DELETE /v3/issues/{key}/attachments/{id}` — удаление вложения.
 
 Как это обеспечивается в коде:
 
@@ -90,6 +95,39 @@ POST /v3/issues/ARCHGAN-9/transitions/{id}/_execute
 
 Проверено на живой очереди: создание задачи, переход «В работу», комментарий,
 правка заголовка и описания, закрытие с резолюцией — весь цикл проходит.
+
+### Связи: `relationship` — английская фраза, а не id типа
+
+`POST /v3/issues/{key}/links` принимает
+`{"relationship": "relates", "issue": "ARCHGAN-7"}`. Поле `relationship`
+понимает только фразы из документации: `relates`, `is dependent by`,
+`depends on`, `is subtask for`, `is parent task for`, `duplicates`,
+`is duplicated by`, `is epic of`, `has epic`. Проверено на живой задаче:
+`depends` и `dependsOn` дают `400 Unrecognized value`, а `depends on` — 201.
+
+Поэтому `add_link` принимает русское название или фразу и отправляет фразу;
+`dictionaries` (kind="link_types") показывает готовый список. Один тип связи
+нельзя поменять через `PATCH` (405), поэтому смена типа — удалить и создать
+заново.
+
+`GET /v3/linktypes` (в документации не описан) отдаёт `id` типов (`depends`,
+`subtask`, `epic`…) и названия с двух сторон. Эти `id` **не** подходят для
+`relationship`: их нельзя подставлять в `add_link` напрямую.
+
+### Родитель — отдельное поле, а не связь
+
+`POST /v3/issues` и `PATCH /v3/issues/{key}` принимают `"parent": "ARCHGAN-5"`.
+Снятие передаётся как `null`; проверено на живой задаче: после `PATCH`
+с `parent: null` ответ API отдаёт задачу без родителя.
+
+### Ссылки на вложения в тексте
+
+Трекер пишет картинку как `![имя](/ajax/v2/attachments/{id}?inline=true)`,
+а файл — как `:file[имя](…){type="…"}`. При удалении или замене вложения
+`ft-mcp::refs` находит эту разметку и убирает или переписывает её в описании
+и комментариях. Комментарии других авторов API править не даёт: тогда
+вложение всё равно удаляется, а ответ говорит, в каком комментарии осталась
+битая ссылка.
 
 ## Особенности API, на которые уже наступили
 

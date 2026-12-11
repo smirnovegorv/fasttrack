@@ -54,14 +54,27 @@ pub trait Api: Send + Sync {
     fn download(&self, url: &str) -> Result<Vec<u8>, String>;
     /// Справочник сотрудников организации.
     fn users(&self) -> Result<Vec<User>, String>;
+    /// Текущий пользователь: под ним работает приложение.
+    fn me(&self) -> Result<User, String>;
     /// Справочник приоритетов организации.
     fn priorities(&self) -> Result<Vec<EntityRef>, String>;
     /// Справочник типов задач организации.
     fn issue_types(&self) -> Result<Vec<EntityRef>, String>;
+    /// Очереди организации: где создаются задачи.
+    fn queues(&self) -> Result<Vec<EntityRef>, String>;
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String>;
     fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String>;
     fn upload(&self, key: &IssueKey, upload: &AttachmentUpload) -> Result<Attachment, String>;
+    fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), String>;
     fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, String>;
+    fn update_comment(
+        &self,
+        key: &IssueKey,
+        comment_id: &str,
+        text: &str,
+    ) -> Result<Comment, String>;
+    fn add_link(&self, key: &IssueKey, relationship: &str, target: &str) -> Result<Link, String>;
+    fn remove_link(&self, key: &IssueKey, link_id: &str) -> Result<(), String>;
     fn execute_transition(&self, key: &IssueKey, transition_id: &str) -> Result<(), String>;
 }
 
@@ -160,6 +173,11 @@ impl Api for TrackerApi {
             .and_then(|client| client.users().map_err(describe))
     }
 
+    fn me(&self) -> Result<User, String> {
+        self.client()
+            .and_then(|client| client.myself().map_err(describe))
+    }
+
     fn priorities(&self) -> Result<Vec<EntityRef>, String> {
         self.client()
             .and_then(|client| client.priorities().map_err(describe))
@@ -168,6 +186,11 @@ impl Api for TrackerApi {
     fn issue_types(&self) -> Result<Vec<EntityRef>, String> {
         self.client()
             .and_then(|client| client.issue_types().map_err(describe))
+    }
+
+    fn queues(&self) -> Result<Vec<EntityRef>, String> {
+        self.client()
+            .and_then(|client| client.queues().map_err(describe))
     }
 
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
@@ -191,10 +214,43 @@ impl Api for TrackerApi {
             .map_err(describe)
     }
 
+    fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .remove_attachment(key, attachment_id)
+            .map_err(describe)
+    }
+
     fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, String> {
         let client = self.client()?;
         TrackerWriter::new(&client, WriteAccess::allow())
             .add_comment(key, text)
+            .map_err(describe)
+    }
+
+    fn update_comment(
+        &self,
+        key: &IssueKey,
+        comment_id: &str,
+        text: &str,
+    ) -> Result<Comment, String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .update_comment(key, comment_id, text)
+            .map_err(describe)
+    }
+
+    fn add_link(&self, key: &IssueKey, relationship: &str, target: &str) -> Result<Link, String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .add_link(key, relationship, target)
+            .map_err(describe)
+    }
+
+    fn remove_link(&self, key: &IssueKey, link_id: &str) -> Result<(), String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .remove_link(key, link_id)
             .map_err(describe)
     }
 
