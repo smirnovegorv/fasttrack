@@ -1721,6 +1721,10 @@ impl FastTrackerApp {
     /// Ищет задачу для связи после паузы в наборе.
     fn poll_link_search(&mut self, ctx: &egui::Context) {
         if !self.model.link_dialog.visible {
+            // Диалог закрылся не только по «Отмене» (например, связь уже
+            // добавлена): состояние поиска иначе переживёт его открытие.
+            self.link_search_sent.clear();
+            self.link_search_at = None;
             return;
         }
 
@@ -1835,12 +1839,19 @@ impl FastTrackerApp {
                         }
 
                         ui.add_space(8.0);
+                        if let Some(error) = &self.model.link_dialog.error {
+                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER));
+                            ui.add_space(6.0);
+                        }
                         ui.horizontal(|ui| {
-                            let ready = self.model.link_dialog.selected.is_some();
-                            if ui
-                                .add_enabled(ready, egui::Button::new("Связать"))
-                                .clicked()
-                            {
+                            let busy = self.model.link_dialog.busy;
+                            let ready = !busy && self.model.link_dialog.selected.is_some();
+                            let label = if busy {
+                                "Связываю…"
+                            } else {
+                                "Связать"
+                            };
+                            if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
                                 let effects = self.model.submit_link_find();
                                 self.apply(effects);
                             }
@@ -1873,12 +1884,21 @@ impl FastTrackerApp {
                             .color(MUTED),
                         );
                         ui.add_space(8.0);
+                        if let Some(error) = &self.model.link_dialog.error {
+                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER));
+                            ui.add_space(6.0);
+                        }
                         ui.horizontal(|ui| {
-                            let ready = !self.model.link_dialog.summary.trim().is_empty();
-                            if ui
-                                .add_enabled(ready, egui::Button::new("Создать и связать"))
-                                .clicked()
-                            {
+                            let busy = self.model.link_dialog.busy;
+                            let ready = !busy
+                                && !self.model.link_dialog.summary.trim().is_empty()
+                                && !self.model.link_dialog.queue.trim().is_empty();
+                            let label = if busy {
+                                "Создаю…"
+                            } else {
+                                "Создать и связать"
+                            };
+                            if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
                                 let effects = self.model.submit_link_create();
                                 self.apply(effects);
                             }

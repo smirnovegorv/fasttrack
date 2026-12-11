@@ -741,14 +741,18 @@ fn comments(
     action
 }
 
-/// Связи задачи: тип, вторая задача, удаление.
-/// Типы связей, которые предлагаем: ключи из справочника Трекера.
+/// Типы связей, которые предлагаем.
+///
+/// API принимает английскую фразу (`depends on`), а не id из `/linktypes`
+/// (`depends`): на id Трекер отвечает `400 Unrecognized value`. Ключ здесь —
+/// именно фраза для создания. У пришедшей связи в `link_type` лежит id,
+/// поэтому её подпись берём из `label` ответа.
 pub const LINK_TYPES: [(&str, &str); 5] = [
     ("relates", "связана с"),
-    ("dependsOn", "зависит от"),
-    ("blocks", "блокирует"),
+    ("depends on", "зависит от"),
+    ("is dependent by", "блокирует"),
     ("duplicates", "дублирует"),
-    ("parent", "родительская"),
+    ("is parent task for", "родительская"),
 ];
 
 /// Как называется тип связи для интерфейса.
@@ -759,6 +763,7 @@ pub fn link_type_title(key: &str) -> String {
         .map_or_else(|| key.to_owned(), |(_, title)| (*title).to_owned())
 }
 
+/// Связи задачи: тип, вторая задача, удаление.
 fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
     let Some(links) = open.links.clone() else {
         loading(ui, "Связи");
@@ -916,6 +921,20 @@ mod tests {
             parent: None,
             cover: None,
         }
+    }
+
+    /// API принимает фразу, а не id из `/linktypes`: на id он отвечает 400.
+    #[test]
+    fn link_types_send_api_phrases() {
+        for (key, _) in LINK_TYPES {
+            assert!(
+                !matches!(key, "dependsOn" | "blocks" | "parent"),
+                "id из справочника Трекер отвергает: {key}"
+            );
+        }
+        assert!(LINK_TYPES.iter().any(|(key, _)| *key == "relates"));
+        assert!(LINK_TYPES.iter().any(|(key, _)| *key == "depends on"));
+        assert_eq!(link_type_title("depends on"), "зависит от");
     }
 
     /// Панель с ошибкой сохранения: раскладка не должна падать.

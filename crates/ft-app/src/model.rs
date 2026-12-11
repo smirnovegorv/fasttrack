@@ -342,6 +342,8 @@ pub struct LinkDialog {
     pub relationship: String,
     /// Строка поиска второй задачи.
     pub query: String,
+    /// Номер запроса поиска: ответ на устаревший не показываем.
+    pub search_request: u64,
     /// Найденные задачи: `None` — поиск ещё не выполнялся.
     pub results: Option<Vec<Issue>>,
     /// Выбранная задача из результатов.
@@ -349,6 +351,11 @@ pub struct LinkDialog {
     /// Новая задача: очередь и заголовок.
     pub queue: String,
     pub summary: String,
+    /// Запрос уже ушёл: кнопки не должны отправлять второй.
+    pub busy: bool,
+    /// Ошибка последней попытки: видна в самом диалоге, а не только
+    /// в нижней строке окна.
+    pub error: Option<String>,
 }
 
 impl Default for LinkDialog {
@@ -358,10 +365,13 @@ impl Default for LinkDialog {
             tab: LinkTab::Find,
             relationship: "relates".to_owned(),
             query: String::new(),
+            search_request: 0,
             results: None,
             selected: None,
             queue: String::new(),
             summary: String::new(),
+            busy: false,
+            error: None,
         }
     }
 }
@@ -467,6 +477,40 @@ fn search_rank(issue: &Issue, needle: &str) -> u8 {
     } else {
         2
     }
+}
+
+/// Полные ключи загруженных задач для введённого номера.
+///
+/// `Key:` в языке запросов Трекера сравнивает только точный ключ, поэтому
+/// «1362» само по себе не находит `BACKEND-1362`. Номер разрешаем по уже
+/// загруженным карточкам: они на экране, и пользователь ждёт именно их.
+/// Полный ключ в запрос попадает и сам по себе, поэтому задача находится,
+/// даже когда её карточки ещё нет.
+fn search_keys(text: &str, issues: &[Issue]) -> Vec<IssueKey> {
+    let needle = text.trim().to_lowercase();
+    if needle.is_empty() || !needle.chars().all(|character| character.is_ascii_digit()) {
+        return Vec::new();
+    }
+
+    issues
+        .iter()
+        .filter(|issue| key_answers(&issue.key, &needle))
+        .map(|issue| issue.key.clone())
+        .collect()
+}
+
+/// Расставляет найденные задачи по важности совпадения.
+///
+/// Общая для поиска над доской и для выбора второй задачи связи: в обоих
+/// случаях ключ или заголовок важнее описания, а описание — комментариев.
+fn rank_search(issues: Vec<Issue>, needle: &str) -> Vec<Issue> {
+    let needle = needle.trim().to_lowercase();
+    let mut issues: Vec<(u8, Issue)> = issues
+        .into_iter()
+        .map(|issue| (search_rank(&issue, &needle), issue))
+        .collect();
+    issues.sort_by_key(|(rank, _)| *rank);
+    issues.into_iter().map(|(_, issue)| issue).collect()
 }
 
 /// Состояние окна целиком.
@@ -840,9 +884,55 @@ impl BoardModel {
                 Vec::new()
             }
 
-            Event::IssueSearch { issues } => {
+            Event::IssueSearch { request_id, issues } => {
+                // Ответ на прежний запрос не показываем: пока он шёл, текст
+                // мог смениться.
+                if self.link_dialog.visible && request_id == self.link_dialog.search_request {
+                    self.link_dialog.results = Some(rank_search(issues, &self.link_dialog.query));
+                }
+                Vec::new()
+            }
+
+            Event::LinkFailed(message) => {
+                // Ошибку показываем и в диалоге: нижнюю строку легко
+                // не заметить, а диалог без неё выглядит как «ничего
+                // не произошло».
                 if self.link_dialog.visible {
-                    self.link_dialog.results = Some(issues);
+                    self.link_dialog.busy = false;
+                    self.link_dialog.error = Some(message);
+                } else {
+                    self.status = Status::Failed(message);
+                }
+                Vec::new()
+            }
+
+            Event::LinkedIssueCreated { key, issue, link } => {
+                let issue = *issue;
+                let created = issue.key.clone();
+                if self.issue_fits_board(&issue) {
+                    self.issues.insert(0, issue);
+                }
+                self.link_dialog = LinkDialog::default();
+
+                match link {
+                    Ok(link) => {
+                        if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                            if let Some(links) = open.links.as_mut() {
+                                if !links.iter().any(|item| item.id == link.id) {
+                                    links.push(link);
+                                }
+                            }
+                        }
+                        self.status = Status::Ready;
+                        self.notice = Some(format!("Задача {created} создана и связана"));
+                    }
+                    Err(message) => {
+                        // Задача уже есть, поэтому диалог закрываем: повторное
+                        // нажатие создало бы вторую такую же.
+                        self.status = Status::Failed(format!(
+                            "Задача {created} создана, но связь не добавлена: {message}"
+                        ));
+                    }
                 }
                 Vec::new()
             }
@@ -1216,16 +1306,7 @@ impl BoardModel {
     /// загруженной доске: карточка на экране есть, и пользователь ждёт её,
     /// а не пустой список.
     fn key_matches(&self, text: &str) -> Vec<IssueKey> {
-        let needle = text.trim().to_lowercase();
-        if needle.is_empty() || !needle.chars().all(|character| character.is_ascii_digit()) {
-            return Vec::new();
-        }
-
-        self.board_issues
-            .iter()
-            .filter(|issue| key_answers(&issue.key, &needle))
-            .map(|issue| issue.key.clone())
-            .collect()
+        search_keys(text, &self.board_issues)
     }
 
     /// Показываются ли сейчас результаты поиска.
@@ -1253,13 +1334,7 @@ impl BoardModel {
 
     /// Расставляет результаты поиска по важности совпадения.
     fn ranked_search(&self, issues: Vec<Issue>) -> Vec<Issue> {
-        let needle = self.search_text.trim().to_lowercase();
-        let mut issues: Vec<(u8, Issue)> = issues
-            .into_iter()
-            .map(|issue| (search_rank(&issue, &needle), issue))
-            .collect();
-        issues.sort_by_key(|(rank, _)| *rank);
-        issues.into_iter().map(|(_, issue)| issue).collect()
+        rank_search(issues, &self.search_text)
     }
 
     /// Перезагрузить экран целиком — как F5 в браузере.
@@ -1334,6 +1409,9 @@ impl BoardModel {
     pub fn open_issue(&mut self, key: IssueKey) -> Vec<Effect> {
         // Сообщение о прошлом действии больше не актуально.
         self.notice = None;
+        // Диалог связи относился к прежней задаче: со сменой задачи он
+        // потерял бы адресата.
+        self.link_dialog = LinkDialog::default();
 
         let preview = self.issues.iter().find(|issue| issue.key == key).cloned();
 
@@ -1359,6 +1437,9 @@ impl BoardModel {
         self.remember_drafts();
         self.open = None;
         self.selected = None;
+        // Без открытой задачи связывать нечего: диалог не должен оставаться
+        // на экране с неработающими кнопками.
+        self.link_dialog = LinkDialog::default();
 
         if self.config.open_issue.take().is_some() {
             vec![Effect::Persist]
@@ -2083,9 +2164,17 @@ impl BoardModel {
     }
 
     /// Ищет задачу для связи по всей организации.
+    ///
+    /// Логика та же, что у поиска над доской: в запрос входят заголовок,
+    /// описание, комментарии, исполнитель и ключ, а введённый номер модель
+    /// разрешает в полный ключ по загруженным карточкам. Так «1380» находит
+    /// `BACKEND-1380`, хотя трекерный `Key:` понимает только полный ключ.
     pub fn search_for_link(&mut self, text: &str) -> Vec<Effect> {
         self.link_dialog.query = text.to_owned();
+        self.link_dialog.error = None;
         let text = text.trim().to_owned();
+
+        self.link_dialog.search_request = self.link_dialog.search_request.wrapping_add(1);
 
         if text.is_empty() {
             self.link_dialog.results = None;
@@ -2094,7 +2183,25 @@ impl BoardModel {
         }
 
         self.link_dialog.results = None;
-        vec![Effect::Worker(Command::SearchIssues { text })]
+        self.link_dialog.selected = None;
+        let keys = self.link_search_keys(&text);
+        vec![Effect::Worker(Command::SearchIssues {
+            text,
+            keys,
+            request_id: self.link_dialog.search_request,
+        })]
+    }
+
+    /// Полные ключи задач, уже загруженных на доску, для введённого номера.
+    fn link_search_keys(&self, text: &str) -> Vec<IssueKey> {
+        // Во время поиска по доске полный список лежит в `board_issues`,
+        // а `issues` — это результаты. Для номера нужен полный список.
+        let loaded = if self.searching {
+            &self.board_issues
+        } else {
+            &self.issues
+        };
+        search_keys(text, loaded)
     }
 
     /// Выбирает найденную задачу.
@@ -2108,12 +2215,14 @@ impl BoardModel {
             return Vec::new();
         };
         let Some(target) = self.link_dialog.selected.clone() else {
-            self.notice = Some("Выберите задачу из списка".to_owned());
+            self.link_dialog.error = Some("Выберите задачу из списка".to_owned());
             return Vec::new();
         };
 
         let key = open.key.clone();
         let relationship = self.link_dialog.relationship.clone();
+        self.link_dialog.busy = true;
+        self.link_dialog.error = None;
         vec![Effect::Worker(Command::AddLink {
             key,
             relationship,
@@ -2131,16 +2240,18 @@ impl BoardModel {
         let queue = self.link_dialog.queue.trim().to_owned();
 
         if summary.is_empty() {
-            self.notice = Some("Нужен заголовок новой задачи".to_owned());
+            self.link_dialog.error = Some("Нужен заголовок новой задачи".to_owned());
             return Vec::new();
         }
         if queue.is_empty() {
-            self.notice = Some("Нужна очередь новой задачи".to_owned());
+            self.link_dialog.error = Some("Нужна очередь новой задачи".to_owned());
             return Vec::new();
         }
 
         let key = open.key.clone();
         let relationship = self.link_dialog.relationship.clone();
+        self.link_dialog.busy = true;
+        self.link_dialog.error = None;
         vec![Effect::Worker(Command::CreateLinkedIssue {
             key,
             queue,
@@ -4443,6 +4554,14 @@ mod panel_tests {
         config.board = Some(5);
         let mut model = BoardModel::new(config);
 
+        // Доска загружена до открытия задачи: так карточки новой задачи
+        // проверяются на принадлежность доске.
+        model.on_event(Event::Board {
+            board: board(),
+            issues: vec![issue_with_key("A-1")],
+            has_more: false,
+        });
+
         let issue = issue_with_key("A-1");
         model.open_issue(key("A-1"));
         model.on_event(Event::IssueOpened {
@@ -4456,6 +4575,15 @@ mod panel_tests {
             cached: false,
         });
         model
+    }
+
+    fn board() -> Board {
+        Board {
+            id: 5,
+            name: "Пять".to_owned(),
+            columns: Vec::new(),
+            use_ranking: false,
+        }
     }
 
     fn issue_with_key(value: &str) -> Issue {
@@ -4478,6 +4606,15 @@ mod panel_tests {
             status_start: None,
             parent: None,
             cover: None,
+        }
+    }
+
+    /// Найденная задача: заголовок и описание важны расстановке.
+    fn found(value: &str, summary: &str, description: &str) -> Issue {
+        Issue {
+            summary: summary.to_owned(),
+            description: description.to_owned(),
+            ..issue_with_key(value)
         }
     }
 
@@ -4767,28 +4904,101 @@ mod panel_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::SearchIssues { text })] if text == "рельеф"
+            [Effect::Worker(Command::SearchIssues { text, .. })] if text == "рельеф"
         ));
         assert!(model.link_dialog.results.is_none(), "пока идёт поиск");
+    }
+
+    #[test]
+    fn link_search_resolves_a_number_to_the_full_key() {
+        let mut model = model();
+        model.on_event(Event::BoardRefreshed {
+            board_id: 5,
+            issues: vec![
+                found("A-1", "Рельеф участка", ""),
+                found("BACKEND-1380", "Сделать поддержку рельефа", ""),
+            ],
+        });
+        model.open_link_dialog();
+
+        let effects = model.search_for_link("1380");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Worker(Command::SearchIssues { text, keys, .. })]
+                    if text == "1380"
+                        && keys.len() == 1
+                        && keys[0].as_str() == "BACKEND-1380"
+            ),
+            "номер ключа должен разрешиться так же, как в поиске над доской: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn link_search_ranks_the_same_way_as_the_board() {
+        let mut model = model();
+        model.open_link_dialog();
+        model.search_for_link("рельеф");
+        let request_id = model.link_dialog.search_request;
+
+        model.on_event(Event::IssueSearch {
+            request_id,
+            issues: vec![
+                found("A-2", "Ничего", "Рельеф упомянут в описании"),
+                found("BACKEND-1380", "Рельеф участка", ""),
+            ],
+        });
+
+        let results = model
+            .link_dialog
+            .results
+            .as_ref()
+            .expect("результаты пришли");
+        assert_eq!(
+            results[0].key.as_str(),
+            "BACKEND-1380",
+            "совпадение в заголовке важнее совпадения в описании"
+        );
+    }
+
+    #[test]
+    fn stale_link_search_is_ignored() {
+        let mut model = model();
+        model.open_link_dialog();
+        model.search_for_link("рельеф");
+
+        model.on_event(Event::IssueSearch {
+            request_id: model.link_dialog.search_request + 1,
+            issues: vec![issue_with_key("A-9")],
+        });
+
+        assert!(
+            model.link_dialog.results.is_none(),
+            "ответ на прежний запрос не должен показываться"
+        );
     }
 
     #[test]
     fn picked_issue_is_linked() {
         let mut model = model();
         model.open_link_dialog();
+        let request_id = model.link_dialog.search_request;
         model.on_event(Event::IssueSearch {
+            request_id,
             issues: vec![issue_with_key("ARCHGAN-9")],
         });
         model.pick_link_issue(&key("ARCHGAN-9"));
-        model.link_dialog.relationship = "blocks".to_owned();
+        model.link_dialog.relationship = "is dependent by".to_owned();
 
         let effects = model.submit_link_find();
 
         assert!(matches!(
             effects.as_slice(),
             [Effect::Worker(Command::AddLink { target, relationship, .. })]
-                if target == "ARCHGAN-9" && relationship == "blocks"
+                if target == "ARCHGAN-9" && relationship == "is dependent by"
         ));
+        assert!(model.link_dialog.busy, "второй запрос не отправить");
     }
 
     #[test]
@@ -4799,7 +5009,33 @@ mod panel_tests {
         let effects = model.submit_link_find();
 
         assert!(effects.is_empty());
-        assert!(matches!(&model.notice, Some(text) if text.contains("Выберите")));
+        assert!(
+            matches!(&model.link_dialog.error, Some(text) if text.contains("Выберите")),
+            "ошибка видна в самом диалоге"
+        );
+        assert!(!model.link_dialog.busy);
+    }
+
+    #[test]
+    fn link_failure_is_shown_in_the_dialog_and_unlocks_it() {
+        let mut model = model();
+        model.open_link_dialog();
+        let request_id = model.link_dialog.search_request;
+        model.on_event(Event::IssueSearch {
+            request_id,
+            issues: vec![issue_with_key("ARCHGAN-9")],
+        });
+        model.pick_link_issue(&key("ARCHGAN-9"));
+        model.submit_link_find();
+
+        model.on_event(Event::LinkFailed("Трекер отклонил связь".to_owned()));
+
+        assert_eq!(
+            model.link_dialog.error.as_deref(),
+            Some("Трекер отклонил связь")
+        );
+        assert!(!model.link_dialog.busy, "после ошибки можно повторить");
+        assert!(model.link_dialog.visible, "набранное не теряется");
     }
 
     #[test]
@@ -4817,6 +5053,75 @@ mod panel_tests {
             [Effect::Worker(Command::CreateLinkedIssue { queue, summary, .. })]
                 if queue == "ARCHGAN" && summary == "Новая по связи"
         ));
+        assert!(model.link_dialog.busy);
+    }
+
+    #[test]
+    fn created_link_issue_appears_on_the_board() {
+        let mut model = model();
+        model.open.as_mut().expect("задача открыта").links = Some(Vec::new());
+        model.open_link_dialog();
+
+        model.on_event(Event::LinkedIssueCreated {
+            key: key("A-1"),
+            issue: Box::new(issue_with_key("A-7")),
+            link: Ok(Link {
+                id: "3".to_owned(),
+                direction: ft_core::LinkDirection::Outward,
+                link_type: "relates".to_owned(),
+                label: "связана с".to_owned(),
+                target_key: key("A-7"),
+                target_summary: "Новая по связи".to_owned(),
+            }),
+        });
+
+        assert!(!model.link_dialog.visible, "диалог закрылся");
+        assert!(
+            model.issues.iter().any(|issue| issue.key.as_str() == "A-7"),
+            "карточка новой задачи видна сразу"
+        );
+        assert_eq!(
+            model
+                .open
+                .as_ref()
+                .and_then(|open| open.links.as_ref())
+                .map(Vec::len),
+            Some(1),
+            "связь добавлена в панель"
+        );
+    }
+
+    #[test]
+    fn created_issue_without_link_reports_both_halves() {
+        let mut model = model();
+        model.open_link_dialog();
+
+        model.on_event(Event::LinkedIssueCreated {
+            key: key("A-1"),
+            issue: Box::new(issue_with_key("A-7")),
+            link: Err("Трекер отклонил связь".to_owned()),
+        });
+
+        assert!(!model.link_dialog.visible, "повтор создал бы дубль");
+        assert!(model.issues.iter().any(|issue| issue.key.as_str() == "A-7"));
+        assert!(
+            matches!(&model.status, Status::Failed(text) if text.contains("A-7") && text.contains("связь не добавлена")),
+            "видно, что задача создана, а связи нет: {:?}",
+            model.status
+        );
+    }
+
+    #[test]
+    fn closing_the_issue_closes_the_link_dialog() {
+        let mut model = model();
+        model.open_link_dialog();
+
+        model.close_issue();
+
+        assert!(
+            !model.link_dialog.visible,
+            "без открытой задачи диалог связывать нечего"
+        );
     }
 
     #[test]

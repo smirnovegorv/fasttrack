@@ -179,12 +179,15 @@ pub fn show(
     // отрисовки: если ни карточка, ни зона приёма клик не забрали — значит он
     // пришёлся на фон. Только левая кнопка: правая открывает меню карточки
     // и не должна закрывать открытую задачу.
+    //
+    // Доска должна быть верхним слоем под указателем: окно диалога или
+    // выпадающий список поверх неё перекрывают её. Иначе клик по кнопке
+    // «Добавить связь» сначала закрывал бы панель задачи, и обработчик кнопки
+    // уже не находил, что с чем связывать.
     if action.is_none() {
         let clicked = ui.input(|input| input.pointer.primary_clicked());
-        let inside = ui
-            .input(|input| input.pointer.interact_pos())
-            .is_some_and(|position| ui.max_rect().contains(position));
-        if clicked && inside {
+        let over_board = ui.ctx().rect_contains_pointer(ui.layer_id(), ui.max_rect());
+        if deselects_board(clicked, over_board) {
             action = Some(BoardAction::Deselect);
         }
     }
@@ -193,6 +196,14 @@ pub fn show(
         action,
         offset: area.state.clamped_offset(),
     }
+}
+
+/// Закрывает ли клик панель задачи.
+///
+/// `over_board` ложно, когда под указателем другое окно: диалог, меню или
+/// подсказка. Такой клик принадлежит им, а не доске.
+fn deselects_board(clicked: bool, over_board: bool) -> bool {
+    clicked && over_board
 }
 
 /// Тянет доску средней кнопкой мыши. `true` — кнопка зажата над доской.
@@ -837,6 +848,16 @@ mod tests {
     use ft_core::EntityRef;
 
     use super::*;
+
+    #[test]
+    fn click_over_a_window_does_not_close_the_panel() {
+        assert!(deselects_board(true, true), "клик по фону доски закрывает");
+        assert!(
+            !deselects_board(true, false),
+            "клик по диалогу поверх доски не должен закрывать панель"
+        );
+        assert!(!deselects_board(false, true), "без клика закрывать нечего");
+    }
 
     fn issue_with_parent(parent: Option<EntityRef>) -> Issue {
         Issue {

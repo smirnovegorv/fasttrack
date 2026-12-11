@@ -52,13 +52,14 @@ fn board_query(board_id: u64) -> String {
     format!("Boards: {board_id}")
 }
 
-/// Запрос поиска по доске.
+/// Условия поиска по тексту — общие для доски и для выбора второй задачи
+/// связи.
 ///
 /// `Key:` в языке запросов Трекера сравнивает только точный ключ, поэтому
 /// сам текст туда тоже попадает: набранный полностью `BACKEND-1362` находится
 /// без всякой догадки. Номер, введённый отдельно («1362»), модель разрешает
-/// по загруженной доске и передаёт полные ключи в [`Command::SearchBoard`].
-fn search_query(board_id: u64, text: &str, keys: &[IssueKey]) -> String {
+/// по загруженным карточкам и передаёт полные ключи.
+fn search_terms(text: &str, keys: &[IssueKey]) -> String {
     let quoted = text.replace('"', "");
     let mut terms = vec![
         format!("Summary: \"{quoted}\""),
@@ -75,7 +76,61 @@ fn search_query(board_id: u64, text: &str, keys: &[IssueKey]) -> String {
         }
     }
 
-    format!("Boards: {board_id} AND ({})", terms.join(" OR "))
+    terms.join(" OR ")
+}
+
+/// Запрос поиска по доске.
+fn board_search_query(board_id: u64, text: &str, keys: &[IssueKey]) -> String {
+    format!("Boards: {board_id} AND ({})", search_terms(text, keys))
+}
+
+/// Запрос поиска по всей организации — для выбора второй задачи связи.
+fn link_search_query(text: &str, keys: &[IssueKey]) -> String {
+    search_terms(text, keys)
+}
+
+/// Добавляет к результатам задачи, найденные по точному ключу.
+///
+/// `Key:` в языке запросов не влияет на порядок выдачи: при вводе номера
+/// («2») по тексту находится столько задач, что нужная может не попасть
+/// в страницу. Поэтому ключи, разрешённые моделью, запрашиваем отдельно
+/// и ставим их в начало. Ошибку второго запроса не показываем: основные
+/// результаты уже есть, и поиск из-за неё не должен выглядеть сломанным.
+fn with_key_matches(
+    client: &TrackerClient<UreqTransport>,
+    issues: Vec<Issue>,
+    keys: &[IssueKey],
+) -> Vec<Issue> {
+    if keys.is_empty() {
+        return issues;
+    }
+
+    let query = keys
+        .iter()
+        .map(|key| format!("Key: \"{key}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let Ok(found) = client.search(
+        &IssueQuery::new(query)
+            .per_page(keys.len() as u32)
+            .fields(SEARCH_FIELDS)
+            .expand(["sfDecoration"]),
+    ) else {
+        return issues;
+    };
+
+    merge_key_matches(issues, found)
+}
+
+/// Ставит найденные по ключу задачи в начало, не дублируя их.
+fn merge_key_matches(issues: Vec<Issue>, found: Vec<Issue>) -> Vec<Issue> {
+    let mut merged = found;
+    for issue in issues {
+        if !merged.iter().any(|known| known.key == issue.key) {
+            merged.push(issue);
+        }
+    }
+    merged
 }
 
 /// Поля результата поиска: описание нужно для расстановки по важности.
@@ -265,6 +320,10 @@ pub enum Command {
     /// Поиск задач по всей организации — для выбора второй задачи связи.
     SearchIssues {
         text: String,
+        /// Полные ключи, которые модель разрешила из введённого номера.
+        keys: Vec<IssueKey>,
+        /// Номер запроса: ответ на устаревший поиск модель отбрасывает.
+        request_id: u64,
     },
     /// Проверить изменения в задачах, где я исполнитель или наблюдатель.
     CheckWatch {
@@ -345,8 +404,22 @@ pub enum Event {
         old_id: String,
         link: Link,
     },
+    /// Связь добавить не удалось: причина видна прямо в диалоге.
+    LinkFailed(String),
+    /// Новая задача для связи создана; `link` — удалась ли сама связь.
+    ///
+    /// Событие отдельное, потому что после создания отказ связи уже нельзя
+    /// показывать как «ничего не произошло»: задача осталась на доске.
+    LinkedIssueCreated {
+        /// Задача, к которой добавляли связь.
+        key: IssueKey,
+        issue: Box<Issue>,
+        link: Result<Link, String>,
+    },
     /// Найденные задачи для выбора второй задачи связи.
     IssueSearch {
+        /// Номер запроса: ответ на устаревший поиск не показываем.
+        request_id: u64,
         issues: Vec<Issue>,
     },
     /// Изменения в моих задачах с указанного момента.
@@ -1298,21 +1371,23 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
                 return;
             }
 
-            let search = IssueQuery::new(search_query(board_id, &text, &keys))
+            let search = IssueQuery::new(board_search_query(board_id, &text, &keys))
                 .per_page(SEARCH_PAGE_SIZE)
                 .fields(SEARCH_FIELDS)
                 .expand(["sfDecoration"]);
 
             match client.search(&search) {
                 // Описание нужно, чтобы понять, где нашлось совпадение,
-                // и расставить результаты по важности.
+                // и расставить результаты по важности. Ключи, которые
+                // модель разрешила из номера, запрашиваем отдельно: так
+                // совпадение по ключу не теряется среди совпадений по тексту.
                 Ok(issues) => emit(
                     runtime,
                     snapshot.epoch,
                     Event::BoardSearch {
                         board_id,
                         request_id,
-                        issues,
+                        issues: with_key_matches(client, issues, &keys),
                     },
                 ),
                 Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
@@ -1443,7 +1518,7 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             let writer = TrackerWriter::new(client, WriteAccess::allow());
             match writer.add_link(&key, &relationship, &target) {
                 Ok(link) => emit(runtime, snapshot.epoch, Event::LinkAdded { key, link }),
-                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                Err(error) => emit(runtime, snapshot.epoch, Event::LinkFailed(describe(&error))),
             }
         }
 
@@ -1485,31 +1560,51 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             let created = match writer.create_issue(&draft) {
                 Ok(issue) => issue,
                 Err(error) => {
-                    emit(runtime, snapshot.epoch, Event::Failed(describe(&error)));
+                    emit(runtime, snapshot.epoch, Event::LinkFailed(describe(&error)));
                     return;
                 }
             };
 
             remember_issue(&snapshot.issues, &created);
 
-            match writer.add_link(&key, &relationship, created.key.as_str()) {
-                Ok(link) => emit(runtime, snapshot.epoch, Event::LinkAdded { key, link }),
-                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
-            }
+            // Связь может не получиться уже после создания задачи. Событие
+            // несёт обе половины, чтобы интерфейс показал задачу на доске
+            // и честно сказал, что связи нет.
+            let link = writer
+                .add_link(&key, &relationship, created.key.as_str())
+                .map_err(|error| describe(&error));
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::LinkedIssueCreated {
+                    key,
+                    issue: Box::new(created),
+                    link,
+                },
+            );
 
             schedule_reconcile(&runtime.commands, runtime.board_id());
         }
 
-        Command::SearchIssues { text } => {
-            let quoted = text.replace('"', "");
-            let query = format!("Summary: \"{quoted}\" OR Key: \"{quoted}\"");
-            let search = IssueQuery::new(query)
+        Command::SearchIssues {
+            text,
+            keys,
+            request_id,
+        } => {
+            let search = IssueQuery::new(link_search_query(&text, &keys))
                 .per_page(LINK_SEARCH_PAGE_SIZE)
                 .fields(SEARCH_FIELDS);
 
             match client.search(&search) {
-                Ok(issues) => emit(runtime, snapshot.epoch, Event::IssueSearch { issues }),
-                Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
+                Ok(issues) => emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::IssueSearch {
+                        request_id,
+                        issues: with_key_matches(client, issues, &keys),
+                    },
+                ),
+                Err(error) => emit(runtime, snapshot.epoch, Event::LinkFailed(describe(&error))),
             }
         }
 
@@ -2031,6 +2126,29 @@ mod tests {
         IssueKey::parse("A-1").expect("ключ корректен")
     }
 
+    fn issue(value: &str) -> Issue {
+        Issue {
+            key: IssueKey::parse(value).expect("ключ корректен"),
+            summary: "Задача".to_owned(),
+            description: String::new(),
+            status: ft_core::EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: None,
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: Vec::new(),
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            parent: None,
+            cover: None,
+        }
+    }
+
     #[test]
     fn errors_carry_a_hint() {
         let message = describe(&ft_api::ApiError::Unauthorized);
@@ -2038,14 +2156,48 @@ mod tests {
     }
 
     #[test]
-    fn search_query_looks_for_the_key_too() {
+    fn key_matches_are_put_first_without_duplicates() {
+        let merged = merge_key_matches(
+            vec![issue("A-1"), issue("A-2")],
+            vec![issue("A-2"), issue("A-3")],
+        );
+
+        let keys: Vec<&str> = merged.iter().map(|issue| issue.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["A-2", "A-3", "A-1"],
+            "точное совпадение по ключу идёт первым, текст не дублируется"
+        );
+    }
+
+    #[test]
+    fn board_search_query_looks_for_the_key_too() {
         let keys = vec![IssueKey::parse("BACKEND-1362").expect("ключ")];
 
         assert_eq!(
-            search_query(63, "1362", &keys),
+            board_search_query(63, "1362", &keys),
             "Boards: 63 AND (Summary: \"1362\" OR Description: \"1362\" \
              OR Comment: \"1362\" OR Assignee: \"1362\" OR Key: \"1362\" \
              OR Key: \"BACKEND-1362\")"
+        );
+    }
+
+    #[test]
+    fn search_queries_share_the_same_terms() {
+        let keys = vec![IssueKey::parse("BACKEND-1362").expect("ключ")];
+        let terms = search_terms("рельеф", &keys);
+
+        assert_eq!(link_search_query("рельеф", &keys), terms);
+        assert_eq!(
+            board_search_query(63, "рельеф", &keys),
+            format!("Boards: 63 AND ({terms})"),
+            "поиск по связи отличается от поиска по доске только фильтром доски"
+        );
+        assert!(
+            terms.contains("Description: \"рельеф\"")
+                && terms.contains("Comment: \"рельеф\"")
+                && terms.contains("Assignee: \"рельеф\""),
+            "окна поиска ищут по одним и тем же полям: {terms}"
         );
     }
 
@@ -2054,7 +2206,7 @@ mod tests {
         let keys = vec![IssueKey::parse("BACKEND-1362").expect("ключ")];
 
         assert_eq!(
-            search_query(63, "backend-1362", &keys)
+            board_search_query(63, "backend-1362", &keys)
                 .matches("Key:")
                 .count(),
             1,
