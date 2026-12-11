@@ -24,8 +24,8 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use crate::api::TrackerApi;
 use crate::link::AppLink;
 use crate::toolbox::{
-    CallRecord, CommentArgs, MoveArgs, ReferenceArgs, Shared, TaskArgs, TasksArgs, ToolOptions,
-    ToolOutcome, Toolbox, UpdateTaskArgs,
+    CallRecord, CommentArgs, CreateTaskArgs, MoveArgs, ReferenceArgs, Shared, TaskArgs, TasksArgs,
+    ToolOptions, ToolOutcome, Toolbox, UpdateTaskArgs,
 };
 
 /// Настройки запуска сервера.
@@ -366,8 +366,23 @@ impl FtMcp {
     }
 
     #[tool(
+        name = "create_task",
+        description = "Создаёт задачу в очереди. Можно сразу приложить файлы: они появятся \
+                       во вложениях и ссылками в описании. Пути к файлам — абсолютные.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn create_task(
+        &self,
+        Parameters(args): Parameters<CreateTaskArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run(move |toolbox| toolbox.create_task(&args)).await
+    }
+
+    #[tool(
         name = "comment",
-        description = "Добавляет комментарий к задаче в разметке YFM.",
+        description = "Добавляет комментарий к задаче в разметке YFM. Можно приложить файлы: \
+                       они загрузятся в задачу и появятся ссылками в комментарии. \
+                       Пути к файлам — абсолютные.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn comment(
@@ -490,6 +505,7 @@ mod tests {
             "task",
             "image",
             "file",
+            "create_task",
             "update_task",
             "move",
             "comment",

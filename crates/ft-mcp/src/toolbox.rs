@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
-use ft_api::IssuePatch;
+use ft_api::{AttachmentUpload, IssuePatch, NewIssue};
 use ft_core::{Attachment, Board, EntityRef, IssueKey, Transition, User};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -27,6 +27,12 @@ const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 const MAX_FILE_CHARS: usize = 128_000;
 /// Сколько записей журнала храним для окна.
 const LOG_CAPACITY: usize = 50;
+/// Сколько файлов можно приложить одним вызовом.
+const MAX_FILES: usize = 10;
+/// Предел на один файл: больше Трекер примет, но агенту это уже не нужно.
+const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Предел на все файлы одного вызова.
+const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Параметры инструмента `tasks`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -93,8 +99,32 @@ pub struct MoveArgs {
 pub struct CommentArgs {
     /// Ключ задачи.
     pub key: String,
-    /// Текст комментария в разметке YFM.
+    /// Текст комментария в разметке YFM. Может быть пустым, если есть файлы.
     pub text: String,
+    /// Абсолютные пути к файлам, которые нужно приложить к комментарию.
+    /// Каждый файл загружается в задачу, а в текст добавляется ссылка.
+    pub files: Option<Vec<String>>,
+}
+
+/// Параметры инструмента `create_task`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct CreateTaskArgs {
+    /// Очередь, например ARCHGAN.
+    pub queue: String,
+    /// Заголовок задачи.
+    pub summary: String,
+    /// Описание в разметке YFM. Файлы добавляются ссылками в конец.
+    pub description: Option<String>,
+    /// Абсолютные пути к файлам: они появятся во вложениях и в описании.
+    pub files: Option<Vec<String>>,
+    /// Исполнитель: логин или отображаемое имя.
+    pub assignee: Option<String>,
+    /// Приоритет: ключ или название.
+    pub priority: Option<String>,
+    /// Тип задачи: ключ или название.
+    pub issue_type: Option<String>,
+    /// Срок в формате ГГГГ-ММ-ДД.
+    pub deadline: Option<String>,
 }
 
 /// Что вернул инструмент.
@@ -351,6 +381,12 @@ impl Toolbox {
     pub fn move_task(&self, args: &MoveArgs) -> Result<ToolOutcome, ToolError> {
         let target = format!("{} → {}", args.key, args.column);
         self.run("move", target, || self.move_impl(args))
+    }
+
+    /// Новая задача, при необходимости с файлами в описании.
+    pub fn create_task(&self, args: &CreateTaskArgs) -> Result<ToolOutcome, ToolError> {
+        let target = format!("{}: {}", args.queue, args.summary);
+        self.run("create_task", target, || self.create_task_impl(args))
     }
 
     /// Новый комментарий к задаче.
@@ -724,12 +760,120 @@ impl Toolbox {
         )))
     }
 
+    fn create_task_impl(&self, args: &CreateTaskArgs) -> Result<ToolOutcome, ToolError> {
+        self.require_write()?;
+
+        let queue = args.queue.trim();
+        if queue.is_empty() {
+            return Err(ToolError::new("нужна очередь, например ARCHGAN"));
+        }
+        let summary = args.summary.trim();
+        if summary.is_empty() {
+            return Err(ToolError::new("нужен заголовок задачи"));
+        }
+
+        // Файлы читаем до создания задачи: иначе из-за опечатки в пути
+        // останется пустая задача, которую придётся убирать вручную.
+        let files = read_files(args.files.as_deref().unwrap_or(&[]))?;
+
+        let mut draft = NewIssue::new(queue, summary);
+        if let Some(description) = args
+            .description
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            draft = draft.description(description);
+        }
+        if let Some(assignee) = non_empty(args.assignee.as_deref()) {
+            let (login, _) = resolve_user(&self.api.users()?, assignee)?;
+            draft = draft.assignee(login);
+        }
+        if let Some(priority) = non_empty(args.priority.as_deref()) {
+            let found = resolve_entity("приоритет", &self.api.priorities()?, priority)?;
+            draft = draft.priority(found.key);
+        }
+        if let Some(issue_type) = non_empty(args.issue_type.as_deref()) {
+            let found = resolve_entity("тип задачи", &self.api.issue_types()?, issue_type)?;
+            draft = draft.issue_type(found.key);
+        }
+        if let Some(deadline) = non_empty(args.deadline.as_deref()) {
+            draft = draft.deadline(parse_deadline(deadline)?);
+        }
+
+        let created = self.api.create_issue(&draft)?;
+
+        let mut uploaded = Vec::new();
+        for file in files {
+            match self.api.upload(
+                &created.key,
+                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
+            ) {
+                Ok(attachment) => uploaded.push(attachment),
+                Err(error) => {
+                    // Задача уже есть: сообщаем её ключ, чтобы агент не создал
+                    // вторую такую же при повторе.
+                    self.link.changed(Change {
+                        key: created.key.clone(),
+                        action: "создана".to_owned(),
+                    });
+                    return Err(ToolError::new(format!(
+                        "задача {} создана, но файл «{}» не загрузился: {error}. \
+                         Приложите его отдельно через comment",
+                        created.key, file.name
+                    )));
+                }
+            }
+        }
+
+        if !uploaded.is_empty() {
+            let references = uploaded
+                .iter()
+                .map(attachment_reference)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let base = args.description.clone().unwrap_or_default();
+            let description = if base.trim().is_empty() {
+                references
+            } else {
+                format!("{}\n\n{references}", base.trim_end())
+            };
+            self.api
+                .update(&created.key, &IssuePatch::new().description(description))?;
+        }
+
+        self.link.changed(Change {
+            key: created.key.clone(),
+            action: "создана".to_owned(),
+        });
+
+        let mut text = format!(
+            "{}: задача создана — «{}».\nСсылка: {}\nОчередь: {queue}",
+            created.key,
+            created.summary,
+            created.web_url()
+        );
+        if !uploaded.is_empty() {
+            text.push_str(&format!(
+                "\nФайлов: {}. В описание добавлены ссылки:\n",
+                uploaded.len()
+            ));
+            for attachment in &uploaded {
+                text.push_str(&format!("- {} (att-{})\n", attachment.name, attachment.id));
+            }
+        }
+        Ok(ToolOutcome::text(text))
+    }
+
     fn comment_impl(&self, args: &CommentArgs) -> Result<ToolOutcome, ToolError> {
         self.require_write()?;
         let key = parse_key(&args.key)?;
+
+        let files = read_files(args.files.as_deref().unwrap_or(&[]))?;
         let text = args.text.trim();
-        if text.is_empty() {
-            return Err(ToolError::new("комментарий не может быть пустым"));
+        if text.is_empty() && files.is_empty() {
+            return Err(ToolError::new(
+                "комментарий пустой: добавьте текст или файлы",
+            ));
         }
         if text.chars().count() > 10_000 {
             return Err(ToolError::new(
@@ -737,15 +881,46 @@ impl Toolbox {
             ));
         }
 
-        let comment = self.api.add_comment(&key, text)?;
+        let mut uploaded = Vec::new();
+        for file in files {
+            match self.api.upload(
+                &key,
+                &AttachmentUpload::new(file.name.clone(), file.mime.clone(), file.bytes),
+            ) {
+                Ok(attachment) => uploaded.push(attachment),
+                Err(error) => {
+                    return Err(ToolError::new(format!(
+                        "файл «{}» не загрузился: {error}. Комментарий не добавлен",
+                        file.name
+                    )));
+                }
+            }
+        }
+
+        let mut body = text.to_owned();
+        if !uploaded.is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(
+                &uploaded
+                    .iter()
+                    .map(attachment_reference)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+
+        let comment = self.api.add_comment(&key, &body)?;
         self.link.changed(Change {
             key: key.clone(),
             action: "комментарий".to_owned(),
         });
 
         Ok(ToolOutcome::text(format!(
-            "{key}: комментарий добавлен (id {})",
-            comment.id
+            "{key}: комментарий добавлен (id {}), файлов: {}",
+            comment.id,
+            uploaded.len()
         )))
     }
 
@@ -980,6 +1155,139 @@ fn parse_deadline(value: &str) -> Result<String, ToolError> {
     chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map(|date| date.format("%Y-%m-%d").to_string())
         .map_err(|_| ToolError::new(format!("срок «{value}» не дата: нужен вид 2026-12-31")))
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Файл, прочитанный с диска и готовый к загрузке.
+struct PreparedFile {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+/// Читает файлы и проверяет ограничения до обращения к Трекеру.
+fn read_files(paths: &[String]) -> Result<Vec<PreparedFile>, ToolError> {
+    if paths.len() > MAX_FILES {
+        return Err(ToolError::new(format!(
+            "слишком много файлов: {} (не больше {MAX_FILES} за вызов)",
+            paths.len()
+        )));
+    }
+
+    let mut total = 0u64;
+    let mut files = Vec::with_capacity(paths.len());
+
+    for path in paths {
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            return Err(ToolError::new(format!(
+                "нужен абсолютный путь к файлу: {}",
+                path.display()
+            )));
+        }
+
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            ToolError::new(format!("файл {} не читается: {error}", path.display()))
+        })?;
+        if !metadata.is_file() {
+            return Err(ToolError::new(format!("{} — это не файл", path.display())));
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(ToolError::new(format!(
+                "файл {} больше {} МБ",
+                path.display(),
+                MAX_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+        total += metadata.len();
+        if total > MAX_TOTAL_BYTES {
+            return Err(ToolError::new(format!(
+                "файлы вместе больше {} МБ",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ToolError::new(format!("у файла {} нет имени", path.display())))?
+            .to_owned();
+        let bytes = std::fs::read(path).map_err(|error| {
+            ToolError::new(format!("файл {} не читается: {error}", path.display()))
+        })?;
+
+        files.push(PreparedFile {
+            mime: mime_for(&name).to_owned(),
+            name,
+            bytes,
+        });
+    }
+
+    Ok(files)
+}
+
+/// Тип файла по расширению: Трекер показывает его в списке вложений.
+fn mime_for(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Ссылка на вложение в разметке, которую понимает Трекер и сам клиент.
+///
+/// Адрес относительный (`/ajax/v2/attachments/…`), как его пишет веб-клиент;
+/// абсолютный адрес API в браузере без токена не откроется.
+fn attachment_reference(attachment: &Attachment) -> String {
+    let label = yfm_label(&attachment.name);
+    if attachment.is_image() {
+        format!(
+            "![{label}](/ajax/v2/attachments/{}?inline=true)",
+            attachment.id
+        )
+    } else {
+        format!(
+            ":file[{label}](/ajax/v2/attachments/{}?inline=true){{type=\"{}\"}}",
+            attachment.id, attachment.mime_type
+        )
+    }
+}
+
+fn yfm_label(name: &str) -> String {
+    let label: String = name
+        .chars()
+        .map(|character| match character {
+            '[' | ']' | '\r' | '\n' => '_',
+            other => other,
+        })
+        .collect();
+    if label.trim().is_empty() {
+        "файл".to_owned()
+    } else {
+        label
+    }
 }
 
 fn find_column<'a>(board: &'a Board, name: &str) -> Option<&'a ft_core::BoardColumn> {
@@ -1225,6 +1533,20 @@ mod tests {
         out.into_inner()
     }
 
+    /// Кладёт файл во временный каталог и возвращает абсолютный путь.
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "ft-mcp-files-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).expect("временный каталог");
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).expect("временный файл");
+        path
+    }
+
     #[derive(Default)]
     struct FakeApi {
         issues: Vec<Issue>,
@@ -1241,6 +1563,10 @@ mod tests {
         comments_added: Mutex<Vec<String>>,
         transitions_run: Mutex<Vec<String>>,
         downloads: AtomicUsize,
+        created: Mutex<Vec<NewIssue>>,
+        uploads: Mutex<Vec<(IssueKey, AttachmentUpload)>>,
+        current: Mutex<Option<Issue>>,
+        next_attachment: AtomicUsize,
     }
 
     impl Api for FakeApi {
@@ -1249,7 +1575,10 @@ mod tests {
         }
 
         fn issue(&self, _key: &IssueKey) -> Result<Issue, String> {
-            self.issue.clone().ok_or_else(|| "нет задачи".to_owned())
+            self.issue
+                .clone()
+                .or_else(|| self.current.lock().expect("задача не отравлена").clone())
+                .ok_or_else(|| "нет задачи".to_owned())
         }
 
         fn comments(&self, _key: &IssueKey) -> Result<Vec<Comment>, String> {
@@ -1285,12 +1614,85 @@ mod tests {
             Ok(self.issue_types.clone())
         }
 
+        fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String> {
+            self.created
+                .lock()
+                .expect("созданные не отравлены")
+                .push(draft.clone());
+
+            let value = draft.to_value();
+            let mut issue = issue();
+            issue.key = IssueKey::parse("ARCHGAN-200").expect("ключ");
+            issue.summary = draft.summary().to_owned();
+            issue.description = value
+                .get("description")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            issue.status = EntityRef::new("1", "open", "Открыт");
+            if let Some(key) = value.get("priority").and_then(|value| value.as_str()) {
+                issue.priority = self
+                    .priorities
+                    .iter()
+                    .find(|priority| priority.key == key)
+                    .cloned();
+            }
+            if let Some(key) = value.get("type").and_then(|value| value.as_str()) {
+                issue.issue_type = self
+                    .issue_types
+                    .iter()
+                    .find(|issue_type| issue_type.key == key)
+                    .cloned();
+            }
+            if let Some(login) = value.get("assignee").and_then(|value| value.as_str()) {
+                issue.assignee = self
+                    .users
+                    .iter()
+                    .find(|user| user.login.as_deref() == Some(login))
+                    .cloned();
+            }
+            if let Some(date) = value.get("deadline").and_then(|value| value.as_str()) {
+                issue.deadline = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
+            }
+            issue.created_at = Some(Local::now().fixed_offset());
+            issue.updated_at = issue.created_at;
+
+            *self.current.lock().expect("задача не отравлена") = Some(issue.clone());
+            Ok(issue)
+        }
+
+        fn upload(&self, key: &IssueKey, upload: &AttachmentUpload) -> Result<Attachment, String> {
+            self.uploads
+                .lock()
+                .expect("загрузки не отравлены")
+                .push((key.clone(), upload.clone()));
+
+            let id = self.next_attachment.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Attachment {
+                id: id.to_string(),
+                name: upload.name.clone(),
+                mime_type: upload.mime.clone(),
+                size: upload.bytes.len() as u64,
+                content_url: format!(
+                    "https://api.tracker.yandex.net/v3/issues/{key}/attachments/{id}/{}",
+                    upload.name
+                ),
+                thumbnail_url: None,
+                width: None,
+                height: None,
+            })
+        }
+
         fn update(&self, _key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String> {
             self.updates
                 .lock()
                 .expect("патчи не отравлены")
                 .push(patch.clone());
-            let mut issue = self.issue.clone().ok_or_else(|| "нет задачи".to_owned())?;
+            let mut issue = self
+                .issue
+                .clone()
+                .or_else(|| self.current.lock().expect("задача не отравлена").clone())
+                .ok_or_else(|| "нет задачи".to_owned())?;
             if let Some(summary) = &patch.summary {
                 issue.summary = summary.clone();
             }
@@ -1330,6 +1732,7 @@ mod tests {
                 None => {}
             }
             issue.updated_at = Some(Local::now().fixed_offset());
+            *self.current.lock().expect("задача не отравлена") = Some(issue.clone());
             Ok(issue)
         }
 
@@ -1356,6 +1759,13 @@ mod tests {
     }
 
     fn toolbox(api: FakeApi, read_only: bool) -> (Toolbox, std::sync::Arc<FakeLink>, Arc<Shared>) {
+        shared_toolbox(Arc::new(api), read_only)
+    }
+
+    fn shared_toolbox(
+        api: Arc<FakeApi>,
+        read_only: bool,
+    ) -> (Toolbox, std::sync::Arc<FakeLink>, Arc<Shared>) {
         let link = FakeLink::new();
         *link.board.lock().expect("доска") = Some(BoardView {
             board: board(),
@@ -1369,7 +1779,7 @@ mod tests {
         let shared = Arc::new(Shared::new());
         let toolbox = Toolbox::new(
             link.clone(),
-            Arc::new(api),
+            api,
             ToolOptions {
                 read_only,
                 download_dir: std::env::temp_dir().join("ft-mcp-tests"),
@@ -1803,6 +2213,7 @@ mod tests {
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
                 text: "привет".into(),
+                files: None,
             })
             .expect_err("запись запрещена");
         assert!(error.message.contains("только на чтение"));
@@ -1815,9 +2226,10 @@ mod tests {
             .comment(&CommentArgs {
                 key: "ARCHGAN-142".into(),
                 text: "   ".into(),
+                files: None,
             })
             .expect_err("пустой комментарий");
-        assert!(error.message.contains("пустым"));
+        assert!(error.message.contains("пустой"));
     }
 
     #[test]
@@ -1862,5 +2274,163 @@ mod tests {
             .expect("задача")
             .text;
         assert!(text.contains("Подзадача: ARCHGAN-150"));
+    }
+
+    fn create_args() -> CreateTaskArgs {
+        CreateTaskArgs {
+            queue: "ARCHGAN".into(),
+            summary: "Задача с файлами".into(),
+            description: None,
+            files: None,
+            assignee: None,
+            priority: None,
+            issue_type: None,
+            deadline: None,
+        }
+    }
+
+    #[test]
+    fn create_task_attaches_files_to_description() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, link, _) = shared_toolbox(Arc::clone(&api), false);
+        let photo = temp_file("photo.png", &png());
+        let log = temp_file("log.txt", b"hello");
+
+        let mut args = create_args();
+        args.description = Some("Описание".into());
+        args.files = Some(vec![photo.display().to_string(), log.display().to_string()]);
+
+        let outcome = toolbox.create_task(&args).expect("задача создана");
+        assert!(outcome.text.contains("ARCHGAN-200"));
+        assert!(outcome.text.contains("Файлов: 2"));
+
+        let created = api.created.lock().expect("созданные");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].summary(), "Задача с файлами");
+
+        let uploads = api.uploads.lock().expect("загрузки");
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].1.name, "photo.png");
+        assert_eq!(uploads[0].1.mime, "image/png");
+
+        let updates = api.updates.lock().expect("патчи");
+        let description = updates
+            .last()
+            .and_then(|patch| patch.description.as_deref())
+            .expect("описание обновлено");
+        assert!(description.starts_with("Описание"));
+        assert!(description.contains("![photo.png](/ajax/v2/attachments/1?inline=true)"));
+        assert!(description
+            .contains(":file[log.txt](/ajax/v2/attachments/2?inline=true){type=\"text/plain\"}"));
+        assert_eq!(link.changes.lock().expect("изменения").len(), 1);
+    }
+
+    #[test]
+    fn create_task_without_files_does_not_touch_description() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let mut args = create_args();
+        args.description = Some("Только текст".into());
+        toolbox.create_task(&args).expect("задача создана");
+
+        assert!(api.updates.lock().expect("патчи").is_empty());
+        assert!(api.uploads.lock().expect("загрузки").is_empty());
+    }
+
+    #[test]
+    fn create_task_rejects_missing_file_before_creating() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+
+        let mut args = create_args();
+        args.files = Some(vec![r"C:\definitely-missing-ft\file.txt".into()]);
+
+        let error = toolbox.create_task(&args).expect_err("файла нет");
+        assert!(error.message.contains("не читается"));
+        assert!(api.created.lock().expect("созданные").is_empty());
+        assert!(api.uploads.lock().expect("загрузки").is_empty());
+    }
+
+    #[test]
+    fn create_task_rejects_relative_path() {
+        let api = Arc::new(FakeApi::default());
+        let (toolbox, _, _) = shared_toolbox(api, false);
+
+        let mut args = create_args();
+        args.files = Some(vec!["file.txt".into()]);
+
+        let error = toolbox.create_task(&args).expect_err("путь относительный");
+        assert!(error.message.contains("абсолютный"));
+    }
+
+    #[test]
+    fn comment_uploads_file_and_appends_reference() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("dump.txt", b"log");
+
+        let outcome = toolbox
+            .comment(&CommentArgs {
+                key: "ARCHGAN-142".into(),
+                text: "Смотрите".into(),
+                files: Some(vec![path.display().to_string()]),
+            })
+            .expect("комментарий добавлен");
+
+        assert!(outcome.text.contains("файлов: 1"));
+        let added = api.comments_added.lock().expect("комментарии");
+        assert_eq!(added.len(), 1);
+        assert!(added[0].contains("Смотрите"));
+        assert!(added[0]
+            .contains(":file[dump.txt](/ajax/v2/attachments/1?inline=true){type=\"text/plain\"}"));
+    }
+
+    #[test]
+    fn comment_with_only_files_is_allowed() {
+        let api = Arc::new(FakeApi {
+            issue: Some(issue()),
+            ..FakeApi::default()
+        });
+        let (toolbox, _, _) = shared_toolbox(Arc::clone(&api), false);
+        let path = temp_file("photo.png", &png());
+
+        toolbox
+            .comment(&CommentArgs {
+                key: "ARCHGAN-142".into(),
+                text: String::new(),
+                files: Some(vec![path.display().to_string()]),
+            })
+            .expect("комментарий с файлом");
+
+        let added = api.comments_added.lock().expect("комментарии");
+        assert!(added[0].contains("![photo.png](/ajax/v2/attachments/1?inline=true)"));
+    }
+
+    #[test]
+    fn mime_is_detected_by_extension() {
+        assert_eq!(mime_for("PHOTO.PNG"), "image/png");
+        assert_eq!(mime_for("report.pdf"), "application/pdf");
+        assert_eq!(mime_for("archive.unknown"), "application/octet-stream");
+    }
+
+    #[test]
+    fn reference_escapes_brackets_in_name() {
+        let attachment = Attachment {
+            id: "7".into(),
+            name: "a[b].txt".into(),
+            mime_type: "text/plain".into(),
+            size: 1,
+            content_url: "https://example/7".into(),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+        };
+
+        let reference = attachment_reference(&attachment);
+        assert!(reference.starts_with(":file[a_b_.txt]"));
     }
 }

@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_api::{
-    ApiError, Credentials, IssuePatch, IssueQuery, TrackerClient, TrackerWriter, UreqTransport,
-    WriteAccess,
+    ApiError, AttachmentUpload, Credentials, IssuePatch, IssueQuery, NewIssue, TrackerClient,
+    TrackerWriter, UreqTransport, WriteAccess,
 };
 use ft_core::{Attachment, Comment, EntityRef, Issue, IssueKey, Link, Transition, User};
 
@@ -59,6 +59,8 @@ pub trait Api: Send + Sync {
     /// Справочник типов задач организации.
     fn issue_types(&self) -> Result<Vec<EntityRef>, String>;
     fn update(&self, key: &IssueKey, patch: &IssuePatch) -> Result<Issue, String>;
+    fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String>;
+    fn upload(&self, key: &IssueKey, upload: &AttachmentUpload) -> Result<Attachment, String>;
     fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, String>;
     fn execute_transition(&self, key: &IssueKey, transition_id: &str) -> Result<(), String>;
 }
@@ -172,6 +174,20 @@ impl Api for TrackerApi {
         let client = self.client()?;
         TrackerWriter::new(&client, WriteAccess::allow())
             .update_issue(key, patch)
+            .map_err(describe)
+    }
+
+    fn create_issue(&self, draft: &NewIssue) -> Result<Issue, String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .create_issue(draft)
+            .map_err(describe)
+    }
+
+    fn upload(&self, key: &IssueKey, upload: &AttachmentUpload) -> Result<Attachment, String> {
+        let client = self.client()?;
+        TrackerWriter::new(&client, WriteAccess::allow())
+            .upload_attachment(key, upload)
             .map_err(describe)
     }
 

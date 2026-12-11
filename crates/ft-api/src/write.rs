@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use ft_core::{Comment, Issue, IssueKey, Link};
+use ft_core::{Attachment, Comment, Issue, IssueKey, Link};
 use serde_json::{json, Value};
 
 use crate::convert;
@@ -138,6 +138,32 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
         Ok(convert::comment(dto))
     }
 
+    /// Загружает файл в задачу и возвращает вложение.
+    ///
+    /// Трекер принимает `multipart/form-data` с полем `file`; JSON здесь не
+    /// подходит, поэтому тело собирается вручную.
+    pub fn upload_attachment(
+        &self,
+        key: &IssueKey,
+        upload: &AttachmentUpload,
+    ) -> Result<Attachment, ApiError> {
+        let boundary = multipart_boundary();
+        let body = multipart_body(&boundary, upload);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+
+        let response = self.client.send_raw(
+            Method::Post,
+            &format!("/issues/{key}/attachments"),
+            &[],
+            &content_type,
+            body,
+            RequestClass::General,
+        )?;
+
+        let dto: dto::AttachmentDto = self.client.decode(&response)?;
+        convert::attachment(dto).ok_or(ApiError::AttachmentWithoutUrl)
+    }
+
     /// Удалить вложение задачи.
     pub fn remove_attachment(&self, key: &IssueKey, attachment_id: &str) -> Result<(), ApiError> {
         self.client.send(
@@ -232,6 +258,69 @@ pub fn execute_transition<T: HttpTransport>(
 fn mentions_resolution(message: &str) -> bool {
     let lowered = message.to_lowercase();
     lowered.contains("резолюц") || lowered.contains("resolution")
+}
+
+/// Файл для загрузки в задачу.
+///
+/// Имя и тип передаются отдельно от содержимого: расширение файла не всегда
+/// надёжно, а `multipart/form-data` требует их в заголовке части.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentUpload {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+impl AttachmentUpload {
+    pub fn new(name: impl Into<String>, mime: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            mime: mime.into(),
+            bytes,
+        }
+    }
+}
+
+fn multipart_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("----FastTrackerBoundary{nanos:032x}")
+}
+
+/// Экранирует имя для заголовка `Content-Disposition`.
+///
+/// Кавычки и переводы строк сломали бы разбор multipart, поэтому заменяются.
+fn header_filename(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '\r' | '\n' => '_',
+            other => other,
+        })
+        .collect();
+    if sanitized.trim().is_empty() {
+        "file".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn multipart_body(boundary: &str, upload: &AttachmentUpload) -> Vec<u8> {
+    let mut body = Vec::with_capacity(upload.bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n",
+            header_filename(&upload.name)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", upload.mime).as_bytes());
+    body.extend_from_slice(&upload.bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 /// Данные новой задачи.
@@ -444,6 +533,26 @@ mod tests {
         // Ни очередей, ни других границ: разрешение только само по себе.
         let access = WriteAccess::allow();
         assert_eq!(access, WriteAccess::allow());
+    }
+
+    #[test]
+    fn header_filename_is_sanitized() {
+        assert_eq!(header_filename("лог \"2026\".txt"), "лог _2026_.txt");
+        assert_eq!(header_filename("   "), "file");
+    }
+
+    #[test]
+    fn multipart_body_has_boundaries_and_bytes() {
+        let upload = AttachmentUpload::new("a.txt", "text/plain", b"hello".to_vec());
+        let body = multipart_body("BOUND", &upload);
+        let text = String::from_utf8_lossy(&body);
+
+        assert!(text.starts_with("--BOUND\r\n"));
+        assert!(text.contains("name=\"file\""));
+        assert!(text.contains("filename=\"a.txt\""));
+        assert!(text.contains("Content-Type: text/plain"));
+        assert!(text.contains("hello"));
+        assert!(text.ends_with("--BOUND--\r\n"));
     }
 
     #[test]

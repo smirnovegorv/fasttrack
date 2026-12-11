@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ft_api::write::{IssuePatch, NewIssue, TrackerWriter, WriteAccess};
+use ft_api::write::{AttachmentUpload, IssuePatch, NewIssue, TrackerWriter, WriteAccess};
 use ft_api::{
     Credentials, HttpRequest, HttpResponse, HttpTransport, Organization, Token, TrackerClient,
     TransportError,
@@ -286,4 +286,48 @@ fn transition_does_not_retry_without_resolution_hint() {
         "без упоминания резолюции повтор не нужен"
     );
     assert_eq!(probe.requests().len(), 1);
+}
+
+#[test]
+fn attachment_upload_is_multipart_and_parsed() {
+    let transport = FakeTransport {
+        response: r#"{"id":"42","name":"log.txt","mimetype":"text/plain","size":5,
+                      "content":"https://api.tracker.yandex.net/v3/issues/TEAM-42/attachments/42/log.txt"}"#
+            .to_owned(),
+        sent: Arc::default(),
+    };
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    let attachment = writer
+        .upload_attachment(
+            &key(),
+            &AttachmentUpload::new("лог.txt", "text/plain", b"hello".to_vec()),
+        )
+        .expect("файл загружен");
+
+    assert_eq!(attachment.id, "42");
+    assert_eq!(attachment.name, "log.txt");
+
+    let request = probe.requests().pop().expect("запрос был");
+    assert_eq!(request.method.as_str(), "POST");
+    assert_eq!(
+        request.url,
+        "https://api.tracker.yandex.net/v3/issues/TEAM-42/attachments"
+    );
+
+    let content_type = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+        .map(|(_, value)| value.clone())
+        .expect("тип есть");
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+
+    let body = String::from_utf8_lossy(request.body.as_ref().expect("тело есть"));
+    assert!(body.contains("name=\"file\""));
+    assert!(body.contains("filename=\"лог.txt\""));
+    assert!(body.contains("Content-Type: text/plain"));
+    assert!(body.contains("hello"));
 }

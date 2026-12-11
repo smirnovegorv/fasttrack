@@ -39,6 +39,11 @@ pub enum ApiError {
         body: String,
     },
 
+    /// Загрузка прошла, но в ответе нет адреса файла: без него вложение
+    /// нельзя ни показать, ни вставить в текст задачи.
+    #[error("Трекер не вернул адрес загруженного файла")]
+    AttachmentWithoutUrl,
+
     #[error(transparent)]
     Domain(#[from] DomainError),
 }
@@ -63,6 +68,7 @@ impl ApiError {
             Self::RateLimited { .. } => "Подождите пару секунд и повторите",
             Self::Rejected { .. } => "Запрос отклонён Трекером",
             Self::Decode { .. } => "Ответ Трекера не удалось разобрать",
+            Self::AttachmentWithoutUrl => "Повторите загрузку файла",
             Self::Domain(_) => "Проверьте введённые данные",
         }
     }

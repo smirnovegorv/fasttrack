@@ -297,6 +297,33 @@ impl<T: HttpTransport> TrackerClient<T> {
         self.check_status(response)
     }
 
+    /// Отправляет тело как есть: нужно для `multipart/form-data` при
+    /// загрузке вложений, где JSON не подходит.
+    pub(crate) fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        content_type: &str,
+        body: Vec<u8>,
+        class: RequestClass,
+    ) -> Result<Vec<u8>, ApiError> {
+        let url = self.build_url(path, query)?;
+
+        let mut headers = self.auth_headers();
+        headers.push(("Content-Type".to_owned(), content_type.to_owned()));
+
+        let response = self.transport.execute(HttpRequest {
+            method,
+            url,
+            headers,
+            body: Some(body),
+            class,
+        })?;
+
+        self.check_status(response)
+    }
+
     fn check_status(&self, response: HttpResponse) -> Result<Vec<u8>, ApiError> {
         match response.status {
             200..=299 => Ok(response.body),
