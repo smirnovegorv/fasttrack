@@ -45,9 +45,14 @@ jobs:
         run: dotnet tool install -g vpk
 
       # Прошлый релиз нужен для разностного обновления: без него каждый
-      # пользователь качает полный пакет.
+      # пользователь качает полный пакет. На первом релизе скачивать нечего.
       - name: Скачать прошлый релиз
-        run: vpk download github --repoUrl https://github.com/${{ github.repository }}
+        continue-on-error: true
+        run: >
+          vpk download github
+          --repoUrl https://github.com/${{ github.repository }}
+          --token ${{ secrets.GITHUB_TOKEN }}
+          --outputDir build/releases
 
       - name: Собрать MSI
         run: .\packaging\pack.ps1 -Version ${{ steps.version.outputs.value }}
@@ -56,6 +61,8 @@ jobs:
         run: >
           vpk upload github
           --repoUrl https://github.com/${{ github.repository }}
+          --token ${{ secrets.GITHUB_TOKEN }}
+          --outputDir build/releases
           --publish
           --tag ${{ github.ref_name }}
           --releaseName "FastTracker ${{ steps.version.outputs.value }}"

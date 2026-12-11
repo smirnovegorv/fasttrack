@@ -33,7 +33,7 @@ pub fn version(info: &UpdateInfo) -> String {
 
 /// Спрашивает у GitHub, вышла ли новая версия.
 pub fn check() -> Result<Check, String> {
-    let Some(manager) = manager()? else {
+    let Some(manager) = manager() else {
         return Ok(Check::NotInstalled(
             "приложение запущено не из установленной копии".to_owned(),
         ));
@@ -51,7 +51,7 @@ pub fn check() -> Result<Check, String> {
 /// Успешный вызов не возвращается: Velopack запускает установку и завершает
 /// процесс, чтобы заменить файлы на диске.
 pub fn install(info: &UpdateInfo) -> Result<(), String> {
-    let Some(manager) = manager()? else {
+    let Some(manager) = manager() else {
         return Err("приложение запущено не из установленной копии".to_owned());
     };
 
@@ -64,13 +64,18 @@ pub fn install(info: &UpdateInfo) -> Result<(), String> {
 }
 
 /// Менеджер обновлений или `None`, если приложение не установлено.
-fn manager() -> Result<Option<UpdateManager>, String> {
+///
+/// Ошибку создания менеджера не показываем: чаще всего это обычный запуск
+/// из исходников, а не сбой. Причину пишем в журнал — её видно в окне журнала.
+fn manager() -> Option<UpdateManager> {
     // Токен GitHub не нужен: репозиторий публичный, анонимных запросов
     // хватает с запасом.
     let source = GithubSource::new(REPO_URL, None, false);
     match UpdateManager::new(source, None, None) {
-        Ok(manager) => Ok(Some(manager)),
-        Err(velopack::Error::NotInstalled(_)) => Ok(None),
-        Err(error) => Err(format!("обновления недоступны: {error}")),
+        Ok(manager) => Some(manager),
+        Err(error) => {
+            ft_log::debug("updates", format!("обновления недоступны: {error}"));
+            None
+        }
     }
 }

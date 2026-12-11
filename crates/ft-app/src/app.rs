@@ -575,6 +575,10 @@ impl FastTrackerApp {
                                             )
                                             .clicked()
                                         {
+                                            // Установка завершает процесс сразу:
+                                            // сеанс сохраняем до неё, иначе окно
+                                            // после перезапуска встанет по-старому.
+                                            self.save_session();
                                             let effects = self.model.install_update();
                                             self.apply(effects);
                                             ui.close();
