@@ -62,7 +62,7 @@ cargo test --workspace
 |---|---|---|
 | `ft-core` | домен без ввода-вывода: задачи, доски, статусы, вложения, обложки, раскладка по колонкам | `issue.rs`, `board.rs`, `cover.rs`, `attachment.rs`, `lib.rs` (`issue_url`) |
 | `ft-api` | REST API Трекера и Directory API Яндекс 360: DTO → домен, ошибки, лимиты, запись, OAuth | `client.rs`, `convert.rs`, `dto.rs`, `write.rs`, `query.rs`, `transport.rs`, `directory.rs`, `auth/` |
-| `ft-mcp` | MCP-сервер: инструменты, доступ к API, локальный HTTP | `toolbox.rs`, `server.rs`, `api.rs`, `format.rs`, `refs.rs`, `relationships.rs`, `scan.rs`, `link.rs` |
+| `ft-mcp` | MCP-сервер: инструменты, доступ к API, локальный HTTP | `toolbox.rs` + `toolbox/`, `format.rs` + `format/`, `server.rs`, `api.rs`, `refs.rs`, `relationships.rs`, `scan.rs`, `link.rs` |
 | `ft-images` | кеш картинок: память, диск, дедупликация загрузок | `cache.rs`, `lru.rs` |
 | `ft-log` | журнал без зависимостей от остальных крейтов: уровни, буфер, файл, маскирование секретов | `lib.rs`, `journal.rs`, `redact.rs`, `file.rs` |
 | `ft-wiki` | разметка YFM → дерево блоков | `lib.rs` |
@@ -93,7 +93,7 @@ cargo test --workspace
 | `single.rs` | один экземпляр: локальный порт и просьба показать окно |
 | `widgets.rs`, `theme.rs` | общие виджеты и палитра |
 | `smoke.rs`, `write_test.rs`, `args.rs` | служебные режимы без окна |
-| `build.rs` | подставляет дату сборки, коммит, профиль и версию egui |
+| `build.rs` | подставляет дату сборки, коммит, профиль, версию egui и иконку exe |
 
 ## Правила проекта
 
@@ -186,7 +186,11 @@ cargo test --workspace
   «неизвестен» — это не ошибка. Дата в коде обновляется только при пересборке:
   `rerun-if-changed` стоит на `build.rs`, `Cargo.lock` и `.git/HEAD`, поэтому
   новый коммит без правки исходников дату не сдвинет. Для настоящей проверки
-  сборки — `fasttracker --version`.
+  сборки — `fasttracker --version`;
+- иконка exe вшивается в `build.rs` через `windres` из `assets/icon.ico`
+  (собран из `assets/icon.png`, он же значок окна и трея). `windres` лежит
+  в `mingw64\bin`, поэтому без этого каталога в `PATH` сборка падает — это
+  та же зависимость, что и у линкера.
 
 **Данные и кеш:**
 

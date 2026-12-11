@@ -37,7 +37,49 @@ fn main() {
     println!("cargo:rustc-env=FT_PROFILE={profile}");
     println!("cargo:rustc-env=FT_TARGET={target}");
     println!("cargo:rustc-env=FT_EGUI_VERSION={egui}");
+
+    set_windows_icon();
 }
+
+/// Вшивает иконку в exe: без неё проводник и панель задач показывают
+/// стандартный значок, хотя окно и трей уже рисуют свой.
+///
+/// Ресурс компилируется сразу в объектный файл и передаётся линкеру как
+/// аргумент: статическая библиотека с одним ресурсом не подтягивается,
+/// потому что на неё никто не ссылается символами.
+#[cfg(windows)]
+fn set_windows_icon() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let icon = manifest.join("assets/icon.ico");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR знает cargo"));
+    let rc = out.join("fasttracker.rc");
+    let object = out.join("fasttracker-icon.o");
+
+    let icon_path = icon.display().to_string().replace('\\', "/");
+    std::fs::write(&rc, format!("1 ICON \"{icon_path}\"\n"))
+        .unwrap_or_else(|error| panic!("не записать {}: {error}", rc.display()));
+
+    let status = Command::new("windres")
+        .arg(format!("-I{}", manifest.display()))
+        .arg("--input")
+        .arg(&rc)
+        .arg("--output")
+        .arg(&object)
+        .arg("--output-format=coff")
+        .status()
+        .unwrap_or_else(|error| panic!("не запустить windres (нужен mingw64 в PATH): {error}"));
+    assert!(
+        status.success(),
+        "windres не собрал ресурс иконки: {}",
+        status
+    );
+
+    println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rustc-link-arg={}", object.display());
+}
+
+#[cfg(not(windows))]
+fn set_windows_icon() {}
 
 /// Просит cargo пересобирать пакет, когда меняется текущий коммит.
 ///
