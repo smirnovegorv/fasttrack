@@ -340,6 +340,12 @@ pub enum Command {
         key: IssueKey,
         attachment_id: String,
     },
+    /// Загрузить вставленное из буфера обмена и вернуть ссылки на вложения.
+    UploadPaste {
+        request: u64,
+        key: IssueKey,
+        paste: crate::clipboard::Paste,
+    },
     /// Скачать вложение в файл.
     DownloadAttachment {
         name: String,
@@ -374,6 +380,16 @@ pub enum Command {
 pub enum SavedField {
     Title,
     Description,
+}
+
+/// Черновик текста, куда вставляются ссылки на загруженные вложения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftTarget {
+    Description,
+    /// Поле нового комментария внизу панели.
+    NewComment,
+    /// Правка уже существующего комментария: его идентификатор.
+    Comment(String),
 }
 
 #[derive(Debug)]
@@ -441,6 +457,13 @@ pub enum Event {
     AttachmentSaved {
         name: String,
         path: std::path::PathBuf,
+    },
+    /// Вставленное из буфера загружено: ссылки можно вставить в черновик.
+    Pasted {
+        request: u64,
+        key: IssueKey,
+        attachments: Vec<Attachment>,
+        failures: Vec<String>,
     },
     /// Результаты поиска по доске. `request_id` отсекает устаревшие ответы.
     BoardSearch {
@@ -926,6 +949,7 @@ fn is_write(command: &Command) -> bool {
             | Command::CreateLinkedIssue { .. }
             | Command::RemoveLink { .. }
             | Command::RemoveAttachment { .. }
+            | Command::UploadPaste { .. }
             | Command::MoveIssue { .. }
     )
 }
@@ -1624,6 +1648,37 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
                 ),
                 Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
             }
+        }
+
+        Command::UploadPaste {
+            request,
+            key,
+            paste,
+        } => {
+            // Файлы читаются и картинка сжимается здесь, а не в кадре
+            // интерфейса: вставка большого снимка не должна подвешивать окно.
+            let (uploads, mut failures) = crate::clipboard::prepare(paste);
+            let writer = TrackerWriter::new(client, WriteAccess::allow());
+            let mut attachments = Vec::new();
+
+            for upload in uploads {
+                let name = upload.name.clone();
+                match writer.upload_attachment(&key, &upload) {
+                    Ok(attachment) => attachments.push(attachment),
+                    Err(error) => failures.push(format!("{name}: {}", describe(&error))),
+                }
+            }
+
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::Pasted {
+                    request,
+                    key,
+                    attachments,
+                    failures,
+                },
+            );
         }
 
         Command::DownloadAttachment { name, url, path } => {

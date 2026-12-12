@@ -13,6 +13,7 @@ mod args;
 mod attachments;
 mod board_view;
 mod build_info;
+mod clipboard;
 mod config;
 mod description;
 mod diagnostics;
@@ -154,6 +155,10 @@ fn run_window() -> Result<(), Box<dyn std::error::Error>> {
         // wgpu на этой машине не поднимается, поэтому рендерер задаётся явно.
         renderer: eframe::Renderer::Glow,
         viewport: viewport_builder(&config),
+        // Ctrl+V с файлами в буфере не порождает события вставки: путь файла
+        // не текст, а картинку eframe обрабатывает отдельно. Поэтому клавиши
+        // забираем сами — `clipboard::translate`.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 

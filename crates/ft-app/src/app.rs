@@ -806,6 +806,10 @@ impl FastTrackerApp {
                 self.apply(effects);
             }
             Some(PanelAction::CancelCommentEdit) => self.model.cancel_comment_edit(),
+            Some(PanelAction::Paste { target, at, paste }) => {
+                let effects = self.model.paste_into(target, at, paste);
+                self.apply(effects);
+            }
             Some(PanelAction::OpenAttachment(attachment)) => {
                 let effects = self.model.open_preview(&attachment);
                 self.apply(effects);
@@ -2711,6 +2715,14 @@ fn open_settings_folder() {
 }
 
 impl eframe::App for FastTrackerApp {
+    /// Возвращает Ctrl+C/X/V в приложение: см. `clipboard::translate`.
+    ///
+    /// Штатный перехват eframe выключен (`clipboard_shortcuts`), иначе Ctrl+V
+    /// с файлами не порождает никакого события, и вставить их нельзя.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::clipboard::translate(raw_input);
+    }
+
     /// Логика, которая работает и при спрятанном окне.
     ///
     /// eframe не рисует скрытое окно и не зовёт `ui`, но `logic` зовёт всегда,

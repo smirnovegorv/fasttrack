@@ -1372,7 +1372,9 @@ dependencies = [
 name = "ft-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "chrono",
+ "clipboard-win",
  "dirs",
  "eframe",
  "ft-api",
@@ -1381,6 +1383,7 @@ dependencies = [
  "ft-log",
  "ft-mcp",
  "ft-wiki",
+ "image",
  "keyring",
  "rand 0.9.5",
  "rfd",

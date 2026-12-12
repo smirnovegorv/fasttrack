@@ -12,7 +12,7 @@ mod error;
 mod issue;
 mod user;
 
-pub use attachment::Attachment;
+pub use attachment::{mime_for, Attachment};
 pub use board::{Board, BoardColumn, BoardGrouping, ColumnGroup};
 pub use cover::Cover;
 pub use entity::EntityRef;

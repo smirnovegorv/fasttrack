@@ -25,6 +25,11 @@ tray-icon.workspace = true
 rand.workspace = true
 velopack.workspace = true
 
+# Вставка из буфера обмена: картинки читаются через arboard (он уже есть
+# в дереве зависимостей eframe), файлы из Проводника — через CF_HDROP.
+arboard = "3.7"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # Дата сборки, коммит и версия egui для окна «О программе» и `--version`.
 [build-dependencies]
 chrono.workspace = true
@@ -32,6 +37,8 @@ chrono.workspace = true
 # Токен хранится в Хранилище учётных данных Windows, а не в файле.
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# Список файлов, скопированных в Проводнике: формат CF_HDROP.
+clipboard-win = "5.5"
 
 # На других системах связку ключей подключаем отдельно; пока остаётся файл.
 [target.'cfg(not(windows))'.dependencies]

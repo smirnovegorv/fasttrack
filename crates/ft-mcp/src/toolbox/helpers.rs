@@ -541,29 +541,7 @@ pub(crate) fn read_files(paths: &[String]) -> Result<Vec<PreparedFile>, ToolErro
 
 /// Тип файла по расширению: Трекер показывает его в списке вложений.
 pub(crate) fn mime_for(name: &str) -> &'static str {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_lowercase())
-        .unwrap_or_default();
-
-    match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "txt" | "log" => "text/plain",
-        "md" => "text/markdown",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "zip" => "application/zip",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        _ => "application/octet-stream",
-    }
+    ft_core::mime_for(name)
 }
 
 /// Ссылка на вложение в разметке, которую понимает Трекер и сам клиент.
@@ -571,33 +549,7 @@ pub(crate) fn mime_for(name: &str) -> &'static str {
 /// Адрес относительный (`/ajax/v2/attachments/…`), как его пишет веб-клиент;
 /// абсолютный адрес API в браузере без токена не откроется.
 pub(crate) fn attachment_reference(attachment: &Attachment) -> String {
-    let label = yfm_label(&attachment.name);
-    if attachment.is_image() {
-        format!(
-            "![{label}](/ajax/v2/attachments/{}?inline=true)",
-            attachment.id
-        )
-    } else {
-        format!(
-            ":file[{label}](/ajax/v2/attachments/{}?inline=true){{type=\"{}\"}}",
-            attachment.id, attachment.mime_type
-        )
-    }
-}
-
-pub(crate) fn yfm_label(name: &str) -> String {
-    let label: String = name
-        .chars()
-        .map(|character| match character {
-            '[' | ']' | '\r' | '\n' => '_',
-            other => other,
-        })
-        .collect();
-    if label.trim().is_empty() {
-        "файл".to_owned()
-    } else {
-        label
-    }
+    attachment.reference()
 }
 
 pub(crate) fn find_column<'a>(board: &'a Board, name: &str) -> Option<&'a ft_core::BoardColumn> {

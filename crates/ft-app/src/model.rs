@@ -14,7 +14,7 @@ use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User
 use crate::config::{
     Config, SavedBoardView, SavedOrganization, SavedSortKey, WatchedIssue, WATCH_SNAPSHOT_VERSION,
 };
-use crate::worker::{Command, Event, SavedField};
+use crate::worker::{Command, DraftTarget, Event, SavedField};
 
 /// Команда снаружи, которую нужно выполнить после изменения состояния.
 #[derive(Debug, PartialEq)]
@@ -101,6 +101,19 @@ impl Draft {
 /// Пометка у восстановленного черновика: текст есть только локально.
 pub const UNSAVED_DRAFT: &str = "Черновик не сохранён";
 
+/// Вставка из буфера, которая ещё загружается.
+///
+/// Ссылку на вложение нельзя вставить сразу: сначала файл должен оказаться
+/// на сервере. Пока загрузка идёт, редактор помнит, куда её вставить, и не
+/// даёт сохранить текст — иначе ссылка приехала бы уже после сохранения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPaste {
+    pub request: u64,
+    pub target: DraftTarget,
+    /// Позиция каретки в черновике на момент вставки, в символах.
+    pub at: usize,
+}
+
 /// Открытая задача в панели.
 ///
 /// Поля приходят по мере загрузки: сначала карточка с доски (она уже есть),
@@ -141,6 +154,8 @@ pub struct OpenIssue {
     /// Раздел «Параметры задачи» раскрыт: по умолчанию он свёрнут, чтобы
     /// текст и комментарии были видны сразу.
     pub parameters_open: bool,
+    /// Вставки из буфера, которые ещё загружаются.
+    pub uploads: Vec<PendingPaste>,
 }
 
 impl std::fmt::Debug for OpenIssue {
@@ -178,6 +193,7 @@ impl OpenIssue {
             comment_edit_draft: String::new(),
             deadline_draft: String::new(),
             parameters_open: false,
+            uploads: Vec::new(),
         }
     }
 
@@ -202,6 +218,11 @@ impl OpenIssue {
 
         self.issue = Some(issue);
         self.full = true;
+    }
+
+    /// Идёт ли загрузка вставленного в это поле.
+    pub fn is_uploading(&self, target: &DraftTarget) -> bool {
+        self.uploads.iter().any(|pending| &pending.target == target)
     }
 }
 
@@ -687,6 +708,8 @@ pub struct BoardModel {
     pub organizations_error: Option<String>,
     /// Что известно об обновлении приложения.
     pub update: UpdateState,
+    /// Номер вставки из буфера: по нему ответ находит свой черновик.
+    paste_request: u64,
 }
 
 impl BoardModel {
@@ -724,6 +747,7 @@ impl BoardModel {
             notifications_open: false,
             organizations_error: None,
             update: UpdateState::Idle,
+            paste_request: 0,
         }
     }
 
@@ -968,7 +992,8 @@ impl BoardModel {
                 open.editing_comment = None;
                 open.comment_edit_draft.clear();
                 self.notice = Some("Комментарий изменён".to_owned());
-                Vec::new()
+                // В тексте могли появиться новые картинки.
+                self.inline_image_effects()
             }
 
             Event::WatchUpdate { issues } => self.apply_watch(issues),
@@ -997,6 +1022,13 @@ impl BoardModel {
                 self.notice = Some(format!("{name} сохранён: {}", path.display()));
                 Vec::new()
             }
+
+            Event::Pasted {
+                request,
+                key,
+                attachments,
+                failures,
+            } => self.apply_paste(request, key, attachments, failures),
 
             Event::IssueSearch { request_id, issues } => {
                 // Ответ на прежний запрос не показываем: пока он шёл, текст
@@ -1198,7 +1230,8 @@ impl BoardModel {
                         issue.comments_count += 1;
                     }
                 }
-                Vec::new()
+                // Картинки нового комментария ещё не запрашивали.
+                self.inline_image_effects()
             }
             Event::MoveFailed { key, message } => {
                 // Возвращаем карточку туда, откуда её взяли.
@@ -1891,6 +1924,15 @@ impl BoardModel {
 
     /// Отправляет комментарий к открытой задаче.
     pub fn submit_comment(&mut self) -> Vec<Effect> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.is_uploading(&DraftTarget::NewComment))
+        {
+            self.notice = Some("Дождитесь загрузки вложения".to_owned());
+            return Vec::new();
+        }
+
         let Some(open) = &self.open else {
             return Vec::new();
         };
@@ -1914,6 +1956,22 @@ impl BoardModel {
     }
 
     pub fn cancel_comment_edit(&mut self) {
+        let Some(comment_id) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editing_comment.clone())
+        else {
+            return;
+        };
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.is_uploading(&DraftTarget::Comment(comment_id)))
+        {
+            self.notice = Some("Дождитесь загрузки вложения".to_owned());
+            return;
+        }
+
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -1923,13 +1981,25 @@ impl BoardModel {
 
     /// Сохраняет изменённый комментарий.
     pub fn save_comment_edit(&mut self) -> Vec<Effect> {
+        let Some(comment_id) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editing_comment.clone())
+        else {
+            return Vec::new();
+        };
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.is_uploading(&DraftTarget::Comment(comment_id.clone())))
+        {
+            self.notice = Some("Дождитесь загрузки вложения".to_owned());
+            return Vec::new();
+        }
+
         let Some(open) = &self.open else {
             return Vec::new();
         };
-        let Some(comment_id) = open.editing_comment.clone() else {
-            return Vec::new();
-        };
-
         let text = open.comment_edit_draft.trim().to_owned();
         if text.is_empty() {
             self.notice = Some("Комментарий не может быть пустым".to_owned());
@@ -1942,6 +2012,106 @@ impl BoardModel {
             comment_id,
             text,
         })]
+    }
+
+    /// Начинает загрузку вставленного из буфера обмена.
+    ///
+    /// Ссылка на вложение появляется в тексте только по ответу сервера:
+    /// адрес вложения выдаёт Трекер. Позиция каретки запоминается, чтобы
+    /// вставка не уехала в конец, пока файл загружается.
+    pub fn paste_into(
+        &mut self,
+        target: DraftTarget,
+        at: usize,
+        paste: crate::clipboard::Paste,
+    ) -> Vec<Effect> {
+        let Some(open) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let key = open.key.clone();
+
+        self.paste_request = self.paste_request.wrapping_add(1);
+        let request = self.paste_request;
+        open.uploads.push(PendingPaste {
+            request,
+            target: target.clone(),
+            at,
+        });
+        self.notice = Some("Загружаю вложение…".to_owned());
+
+        vec![Effect::Worker(Command::UploadPaste {
+            request,
+            key,
+            paste,
+        })]
+    }
+
+    /// Вставляет ссылки на загруженные вложения в тот черновик, откуда
+    /// нажимали Ctrl+V.
+    fn apply_paste(
+        &mut self,
+        request: u64,
+        key: IssueKey,
+        attachments: Vec<Attachment>,
+        failures: Vec<String>,
+    ) -> Vec<Effect> {
+        let Some(open) = self.open.as_mut().filter(|open| open.key == key) else {
+            return Vec::new();
+        };
+        let Some(index) = open
+            .uploads
+            .iter()
+            .position(|pending| pending.request == request)
+        else {
+            return Vec::new();
+        };
+        let pending = open.uploads.remove(index);
+
+        let inserted = if attachments.is_empty() {
+            0
+        } else {
+            let block = attachments
+                .iter()
+                .map(Attachment::reference)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            match draft_mut(open, &pending.target) {
+                Some(draft) => {
+                    insert_block(draft, pending.at, &block);
+                    attachments.len()
+                }
+                None => 0,
+            }
+        };
+
+        if let Some(list) = open.attachments.as_mut() {
+            for attachment in &attachments {
+                if !list.iter().any(|known| known.id == attachment.id) {
+                    list.push(attachment.clone());
+                }
+            }
+        }
+
+        let mut message = match (inserted, failures.is_empty()) {
+            (0, true) => "В буфере не было файлов".to_owned(),
+            (1, true) => "Вложение добавлено".to_owned(),
+            (count, true) => format!("Вложений добавлено: {count}"),
+            (0, false) => format!("Не загрузилось: {}", failures.join("; ")),
+            (count, false) => format!(
+                "Вложений добавлено: {count}; не загрузилось: {}",
+                failures.join("; ")
+            ),
+        };
+        if !attachments.is_empty() && inserted == 0 {
+            message = "Вложение загружено, но поле уже закрыто: ссылка не добавлена".to_owned();
+            if !failures.is_empty() {
+                message.push_str(&format!("; не загрузилось: {}", failures.join("; ")));
+            }
+        }
+        self.notice = Some(message);
+
+        // Миниатюра нового вложения должна появиться в списке сразу.
+        self.inline_image_effects()
     }
 
     /// Открывает окно просмотра вложения.
@@ -2437,6 +2607,10 @@ impl BoardModel {
         if open.description_state.is_saving() {
             return;
         }
+        if open.is_uploading(&DraftTarget::Description) {
+            self.notice = Some("Дождитесь загрузки вложения".to_owned());
+            return;
+        }
 
         open.description_editing = false;
         open.description_draft.clear();
@@ -2454,6 +2628,10 @@ impl BoardModel {
         };
 
         if open.description_state.is_saving() {
+            return Vec::new();
+        }
+        if open.is_uploading(&DraftTarget::Description) {
+            self.notice = Some("Дождитесь загрузки вложения".to_owned());
             return Vec::new();
         }
 
@@ -2708,6 +2886,46 @@ impl BoardModel {
         }
         effects
     }
+}
+
+/// Черновик, в который нужно вставить ссылку.
+///
+/// Поля проверяются на «редактор ещё открыт»: пока файл загружался, правку
+/// могли отменить, и вставлять ссылку в очищенный черновик нельзя.
+fn draft_mut<'a>(open: &'a mut OpenIssue, target: &DraftTarget) -> Option<&'a mut String> {
+    match target {
+        DraftTarget::Description => open
+            .description_editing
+            .then_some(&mut open.description_draft),
+        DraftTarget::NewComment => Some(&mut open.comment_draft),
+        DraftTarget::Comment(id) => (open.editing_comment.as_deref() == Some(id.as_str()))
+            .then_some(&mut open.comment_edit_draft),
+    }
+}
+
+/// Вставляет блок разметки в позицию каретки, разводя его пустыми строками.
+///
+/// Картинка и файл — отдельные абзацы: если приклеить их к слову, Трекер
+/// покажет их внутри строки. `at` — позиция в символах, как её считает egui.
+fn insert_block(text: &mut String, at: usize, block: &str) {
+    let at = at.min(text.chars().count());
+    let byte = text
+        .char_indices()
+        .nth(at)
+        .map_or(text.len(), |(index, _)| index);
+
+    let prefix = if byte == 0 || text[..byte].ends_with('\n') {
+        ""
+    } else {
+        "\n\n"
+    };
+    let suffix = if byte == text.len() || text[byte..].starts_with('\n') {
+        ""
+    } else {
+        "\n\n"
+    };
+
+    text.insert_str(byte, &format!("{prefix}{block}{suffix}"));
 }
 
 #[cfg(test)]
@@ -6198,5 +6416,259 @@ mod update_tests {
             UpdateState::Unavailable("запущено не из установленной копии".to_owned())
         );
         assert!(model.notice.is_none(), "из исходников это обычное дело");
+    }
+}
+
+/// Вставка из буфера обмена: загрузка, ожидание и место ссылки.
+#[cfg(test)]
+mod paste_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::clipboard::Paste;
+    use crate::config::Config;
+
+    fn key(text: &str) -> IssueKey {
+        IssueKey::parse(text).expect("ключ корректен")
+    }
+
+    fn issue(text: &str) -> Issue {
+        Issue {
+            key: key(text),
+            summary: format!("Задача {text}"),
+            description: "Описание".to_owned(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: None,
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            parent: None,
+            cover: None,
+        }
+    }
+
+    fn attachment(id: &str, name: &str, mime: &str) -> Attachment {
+        Attachment {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            mime_type: mime.to_owned(),
+            size: 1,
+            content_url: String::new(),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    fn opened() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        let mut model = BoardModel::new(config);
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+        model
+    }
+
+    fn file() -> Paste {
+        Paste::Files(vec![PathBuf::from("C:/tmp/лог.txt")])
+    }
+
+    #[test]
+    fn paste_starts_upload_and_remembers_the_caret() {
+        let mut model = opened();
+        model.start_description_edit();
+
+        let effects = model.paste_into(DraftTarget::Description, 3, file());
+
+        match effects.as_slice() {
+            [Effect::Worker(Command::UploadPaste {
+                request,
+                key: effect_key,
+                ..
+            })] => {
+                assert_eq!(*request, 1);
+                assert_eq!(effect_key, &key("A-1"));
+            }
+            other => panic!("не та команда: {other:?}"),
+        }
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.uploads,
+            vec![PendingPaste {
+                request: 1,
+                target: DraftTarget::Description,
+                at: 3,
+            }]
+        );
+        assert!(open.is_uploading(&DraftTarget::Description));
+        assert!(!open.is_uploading(&DraftTarget::NewComment));
+    }
+
+    #[test]
+    fn uploaded_image_is_inserted_at_the_saved_caret() {
+        let mut model = opened();
+        model.start_description_edit();
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .description_draft = "До\n\nПосле".to_owned();
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments: Vec::new(),
+            attachments: Vec::new(),
+            cached: false,
+        });
+
+        model.paste_into(DraftTarget::Description, 2, file());
+        model.on_event(Event::Pasted {
+            request: 1,
+            key: key("A-1"),
+            attachments: vec![attachment("7", "снимок.png", "image/png")],
+            failures: Vec::new(),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.description_draft,
+            "До\n\n![снимок.png](/ajax/v2/attachments/7?inline=true)\n\nПосле"
+        );
+        assert!(open.uploads.is_empty(), "загрузка закончена");
+        assert_eq!(
+            open.attachments.as_deref().map(|list| list.len()),
+            Some(1),
+            "вложение видно в списке сразу"
+        );
+        assert_eq!(model.notice.as_deref(), Some("Вложение добавлено"));
+    }
+
+    #[test]
+    fn failed_upload_keeps_the_text_and_clears_the_wait() {
+        let mut model = opened();
+        model.start_description_edit();
+        let before = model
+            .open
+            .as_ref()
+            .expect("задача открыта")
+            .description_draft
+            .clone();
+
+        model.paste_into(DraftTarget::Description, 0, file());
+        model.on_event(Event::Pasted {
+            request: 1,
+            key: key("A-1"),
+            attachments: Vec::new(),
+            failures: vec!["лог.txt: нет сети".to_owned()],
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(open.description_draft, before);
+        assert!(open.uploads.is_empty());
+        assert!(model
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("нет сети")));
+    }
+
+    #[test]
+    fn save_waits_for_the_upload() {
+        let mut model = opened();
+        model.start_description_edit();
+        model.paste_into(DraftTarget::Description, 0, file());
+
+        let effects = model.save_description();
+
+        assert!(effects.is_empty(), "сохранять пока нельзя");
+        assert_eq!(model.notice.as_deref(), Some("Дождитесь загрузки вложения"));
+        assert!(
+            !model
+                .open
+                .as_ref()
+                .expect("задача открыта")
+                .description_state
+                .is_saving(),
+            "запрос не отправлен"
+        );
+    }
+
+    #[test]
+    fn new_comment_gets_the_file_role() {
+        let mut model = opened();
+        model.open.as_mut().expect("задача открыта").comment_draft = "Смотри".to_owned();
+
+        model.paste_into(DraftTarget::NewComment, 6, file());
+        model.on_event(Event::Pasted {
+            request: 1,
+            key: key("A-1"),
+            attachments: vec![attachment("77", "лог.txt", "text/plain")],
+            failures: Vec::new(),
+        });
+
+        assert_eq!(
+            model.open.as_ref().expect("задача открыта").comment_draft,
+            "Смотри\n\n:file[лог.txt](/ajax/v2/attachments/77?inline=true){type=\"text/plain\"}"
+        );
+    }
+
+    #[test]
+    fn comment_edit_cannot_be_cancelled_while_uploading() {
+        let mut model = opened();
+        model.start_comment_edit("c1", "Текст");
+        model.paste_into(
+            DraftTarget::Comment("c1".to_owned()),
+            0,
+            Paste::Files(vec![PathBuf::from("C:/tmp/a.txt")]),
+        );
+
+        model.cancel_comment_edit();
+
+        assert_eq!(
+            model.open.as_ref().expect("задача открыта").editing_comment,
+            Some("c1".to_owned()),
+            "правка не закрылась: ссылка ещё едет"
+        );
+    }
+
+    #[test]
+    fn insert_block_separates_block_from_words() {
+        let mut text = "До\n\nПосле".to_owned();
+        insert_block(&mut text, 2, "X");
+        assert_eq!(text, "До\n\nX\n\nПосле");
+
+        let mut text = "До".to_owned();
+        insert_block(&mut text, 2, "X");
+        assert_eq!(text, "До\n\nX");
+
+        let mut text = String::new();
+        insert_block(&mut text, 0, "X");
+        assert_eq!(text, "X");
+
+        let mut text = "До".to_owned();
+        insert_block(&mut text, 0, "X");
+        assert_eq!(text, "X\n\nДо");
+
+        let mut text = "До\n".to_owned();
+        insert_block(&mut text, 3, "X");
+        assert_eq!(text, "До\nX");
+    }
+
+    #[test]
+    fn insert_block_clamps_position_to_char_boundary() {
+        let mut text = "До".to_owned();
+        insert_block(&mut text, 100, "X");
+        assert_eq!(text, "До\n\nX");
     }
 }

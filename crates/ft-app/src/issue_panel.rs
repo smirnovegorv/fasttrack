@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea,
-    Sense, Stroke, TextEdit,
+    self, text_edit::TextEditState, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit,
 };
 use ft_core::{Attachment, IssueKey};
 
@@ -13,6 +13,7 @@ use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
 use crate::widgets::{assignee_combo, avatar, icon_button, Icon};
+use crate::worker::DraftTarget;
 
 #[derive(Debug)]
 pub enum PanelAction {
@@ -39,6 +40,13 @@ pub enum PanelAction {
     SaveCommentEdit,
     /// Отменить правку комментария.
     CancelCommentEdit,
+    /// Загрузить вставленное из буфера и вставить ссылки в черновик.
+    Paste {
+        target: DraftTarget,
+        /// Позиция каретки в символах на момент вставки.
+        at: usize,
+        paste: crate::clipboard::Paste,
+    },
     /// Открыть окно просмотра вложения.
     OpenAttachment(Attachment),
     /// Сохранить вложение на диск.
@@ -454,25 +462,37 @@ fn description_section(
     ui.add_space(6.0);
 
     if editing {
+        let editor_id = ui.make_persistent_id(("description-editor", key.as_str()));
+        if let Some(paste) = paste_action(
+            ui,
+            editor_id,
+            DraftTarget::Description,
+            &open.description_draft,
+        ) {
+            action = Some(paste);
+        }
+
         ui.add(
             TextEdit::multiline(&mut open.description_draft)
+                .id(editor_id)
                 .desired_rows(10)
                 .desired_width(ui.available_width())
                 .font(mono(12.0))
-                .hint_text("Разметка Markdown, как в веб-клиенте"),
+                .hint_text("Разметка Markdown. Ctrl+V — вложить файл или картинку"),
         );
         ui.add_space(6.0);
 
+        let uploading = open.is_uploading(&DraftTarget::Description);
         let saving = open.description_state.is_saving();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!saving, egui::Button::new("Сохранить"))
+                .add_enabled(!saving && !uploading, egui::Button::new("Сохранить"))
                 .clicked()
             {
                 action = Some(PanelAction::SaveDescription);
             }
             if ui
-                .add_enabled(!saving, egui::Button::new("Отмена"))
+                .add_enabled(!saving && !uploading, egui::Button::new("Отмена"))
                 .clicked()
             {
                 action = Some(PanelAction::CancelEditDescription);
@@ -480,6 +500,14 @@ fn description_section(
             if saving {
                 ui.spinner();
                 ui.label(RichText::new("Сохраняю…").font(regular(10.5)).color(MUTED));
+            }
+            if uploading {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Загружаю вложение…")
+                        .font(regular(10.5))
+                        .color(MUTED),
+                );
             }
         });
 
@@ -683,23 +711,46 @@ fn comments(
                     ui.add_space(4.0);
 
                     if editing {
+                        let target = DraftTarget::Comment(comment.id.clone());
+                        let editor_id =
+                            ui.make_persistent_id(("comment-edit", comment.id.as_str()));
+                        if let Some(paste) =
+                            paste_action(ui, editor_id, target.clone(), &open.comment_edit_draft)
+                        {
+                            action = Some(paste);
+                        }
+
                         ui.add(
                             TextEdit::multiline(&mut open.comment_edit_draft)
+                                .id(editor_id)
                                 .desired_rows(3)
                                 .desired_width(ui.available_width())
                                 .font(regular(13.0)),
                         );
                         ui.add_space(6.0);
+
+                        let uploading = open.uploads.iter().any(|pending| pending.target == target);
                         ui.horizontal(|ui| {
-                            let ready = !open.comment_edit_draft.trim().is_empty();
+                            let ready = !open.comment_edit_draft.trim().is_empty() && !uploading;
                             if ui
                                 .add_enabled(ready, egui::Button::new("Сохранить"))
                                 .clicked()
                             {
                                 action = Some(PanelAction::SaveCommentEdit);
                             }
-                            if ui.button("Отмена").clicked() {
+                            if ui
+                                .add_enabled(!uploading, egui::Button::new("Отмена"))
+                                .clicked()
+                            {
                                 action = Some(PanelAction::CancelCommentEdit);
+                            }
+                            if uploading {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Загружаю вложение…")
+                                        .font(regular(10.5))
+                                        .color(MUTED),
+                                );
                             }
                         });
                     } else {
@@ -719,16 +770,23 @@ fn comments(
     }
 
     // Поле нового комментария.
+    let editor_id = ui.make_persistent_id(("comment-draft", open.key.as_str()));
+    if let Some(paste) = paste_action(ui, editor_id, DraftTarget::NewComment, &open.comment_draft) {
+        action = Some(paste);
+    }
+
     ui.add(
         TextEdit::multiline(&mut open.comment_draft)
+            .id(editor_id)
             .desired_rows(3)
             .desired_width(ui.available_width())
-            .hint_text("Написать комментарий…"),
+            .hint_text("Написать комментарий… Ctrl+V — файл или картинка"),
     );
     ui.add_space(6.0);
 
+    let uploading = open.is_uploading(&DraftTarget::NewComment);
     ui.horizontal(|ui| {
-        let ready = !open.comment_draft.trim().is_empty();
+        let ready = !open.comment_draft.trim().is_empty() && !uploading;
         if ui
             .add_enabled(ready, egui::Button::new("Отправить"))
             .clicked()
@@ -736,9 +794,66 @@ fn comments(
         {
             action = Some(PanelAction::SubmitComment);
         }
+        if uploading {
+            ui.spinner();
+            ui.label(
+                RichText::new("Загружаю вложение…")
+                    .font(regular(10.5))
+                    .color(MUTED),
+            );
+        }
     });
 
     action
+}
+
+/// Перехватывает Ctrl+V, когда в буфере файлы или картинка.
+///
+/// Обычный текст и дальше вставляет `TextEdit`. Файлы из Проводника он
+/// подставил бы путями, а картинку не умеет вовсе, поэтому такое событие
+/// забираем себе и не даём ему дойти до поля.
+fn paste_action(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    target: DraftTarget,
+    draft: &str,
+) -> Option<PanelAction> {
+    if !ui.memory(|memory| memory.has_focus(id)) {
+        return None;
+    }
+    // Нажатие ищется в событиях: при выключенных подсказках eframe Ctrl+V
+    // приходит обычной клавишей (см. `clipboard::translate`).
+    let pressed = ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if (*key == egui::Key::V && modifiers.command)
+                    || (*key == egui::Key::Insert && modifiers.shift)
+            )
+        })
+    });
+    if !pressed {
+        return None;
+    }
+
+    let paste = crate::clipboard::read()?;
+    ui.input_mut(|input| {
+        input
+            .events
+            .retain(|event| !matches!(event, egui::Event::Paste(_)));
+    });
+
+    // egui считает позицию каретки в символах, а не в байтах.
+    let at = TextEditState::load(ui.ctx(), id)
+        .and_then(|state| state.cursor.char_range())
+        .map_or_else(|| draft.chars().count(), |range| range.primary.index.into());
+
+    Some(PanelAction::Paste { target, at, paste })
 }
 
 /// Типы связей, которые предлагаем.

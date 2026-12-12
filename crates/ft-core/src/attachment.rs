@@ -35,6 +35,70 @@ impl Attachment {
             _ => None,
         }
     }
+
+    /// Разметка ссылки на вложение для описания или комментария.
+    ///
+    /// Адрес относительный, как его пишет веб-клиент: абсолютный адрес API
+    /// без токена в браузере не откроется. Картинка становится markdown-ссылкой,
+    /// остальные файлы — ролью YFM `:file[…]`: интерфейс показывает по ней
+    /// превью вложения.
+    pub fn reference(&self) -> String {
+        let label = markup_label(&self.name);
+        if self.is_image() {
+            format!("![{label}](/ajax/v2/attachments/{}?inline=true)", self.id)
+        } else {
+            format!(
+                ":file[{label}](/ajax/v2/attachments/{}?inline=true){{type=\"{}\"}}",
+                self.id, self.mime_type
+            )
+        }
+    }
+}
+
+/// Тип файла по расширению: Трекер показывает его в списке вложений.
+///
+/// Набор нарочно небольшой: для остального достаточно
+/// `application/octet-stream`, а угадывать по содержимому здесь незачем.
+pub fn mime_for(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Подпись ссылки: скобки и переводы строк сломали бы разметку YFM.
+fn markup_label(name: &str) -> String {
+    let label: String = name
+        .chars()
+        .map(|character| match character {
+            '[' | ']' | '\r' | '\n' => '_',
+            other => other,
+        })
+        .collect();
+    if label.trim().is_empty() {
+        "файл".to_owned()
+    } else {
+        label
+    }
 }
 
 #[cfg(test)]
@@ -87,5 +151,48 @@ mod tests {
         let mut broken = image();
         broken.height = None;
         assert_eq!(broken.dimensions(), None);
+    }
+
+    #[test]
+    fn image_reference_is_markdown_picture() {
+        assert_eq!(
+            image().reference(),
+            "![image.png](/ajax/v2/attachments/1638?inline=true)"
+        );
+    }
+
+    #[test]
+    fn file_reference_is_yfm_role_with_type() {
+        let mut file = image();
+        file.name = "лог.txt".into();
+        file.mime_type = "text/plain".into();
+        assert_eq!(
+            file.reference(),
+            ":file[лог.txt](/ajax/v2/attachments/1638?inline=true){type=\"text/plain\"}"
+        );
+    }
+
+    #[test]
+    fn reference_escapes_brackets_and_newlines() {
+        let mut file = image();
+        file.name = "a[b]\nc.txt".into();
+        file.mime_type = "text/plain".into();
+        assert!(file.reference().contains(":file[a_b__c.txt]"));
+    }
+
+    #[test]
+    fn empty_name_gets_a_placeholder() {
+        let mut file = image();
+        file.name = "   ".into();
+        file.mime_type = "text/plain".into();
+        assert!(file.reference().contains(":file[файл]"));
+    }
+
+    #[test]
+    fn mime_is_known_by_extension() {
+        assert_eq!(mime_for("Снимок.PNG"), "image/png");
+        assert_eq!(mime_for("log.txt"), "text/plain");
+        assert_eq!(mime_for("archive.7z"), "application/octet-stream");
+        assert_eq!(mime_for("no-extension"), "application/octet-stream");
     }
 }
