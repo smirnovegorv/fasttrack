@@ -297,7 +297,7 @@ target\release\fasttracker.exe
 
 ```powershell
 curl.exe -s http://127.0.0.1:43918/health
-# {"status":"ok","service":"fasttracker-mcp","version":"0.1.0","endpoint":"/mcp","auth":"Bearer"}
+# {"status":"ok","service":"fasttracker-mcp","version":"0.2.0","endpoint":"/mcp","auth":"Bearer"}
 ```
 
 Если `health` не отвечает, приложение не запущено или порт занят другим

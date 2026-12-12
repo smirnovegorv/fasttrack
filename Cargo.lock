@@ -1353,7 +1353,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "ft-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "ft-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "ft-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "thiserror 2.0.21",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "ft-images"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "sha2 0.10.9",
@@ -1412,14 +1412,14 @@ dependencies = [
 
 [[package]]
 name = "ft-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "ft-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "ft-wiki"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pulldown-cmark",
 ]
