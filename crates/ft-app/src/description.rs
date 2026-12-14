@@ -113,6 +113,19 @@ fn paragraph(ui: &mut Ui, content: &[Inline], context: &DescriptionContext<'_>) 
     let mut clicked = None;
 
     for (index, inline) in content.iter().enumerate() {
+        // Картинка из вложения посреди абзаца — такой же блок, как и файл:
+        // в строке текста её не показать, а `[alt]` выглядел бы как ссылка.
+        if let Some((source, alt, width)) = inline_image(inline, context) {
+            if let Some(id) = inline_run(ui, &content[start..index], Style::body(), context) {
+                clicked = Some(id);
+            }
+            if let Some(id) = image(ui, source, alt, width, context) {
+                clicked = Some(id);
+            }
+            start = index + 1;
+            continue;
+        }
+
         let Some(attachment) = attachment_of(inline, context) else {
             continue;
         };
@@ -165,6 +178,26 @@ fn attachment_of<'a>(
     };
 
     attachment_for_source(source, context)
+}
+
+/// Картинка из вложения, встретившаяся внутри абзаца.
+///
+/// Возвращает адрес, подпись и ширину (у строчной картинки её нет): по ним
+/// `image` нарисует обычную картинку. Чужой адрес сюда не попадает — его
+/// показать нечем, и он останется текстом.
+fn inline_image<'a>(
+    inline: &'a Inline,
+    context: &DescriptionContext<'_>,
+) -> Option<(&'a str, &'a str, Option<u32>)> {
+    let Inline::Image { source, alt } = inline else {
+        return None;
+    };
+    let id = attachment_id_from_source(source)?;
+    context
+        .attachments
+        .iter()
+        .any(|attachment| attachment.id == id.to_string())
+        .then_some((source.as_str(), alt.as_str(), None))
 }
 
 fn attachment_for_source<'a>(
@@ -875,6 +908,36 @@ mod tests {
             width: None,
             height: None,
         }
+    }
+
+    #[test]
+    fn inline_image_of_the_issue_is_drawn_as_a_picture() {
+        let key = IssueKey::parse("A-1").expect("ключ корректен");
+        let attachments = vec![attachment("image.png", "image/png")];
+        let images = HashMap::new();
+        let context = DescriptionContext {
+            issue: &key,
+            attachments: &attachments,
+            images: &images,
+        };
+
+        let own = Inline::Image {
+            source: "/ajax/v2/attachments/1?inline=true".to_owned(),
+            alt: "image.png".to_owned(),
+        };
+        assert_eq!(
+            inline_image(&own, &context).map(|(source, _, _)| source),
+            Some("/ajax/v2/attachments/1?inline=true")
+        );
+
+        let foreign = Inline::Image {
+            source: "/ajax/v2/attachments/2?inline=true".to_owned(),
+            alt: "чужое.png".to_owned(),
+        };
+        assert!(
+            inline_image(&foreign, &context).is_none(),
+            "чужую картинку показать нечем"
+        );
     }
 
     #[test]

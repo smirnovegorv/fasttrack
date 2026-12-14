@@ -463,23 +463,16 @@ fn description_section(
 
     if editing {
         let editor_id = ui.make_persistent_id(("description-editor", key.as_str()));
-        if let Some(paste) = paste_action(
+        if let Some(paste) = markdown_field(
             ui,
             editor_id,
             DraftTarget::Description,
-            &open.description_draft,
+            &mut open.description_draft,
+            10,
+            "Markdown. Ctrl+V — вложить файл или картинку",
         ) {
             action = Some(paste);
         }
-
-        ui.add(
-            TextEdit::multiline(&mut open.description_draft)
-                .id(editor_id)
-                .desired_rows(10)
-                .desired_width(ui.available_width())
-                .font(mono(12.0))
-                .hint_text("Разметка Markdown. Ctrl+V — вложить файл или картинку"),
-        );
         ui.add_space(6.0);
 
         let uploading = open.is_uploading(&DraftTarget::Description);
@@ -714,19 +707,16 @@ fn comments(
                         let target = DraftTarget::Comment(comment.id.clone());
                         let editor_id =
                             ui.make_persistent_id(("comment-edit", comment.id.as_str()));
-                        if let Some(paste) =
-                            paste_action(ui, editor_id, target.clone(), &open.comment_edit_draft)
-                        {
+                        if let Some(paste) = markdown_field(
+                            ui,
+                            editor_id,
+                            target.clone(),
+                            &mut open.comment_edit_draft,
+                            3,
+                            "Markdown. Ctrl+V — файл или картинка",
+                        ) {
                             action = Some(paste);
                         }
-
-                        ui.add(
-                            TextEdit::multiline(&mut open.comment_edit_draft)
-                                .id(editor_id)
-                                .desired_rows(3)
-                                .desired_width(ui.available_width())
-                                .font(regular(13.0)),
-                        );
                         ui.add_space(6.0);
 
                         let uploading = open.uploads.iter().any(|pending| pending.target == target);
@@ -765,23 +755,37 @@ fn comments(
                         }
                     }
                 });
+
+            // Вложения комментария — тот же ряд плиток, что и у задачи:
+            // по клику превью, при наведении — «скачать».
+            if !editing {
+                if let Some(next) = comment_attachments(
+                    ui,
+                    &comment.id,
+                    &comment.text,
+                    &attachment_list,
+                    &open.key,
+                    images,
+                ) {
+                    action = Some(next);
+                }
+            }
             ui.add_space(6.0);
         }
     }
 
     // Поле нового комментария.
     let editor_id = ui.make_persistent_id(("comment-draft", open.key.as_str()));
-    if let Some(paste) = paste_action(ui, editor_id, DraftTarget::NewComment, &open.comment_draft) {
+    if let Some(paste) = markdown_field(
+        ui,
+        editor_id,
+        DraftTarget::NewComment,
+        &mut open.comment_draft,
+        3,
+        "Написать комментарий… Ctrl+V — файл или картинка",
+    ) {
         action = Some(paste);
     }
-
-    ui.add(
-        TextEdit::multiline(&mut open.comment_draft)
-            .id(editor_id)
-            .desired_rows(3)
-            .desired_width(ui.available_width())
-            .hint_text("Написать комментарий… Ctrl+V — файл или картинка"),
-    );
     ui.add_space(6.0);
 
     let uploading = open.is_uploading(&DraftTarget::NewComment);
@@ -804,6 +808,85 @@ fn comments(
         }
     });
 
+    action
+}
+
+/// Поле Markdown, общее для описания и комментариев.
+///
+/// Одинаковые шрифт, подсказка и обработка `Ctrl+V`: иначе поля незаметно
+/// расходились — в одном вставка картинки работала, в другом нет.
+fn markdown_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    target: DraftTarget,
+    text: &mut String,
+    rows: usize,
+    hint: &str,
+) -> Option<PanelAction> {
+    let paste = paste_action(ui, id, target, text);
+    ui.add(
+        TextEdit::multiline(text)
+            .id(id)
+            .desired_rows(rows)
+            .desired_width(ui.available_width())
+            .font(regular(13.0))
+            .hint_text(hint),
+    );
+    paste
+}
+
+/// Вложения, на которые ссылается комментарий.
+///
+/// Показываем те же плитки, что и под задачей: клик открывает превью, а при
+/// наведении появляется «скачать». Удалять вложение из комментария нельзя —
+/// это сделало бы текст битым, поэтому кнопки удаления здесь нет.
+fn comment_attachments(
+    ui: &mut egui::Ui,
+    comment_id: &str,
+    text: &str,
+    attachments: &[Attachment],
+    issue: &IssueKey,
+    images: &HashMap<String, egui::TextureHandle>,
+) -> Option<PanelAction> {
+    let ids = crate::attachments::ids_in_text(text);
+    let shown: Vec<&Attachment> = ids
+        .iter()
+        .filter_map(|id| {
+            attachments
+                .iter()
+                .find(|attachment| attachment.id == id.to_string())
+        })
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+
+    let salt = format!("comment:{comment_id}");
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Вложения · {}", shown.len()))
+                .font(regular(11.0))
+                .color(MUTED),
+        );
+        ui.add_space(4.0);
+
+        let mut tiles: Vec<(Rect, String)> = Vec::new();
+        for attachment in &shown {
+            let texture = images.get(&crate::attachments::image_key(issue, &attachment.id));
+            let (rect, clicked) = crate::attachments::tile(ui, attachment, texture);
+            if clicked {
+                action = Some(PanelAction::OpenAttachment((*attachment).clone()));
+            }
+            tiles.push((rect, attachment.id.clone()));
+        }
+
+        if let Some(index) = crate::attachments::shown_action(ui, &salt, &tiles) {
+            if crate::attachments::download_in(ui, tiles[index].0, shown[index], &salt) {
+                action = Some(PanelAction::DownloadAttachment(shown[index].clone()));
+            }
+        }
+    });
     action
 }
 

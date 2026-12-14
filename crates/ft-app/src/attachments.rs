@@ -56,6 +56,27 @@ pub fn attachment_id_from_source(source: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Номера вложений, на которые ссылается текст.
+///
+/// Ищем адреса `attachments/{id}` в тексте: так находятся и картинки, и роли
+/// `:file`, и обычные markdown-ссылки. Повторные номера не дублируются.
+pub fn ids_in_text(text: &str) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut from = 0;
+
+    while let Some(found) = text[from..].find("attachments/") {
+        let start = from + found;
+        if let Some(id) = attachment_id_from_source(&text[start..]) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        from = start + "attachments/".len();
+    }
+
+    ids
+}
+
 /// Что пользователь сделал с плиткой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentAction {
@@ -208,6 +229,22 @@ pub fn actions(ui: &mut Ui, tile: Rect, attachment: &Attachment) -> Option<Attac
     }
 
     action
+}
+
+/// Кнопка «Скачать» над плиткой.
+///
+/// Нужна там, где удалять вложение нельзя — например, под комментарием:
+/// `salt` разводит идентификаторы кнопок одной и той же картинки в разных
+/// местах панели.
+pub fn download_in(ui: &mut Ui, tile: Rect, attachment: &Attachment, salt: &str) -> bool {
+    let (download, _) = action_rects(tile, ui.clip_rect().right());
+    action_button(
+        ui,
+        download,
+        ui.make_persistent_id((salt, "attachment_download", attachment.id.as_str())),
+        Glyph::Download,
+        "Скачать",
+    )
 }
 
 /// Место кнопок: сверху и снизу с той стороны плитки, где есть ширина.
@@ -398,6 +435,23 @@ mod tests {
         assert_eq!(
             attachment_id_from_source("https://example.com/logo.png"),
             None
+        );
+    }
+
+    #[test]
+    fn ids_are_collected_from_the_whole_text() {
+        let text = "До ![a](/ajax/v2/attachments/7?inline=true) и \
+                    :file[b](/ajax/v2/attachments/9?inline=true){type=\"text/plain\"} \
+                    ещё раз ![a](/ajax/v2/attachments/7?inline=true)";
+        assert_eq!(ids_in_text(text), vec![7, 9]);
+        assert!(ids_in_text("без вложений").is_empty());
+    }
+
+    #[test]
+    fn a_longer_id_does_not_produce_a_short_one() {
+        assert_eq!(
+            ids_in_text("![a](/ajax/v2/attachments/29370?inline=true)"),
+            vec![29370]
         );
     }
 
