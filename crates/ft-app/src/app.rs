@@ -750,10 +750,19 @@ impl FastTrackerApp {
             .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let dictionaries = &model.dictionaries;
+                let statuses = model.board_statuses();
                 let active = model.active_users();
                 let me = model.myself.clone();
                 model.open.as_mut().and_then(|open| {
-                    issue_panel::show(ui, open, images, dictionaries, &active, me.as_ref())
+                    issue_panel::show(
+                        ui,
+                        open,
+                        images,
+                        dictionaries,
+                        &statuses,
+                        &active,
+                        me.as_ref(),
+                    )
                 })
             });
 
@@ -777,6 +786,12 @@ impl FastTrackerApp {
             Some(PanelAction::SubmitComment) => {
                 let effects = self.model.submit_comment();
                 self.apply(effects);
+            }
+            Some(PanelAction::SetStatus(status_key)) => {
+                if let Some(key) = self.model.open.as_ref().map(|open| open.key.clone()) {
+                    let effects = self.model.move_issue_to_status(&key, &status_key);
+                    self.apply(effects);
+                }
             }
             Some(PanelAction::SetAssignee(login)) => {
                 let effects = self.model.set_assignee(login);

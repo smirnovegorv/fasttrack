@@ -1827,11 +1827,34 @@ impl BoardModel {
         vec![Effect::Worker(Command::SetSummary { key, summary })]
     }
 
-    /// Перетаскивание карточки в зону статуса.
+    /// Статусы текущей доски в порядке колонок: из них панель задачи
+    /// предлагает перевести задачу, не таща карточку через всю доску.
+    pub fn board_statuses(&self) -> Vec<EntityRef> {
+        let Some(board) = &self.board else {
+            return Vec::new();
+        };
+
+        let mut statuses: Vec<EntityRef> = Vec::new();
+        for status in board
+            .columns
+            .iter()
+            .flat_map(|column| column.statuses.iter())
+        {
+            if !statuses.iter().any(|known| known.key == status.key) {
+                statuses.push(status.clone());
+            }
+        }
+        statuses
+    }
+
+    /// Перетаскивание карточки в зону статуса или выбор статуса в панели.
     ///
     /// Карточка переезжает сразу, не дожидаясь ответа сервера: иначе
     /// перетаскивание ощущалось бы как зависание. Если сервер откажет,
     /// [`Event::MoveFailed`] вернёт её на место.
+    ///
+    /// Задача может быть открыта и без своей карточки на доске — например,
+    /// из уведомления; тогда текущий статус берём из открытой панели.
     pub fn move_issue_to_status(&mut self, key: &IssueKey, status_key: &str) -> Vec<Effect> {
         let Some(board) = &self.board else {
             return Vec::new();
@@ -1849,16 +1872,27 @@ impl BoardModel {
             return Vec::new();
         };
 
-        let Some(issue) = self.issues.iter().find(|issue| &issue.key == key) else {
+        let current_status = self
+            .issues
+            .iter()
+            .find(|issue| &issue.key == key)
+            .map(|issue| issue.status.clone())
+            .or_else(|| {
+                self.open
+                    .as_ref()
+                    .filter(|open| &open.key == key)
+                    .and_then(|open| open.issue.as_ref())
+                    .map(|issue| issue.status.clone())
+            });
+
+        let Some(current_status) = current_status else {
             return Vec::new();
         };
 
         // Карточка уже в этой зоне — делать нечего.
-        if issue.status.key == target.key {
+        if current_status.key == target.key {
             return Vec::new();
         }
-
-        let current_status = issue.status.clone();
 
         self.pending_moves
             .insert(key.clone(), EntityRef::new("", &current_status.key, ""));
@@ -3867,6 +3901,51 @@ mod tests {
             cached: false,
         });
         model
+    }
+
+    /// Панель задачи предлагает статусы доски в порядке колонок.
+    #[test]
+    fn board_statuses_follow_columns() {
+        let model = board_with_issue();
+        let statuses = model.board_statuses();
+        let keys: Vec<&str> = statuses.iter().map(|status| status.key.as_str()).collect();
+
+        assert_eq!(keys, ["open", "inProgress"]);
+    }
+
+    /// Статус можно сменить из панели и у задачи, которой нет на доске.
+    #[test]
+    fn panel_move_works_without_board_card() {
+        let mut model = board_with_issue();
+        model.open_issue(key("A-2"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-2")),
+            cached: false,
+        });
+
+        let effects = model.move_issue_to_status(&key("A-2"), "inProgress");
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::MoveIssue { to_status, .. })] if to_status == "inProgress"
+        ));
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.issue.as_ref().map(|issue| issue.status.key.as_str()),
+            Some("inProgress"),
+            "панель сразу показывает выбранный статус"
+        );
+
+        model.on_event(Event::MoveFailed {
+            key: key("A-2"),
+            message: "нет прав".to_owned(),
+        });
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.issue.as_ref().map(|issue| issue.status.key.as_str()),
+            Some("open"),
+            "при отказе статус возвращается и в панели"
+        );
     }
 
     #[test]

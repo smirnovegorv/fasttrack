@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense,
-    Stroke, Vec2,
+    self, style::ScrollAnimation, Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Margin,
+    Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use ft_core::{Board, BoardColumn, Issue, IssueKey, User};
 
@@ -28,6 +28,12 @@ const CARD_GAP: f32 = 8.0;
 const COVER_ASPECT: f32 = 3.0;
 /// Ширина свёрнутой колонки: название, счётчик и кнопка «развернуть».
 const COLLAPSED_WIDTH: f32 = 44.0;
+/// Полоса у края доски, у которой перетаскиваемая карточка запускает
+/// автопрокрутку. Дальше от края прокрутка не нужна.
+const AUTO_SCROLL_EDGE: f32 = 48.0;
+/// Скорость автопрокрутки у самого края и на границе полосы, точки в секунду.
+const AUTO_SCROLL_MIN_SPEED: f32 = 90.0;
+const AUTO_SCROLL_MAX_SPEED: f32 = 900.0;
 
 /// Что тащат: только ключ задачи, остальное доска и так знает.
 #[derive(Clone, Debug)]
@@ -107,6 +113,10 @@ pub fn show(
     // Средняя кнопка мыши тянет доску, как полотно в графическом редакторе:
     // курсор становится «во все стороны», а полотно едет за ним.
     let panning = pan_with_middle_button(ui);
+
+    // Карточку, подтаскиваемую к левому или правому краю, доска прокручивает
+    // сама: иначе колонки, не помещающиеся на экран, недостижимы.
+    auto_scroll_while_dragging(ui, ui.max_rect());
 
     let mut scroll = egui::ScrollArea::both()
         .auto_shrink([false, false])
@@ -229,6 +239,60 @@ fn pan_with_middle_button(ui: &egui::Ui) -> bool {
     }
 
     true
+}
+
+/// Прокручивает доску, пока карточку держат у левого или правого края окна.
+///
+/// Смещение уходит в ту же полосу прокрутки, что и у средней кнопки: полоса
+/// читает его в конце кадра. Пока карточка у края, просим перерисовку —
+/// иначе без движения мыши кадров больше не будет и прокрутка остановится.
+fn auto_scroll_while_dragging(ui: &egui::Ui, viewport: Rect) {
+    if !egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx()) {
+        return;
+    }
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let dt = ui.input(|input| input.stable_dt);
+    let delta = auto_scroll_delta(viewport, pointer, dt);
+    if delta == Vec2::ZERO {
+        return;
+    }
+
+    // `scroll_with_delta` передаёт смещение как есть, а полоса прокрутки
+    // инвертирует его сама: чтобы содержимое уехало вправо, передаём минус.
+    ui.scroll_with_delta_animation(-delta, ScrollAnimation::none());
+    ui.ctx().request_repaint();
+}
+
+/// Насколько сдвинуть полосу прокрутки за кадр при перетаскивании.
+///
+/// Возвращает изменение смещения: положительное — вправо (содержимое едет
+/// влево), отрицательное — влево. Скорость растёт по мере приближения к краю.
+fn auto_scroll_delta(viewport: Rect, pointer: Pos2, dt: f32) -> Vec2 {
+    if viewport.width() <= 0.0 || !viewport.y_range().contains(pointer.y) {
+        return Vec2::ZERO;
+    }
+
+    let edge = AUTO_SCROLL_EDGE.min(viewport.width() / 2.0);
+    if edge <= 0.0 {
+        return Vec2::ZERO;
+    }
+
+    let from_left = pointer.x - viewport.left();
+    let from_right = viewport.right() - pointer.x;
+    let (distance, direction) = if from_left < edge {
+        (from_left, -1.0)
+    } else if from_right < edge {
+        (from_right, 1.0)
+    } else {
+        return Vec2::ZERO;
+    };
+
+    let closeness = (1.0 - distance / edge).clamp(0.0, 1.0);
+    let speed = AUTO_SCROLL_MIN_SPEED + (AUTO_SCROLL_MAX_SPEED - AUTO_SCROLL_MIN_SPEED) * closeness;
+    let dt = dt.clamp(0.0, 0.1);
+    Vec2::new(speed * dt * direction, 0.0)
 }
 
 /// Зона приёма карточек для одного статуса.///
@@ -367,10 +431,10 @@ fn column_view(
                                     .and_then(|url| {
                                         images.get(&crate::attachments::avatar_key(url))
                                     });
-                                let (clicked_card, menu) =
+                                let (opened, menu) =
                                     card(ui, issue, cover, avatar, is_selected, me);
-                                if clicked_card {
-                                    clicked = Some(issue.key.clone());
+                                if let Some(key) = opened {
+                                    clicked = Some(key);
                                 }
                                 if let Some(menu) = menu {
                                     card_menu = Some((issue.key.clone(), menu));
@@ -504,6 +568,10 @@ fn paint_vertical_text(ui: &egui::Ui, rect: Rect, text: &str) {
         .add(egui::epaint::TextShape::new(position, galley, TEXT).with_angle(angle));
 }
 
+/// Карточка на доске.
+///
+/// Возвращает задачу, которую открыли кликом (саму карточку или её родителя),
+/// и выбранное действие меню, если было правое нажатие.
 fn card(
     ui: &mut egui::Ui,
     issue: &Issue,
@@ -511,9 +579,10 @@ fn card(
     avatar_texture: Option<&egui::TextureHandle>,
     selected: bool,
     me: Option<&User>,
-) -> (bool, Option<CardMenuAction>) {
+) -> (Option<IssueKey>, Option<CardMenuAction>) {
     let mut header = Rect::NOTHING;
     let mut full_rect = Rect::NOTHING;
+    let mut parent_strip = Rect::NOTHING;
 
     ui.scope(|ui| {
         // Полоса родителя и карточка — одно целое, без зазора между ними.
@@ -542,6 +611,7 @@ fn card(
                     )
                     .on_hover_text(format!("Родительская задача: {parent_key}"));
                 });
+            parent_strip = strip.response.rect;
             full_rect = strip.response.rect;
         }
 
@@ -621,11 +691,40 @@ fn card(
         key: issue.key.clone(),
     });
 
-    if grip.dragged() {
+    // Полоса родителя тоже ручка перетаскивания: клик открывает родителя,
+    // а потянутая карточка едет так же, как за собственный заголовок.
+    let parent_handle = issue.parent.as_ref().map(|parent| {
+        let response = ui.interact(
+            parent_strip,
+            ui.make_persistent_id(("card_parent", issue.key.as_str())),
+            Sense::click_and_drag(),
+        );
+        response.dnd_set_drag_payload(CardDrag {
+            key: issue.key.clone(),
+        });
+        let target = response
+            .clicked()
+            .then(|| IssueKey::parse(parent.key.as_str()).ok())
+            .flatten();
+        (response, target)
+    });
+    let parent_open = parent_handle
+        .as_ref()
+        .and_then(|(_, target)| target.clone());
+
+    if grip.dragged()
+        || parent_handle
+            .as_ref()
+            .is_some_and(|(response, _)| response.dragged())
+    {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     } else if grip.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
-    } else if body.hovered() {
+    } else if parent_handle
+        .as_ref()
+        .is_some_and(|(response, _)| response.hovered())
+        || body.hovered()
+    {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -672,7 +771,8 @@ fn card(
     });
 
     ui.add_space(CARD_GAP);
-    (body.clicked(), menu)
+    let open = parent_open.or_else(|| body.clicked().then(|| issue.key.clone()));
+    (open, menu)
 }
 
 /// Видимая часть картинки в кадре обложки.
@@ -880,6 +980,38 @@ mod tests {
             status_start: None,
             cover: None,
         }
+    }
+
+    /// Автопрокрутка идёт только у краёв и быстрее у самого края.
+    #[test]
+    fn auto_scroll_delta_only_near_edges() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let dt = 1.0 / 60.0;
+
+        assert_eq!(
+            auto_scroll_delta(viewport, Pos2::new(500.0, 300.0), dt),
+            Vec2::ZERO,
+            "в середине доска стоит"
+        );
+        assert_eq!(
+            auto_scroll_delta(viewport, Pos2::new(500.0, 900.0), dt),
+            Vec2::ZERO,
+            "карточка вне доски по высоте не прокручивает"
+        );
+
+        let left = auto_scroll_delta(viewport, Pos2::new(10.0, 300.0), dt);
+        let right = auto_scroll_delta(viewport, Pos2::new(990.0, 300.0), dt);
+        assert!(left.x < 0.0, "у левого края содержимое едет влево");
+        assert!(right.x > 0.0, "у правого края содержимое едет вправо");
+        assert_eq!(left.y, 0.0);
+        assert_eq!(right.y, 0.0);
+
+        let at_border = auto_scroll_delta(viewport, Pos2::new(47.0, 300.0), dt);
+        let at_edge = auto_scroll_delta(viewport, Pos2::new(0.0, 300.0), dt);
+        assert!(
+            at_edge.x < at_border.x,
+            "чем ближе к краю, тем быстрее прокрутка"
+        );
     }
 
     #[test]

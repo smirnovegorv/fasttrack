@@ -10,7 +10,7 @@ use eframe::egui::{
     Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense,
     Stroke, TextEdit,
 };
-use ft_core::{Attachment, IssueKey, User};
+use ft_core::{Attachment, EntityRef, IssueKey, User};
 
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
@@ -28,6 +28,8 @@ pub enum PanelAction {
     CancelEditDescription,
     SaveDescription,
     SubmitComment,
+    /// Перевести задачу в выбранный статус: то же, что перетаскивание.
+    SetStatus(String),
     SetAssignee(Option<String>),
     SetPriority(String),
     SetIssueType(String),
@@ -77,6 +79,7 @@ pub fn show(
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
     dictionaries: &Dictionaries,
+    statuses: &[EntityRef],
     active: &std::collections::HashSet<String>,
     me: Option<&ft_core::User>,
 ) -> Option<PanelAction> {
@@ -184,7 +187,7 @@ pub fn show(
 
                     if open.parameters_open {
                         ui.add_space(10.0);
-                        if let Some(next) = fields_block(ui, open, dictionaries, active) {
+                        if let Some(next) = fields_block(ui, open, dictionaries, statuses, active) {
                             action = Some(next);
                         }
                     }
@@ -208,11 +211,12 @@ pub fn show(
     action
 }
 
-/// Поля задачи, которые можно менять: исполнитель, приоритет, тип, срок.
+/// Поля задачи, которые можно менять: статус, исполнитель, приоритет, тип, срок.
 fn fields_block(
     ui: &mut egui::Ui,
     open: &mut OpenIssue,
     dictionaries: &Dictionaries,
+    statuses: &[EntityRef],
     active: &std::collections::HashSet<String>,
 ) -> Option<PanelAction> {
     let Some(issue) = &open.issue else {
@@ -224,6 +228,8 @@ fn fields_block(
         return None;
     }
 
+    let status_key = issue.status.key.clone();
+    let status_display = issue.status.display.clone();
     let assignee_login = issue
         .assignee
         .as_ref()
@@ -251,6 +257,21 @@ fn fields_block(
         .num_columns(2)
         .spacing(egui::Vec2::new(12.0, 6.0))
         .show(ui, |ui| {
+            ui.label(RichText::new("Статус").font(regular(12.0)).color(MUTED));
+            egui::ComboBox::from_id_salt("status_combo")
+                .selected_text(RichText::new(&status_display).font(regular(12.5)))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    let current = EntityRef::new("", &status_key, &status_display);
+                    for status in status_choices(statuses, &current) {
+                        let selected = status.key == status_key;
+                        if ui.selectable_label(selected, &status.display).clicked() && !selected {
+                            action = Some(PanelAction::SetStatus(status.key.clone()));
+                        }
+                    }
+                });
+            ui.end_row();
+
             ui.label(
                 RichText::new("Исполнитель")
                     .font(regular(12.0))
@@ -322,6 +343,24 @@ fn fields_block(
     let _ = open;
 
     action
+}
+
+/// Варианты статуса для выпадающего списка.
+///
+/// Порядок задаёт доска, повторов быть не должно — статус может стоять в
+/// нескольких колонках. Текущий статус добавляем, даже если его нет на доске:
+/// иначе в списке не было бы выбранного пункта.
+fn status_choices<'a>(statuses: &'a [EntityRef], current: &'a EntityRef) -> Vec<&'a EntityRef> {
+    let mut choices: Vec<&EntityRef> = Vec::new();
+    for status in statuses {
+        if !choices.iter().any(|known| known.key == status.key) {
+            choices.push(status);
+        }
+    }
+    if !choices.iter().any(|known| known.key == current.key) {
+        choices.insert(0, current);
+    }
+    choices
 }
 
 /// Заголовок: текст без рамки, по клику — поле ввода с кнопками.
@@ -1268,6 +1307,34 @@ mod tests {
         assert_eq!(link_type_title("depends on"), "зависит от");
     }
 
+    /// В списке статусов нет повторов, а текущий виден, даже если его нет
+    /// среди статусов доски.
+    #[test]
+    fn status_choices_keep_board_order_and_add_current() {
+        let board = vec![
+            EntityRef::new("1", "open", "Открыт"),
+            EntityRef::new("2", "inProgress", "В работе"),
+            EntityRef::new("3", "open", "Открыт"),
+        ];
+        let current = EntityRef::new("1", "open", "Открыт");
+        let keys: Vec<&str> = status_choices(&board, &current)
+            .iter()
+            .map(|status| status.key.as_str())
+            .collect();
+        assert_eq!(keys, ["open", "inProgress"]);
+
+        let closed = EntityRef::new("4", "closed", "Закрыт");
+        let keys: Vec<&str> = status_choices(&board, &closed)
+            .iter()
+            .map(|status| status.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            ["closed", "open", "inProgress"],
+            "текущий статус добавляется первым, если его нет на доске"
+        );
+    }
+
     /// Панель с ошибкой сохранения: раскладка не должна падать.
     ///
     /// Глазами такой кадр проверяют по снимку окна, а этот тест ловит
@@ -1306,6 +1373,7 @@ mod tests {
                     open,
                     &HashMap::new(),
                     &Dictionaries::default(),
+                    &[],
                     &std::collections::HashSet::new(),
                     None,
                 );
