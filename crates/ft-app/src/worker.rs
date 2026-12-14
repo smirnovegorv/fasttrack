@@ -295,12 +295,15 @@ pub enum Command {
     AddComment {
         key: IssueKey,
         text: String,
+        /// Идентификаторы призванных пользователей: им уйдёт уведомление.
+        summonees: Vec<String>,
     },
     /// Изменить текст комментария.
     EditComment {
         key: IssueKey,
         comment_id: String,
         text: String,
+        summonees: Vec<String>,
     },
     /// Связать задачу с другой.
     AddLink {
@@ -1512,9 +1515,13 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             );
         }
 
-        Command::AddComment { key, text } => {
+        Command::AddComment {
+            key,
+            text,
+            summonees,
+        } => {
             let writer = TrackerWriter::new(client, WriteAccess::allow());
-            match writer.add_comment(&key, &text) {
+            match writer.add_comment_with(&key, &text, &summonees) {
                 Ok(comment) => emit(
                     runtime,
                     snapshot.epoch,
@@ -1528,9 +1535,10 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             key,
             comment_id,
             text,
+            summonees,
         } => {
             let writer = TrackerWriter::new(client, WriteAccess::allow());
-            match writer.update_comment(&key, &comment_id, &text) {
+            match writer.update_comment_with(&key, &comment_id, &text, &summonees) {
                 Ok(comment) => emit(
                     runtime,
                     snapshot.epoch,

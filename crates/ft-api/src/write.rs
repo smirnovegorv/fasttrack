@@ -127,11 +127,25 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
 
     /// Добавить комментарий и вернуть его в том виде, в каком его отдал Трекер.
     pub fn add_comment(&self, key: &IssueKey, text: &str) -> Result<Comment, ApiError> {
+        self.add_comment_with(key, text, &[])
+    }
+
+    /// Добавить комментарий, призвав в него пользователей.
+    ///
+    /// `summonees` — идентификаторы (`trackerUid` или `cloudUid`): по ним
+    /// Трекер рассылает уведомления. Сами упоминания в тексте пишутся как
+    /// `@login`, поэтому вместе с ними отправляется `markupType: "md"`.
+    pub fn add_comment_with(
+        &self,
+        key: &IssueKey,
+        text: &str,
+        summonees: &[String],
+    ) -> Result<Comment, ApiError> {
         let body = self.client.send(
             Method::Post,
             &format!("/issues/{key}/comments"),
             &[],
-            Some(json!({ "text": text })),
+            Some(comment_body(text, summonees)),
             RequestClass::General,
         )?;
         let dto: dto::CommentDto = self.client.decode(&body)?;
@@ -183,11 +197,22 @@ impl<'a, T: HttpTransport> TrackerWriter<'a, T> {
         comment_id: &str,
         text: &str,
     ) -> Result<Comment, ApiError> {
+        self.update_comment_with(key, comment_id, text, &[])
+    }
+
+    /// Изменить текст комментария, призвав в него пользователей.
+    pub fn update_comment_with(
+        &self,
+        key: &IssueKey,
+        comment_id: &str,
+        text: &str,
+        summonees: &[String],
+    ) -> Result<Comment, ApiError> {
         let body = self.client.send(
             Method::Patch,
             &format!("/issues/{key}/comments/{comment_id}"),
             &[],
-            Some(json!({ "text": text })),
+            Some(comment_body(text, summonees)),
             RequestClass::General,
         )?;
         let dto: dto::CommentDto = self.client.decode(&body)?;
@@ -279,6 +304,19 @@ impl AttachmentUpload {
             bytes,
         }
     }
+}
+
+/// Тело запроса на комментарий.
+///
+/// `markupType: "md"` нужен, чтобы `@login` и YFM-разметка разбирались так же,
+/// как в веб-клиенте. Пустой список призванных не отправляем: Трекеру он
+/// ничего не добавляет, а тело становится длиннее.
+fn comment_body(text: &str, summonees: &[String]) -> Value {
+    let mut body = json!({ "text": text, "markupType": "md" });
+    if !summonees.is_empty() {
+        body["summonees"] = json!(summonees);
+    }
+    body
 }
 
 fn multipart_boundary() -> String {

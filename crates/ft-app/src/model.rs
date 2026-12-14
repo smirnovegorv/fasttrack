@@ -114,6 +114,15 @@ pub struct PendingPaste {
     pub at: usize,
 }
 
+/// Кому адресован ответ на комментарий.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTarget {
+    /// Комментарий, который цитируют.
+    pub comment_id: String,
+    /// Автор исходного комментария: ему уйдёт уведомление.
+    pub author_id: String,
+}
+
 /// Открытая задача в панели.
 ///
 /// Поля приходят по мере загрузки: сначала карточка с доски (она уже есть),
@@ -156,6 +165,10 @@ pub struct OpenIssue {
     pub parameters_open: bool,
     /// Вставки из буфера, которые ещё загружаются.
     pub uploads: Vec<PendingPaste>,
+    /// Ответ на комментарий: автору уйдёт уведомление.
+    pub reply_to: Option<ReplyTarget>,
+    /// Перевести фокус в поле нового комментария: после кнопки «ответить».
+    pub focus_comment: bool,
 }
 
 impl std::fmt::Debug for OpenIssue {
@@ -194,6 +207,8 @@ impl OpenIssue {
             deadline_draft: String::new(),
             parameters_open: false,
             uploads: Vec::new(),
+            reply_to: None,
+            focus_comment: false,
         }
     }
 
@@ -1221,6 +1236,8 @@ impl BoardModel {
                         .insert(comment.id.clone(), Arc::new(ft_wiki::parse(&comment.text)));
                     open.comments.get_or_insert_with(Vec::new).push(comment);
                     open.comment_draft.clear();
+                    open.reply_to = None;
+                    open.focus_comment = false;
                 }
                 if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
                     card.comments_count += 1;
@@ -1943,7 +1960,48 @@ impl BoardModel {
         }
 
         let key = open.key.clone();
-        vec![Effect::Worker(Command::AddComment { key, text })]
+        let summonees = comment_summonees(&text, open.reply_to.as_ref(), &self.dictionaries.users);
+        vec![Effect::Worker(Command::AddComment {
+            key,
+            text,
+            summonees,
+        })]
+    }
+
+    /// Цитирует комментарий в поле нового ответа.
+    ///
+    /// Автор исходного комментария запоминается: при отправке его идентификатор
+    /// уйдёт в `summonees`, и Трекер пришлёт ему уведомление.
+    pub fn reply_to_comment(&mut self, comment_id: &str) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(comment) = open
+            .comments
+            .as_ref()
+            .and_then(|comments| comments.iter().find(|comment| comment.id == comment_id))
+            .cloned()
+        else {
+            return;
+        };
+
+        let quote = reply_quote(&comment);
+        let draft = open.comment_draft.trim_end();
+        open.comment_draft = if draft.is_empty() {
+            format!("{quote}\n")
+        } else {
+            format!("{quote}\n{draft}")
+        };
+        open.reply_to = Some(ReplyTarget {
+            comment_id: comment.id.clone(),
+            author_id: comment
+                .author
+                .as_ref()
+                .map(|author| author.id.clone())
+                .unwrap_or_default(),
+        });
+        open.focus_comment = true;
+        open.editing_comment = None;
     }
 
     /// Начинает правку комментария.
@@ -2007,10 +2065,12 @@ impl BoardModel {
         }
 
         let key = open.key.clone();
+        let summonees = comment_summonees(&text, None, &self.dictionaries.users);
         vec![Effect::Worker(Command::EditComment {
             key,
             comment_id,
             text,
+            summonees,
         })]
     }
 
@@ -2886,6 +2946,54 @@ impl BoardModel {
         }
         effects
     }
+}
+
+/// Идентификаторы пользователей, которым уйдёт уведомление о комментарии.
+///
+/// Это автор комментария, на который отвечают, и все, кого призвали через
+/// `@login`. Идентификатор нужен Трекеру в `summonees`: одной разметки
+/// в тексте для уведомления недостаточно.
+fn comment_summonees(text: &str, reply: Option<&ReplyTarget>, users: &[User]) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(reply) = reply {
+        if !reply.author_id.is_empty() {
+            ids.push(reply.author_id.clone());
+        }
+    }
+
+    let mentioned: Vec<String> = ft_core::mention::logins(text)
+        .into_iter()
+        .map(|login| login.to_lowercase())
+        .collect();
+
+    for user in users {
+        let Some(login) = user.login.as_deref() else {
+            continue;
+        };
+        if mentioned.contains(&login.to_lowercase()) && !ids.contains(&user.id) {
+            ids.push(user.id.clone());
+        }
+    }
+
+    ids
+}
+
+/// Цитата комментария для ответа: подпись автора и текст под `>`.
+fn reply_quote(comment: &Comment) -> String {
+    let mut quote = String::new();
+    if let Some(author) = comment
+        .author
+        .as_ref()
+        .filter(|author| !author.display.trim().is_empty())
+    {
+        quote.push_str(&format!("> **{}**:\n", author.display.trim()));
+    }
+    for line in comment.text.lines() {
+        quote.push_str("> ");
+        quote.push_str(line);
+        quote.push('\n');
+    }
+    quote
 }
 
 /// Черновик, в который нужно вставить ссылку.
@@ -5036,7 +5144,12 @@ mod panel_tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::Worker(Command::EditComment { key, comment_id, text })]
+            [Effect::Worker(Command::EditComment {
+                key,
+                comment_id,
+                text,
+                ..
+            })]
                 if key.as_str() == "A-1" && comment_id == "7" && text == "Новый текст"
         ));
     }
@@ -6670,5 +6783,178 @@ mod paste_tests {
         let mut text = "До".to_owned();
         insert_block(&mut text, 100, "X");
         assert_eq!(text, "До\n\nX");
+    }
+}
+
+/// Ответы на комментарии и призыв пользователей.
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn key(text: &str) -> IssueKey {
+        IssueKey::parse(text).expect("ключ корректен")
+    }
+
+    fn issue(text: &str) -> Issue {
+        Issue {
+            key: key(text),
+            summary: format!("Задача {text}"),
+            description: "Описание".to_owned(),
+            status: EntityRef::new("1", "open", "Открыт"),
+            issue_type: None,
+            priority: None,
+            queue: None,
+            assignee: None,
+            created_at: None,
+            updated_at: None,
+            board_ids: vec![5],
+            comments_count: 0,
+            favorite: false,
+            deadline: None,
+            status_category: None,
+            status_start: None,
+            parent: None,
+            cover: None,
+        }
+    }
+
+    fn user(id: &str, login: &str, display: &str) -> User {
+        let mut user = User::new(id, display);
+        user.login = Some(login.to_owned());
+        user
+    }
+
+    fn comment(id: &str, text: &str, author: Option<User>) -> Comment {
+        Comment {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            author,
+            created_at: None,
+        }
+    }
+
+    fn opened() -> BoardModel {
+        let mut config = Config::default();
+        config.select("7730273");
+        config.board = Some(5);
+        let mut model = BoardModel::new(config);
+        model.open_issue(key("A-1"));
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue("A-1")),
+            cached: false,
+        });
+        model
+    }
+
+    fn with_comments(model: &mut BoardModel, comments: Vec<Comment>) {
+        model.on_event(Event::IssueExtras {
+            key: key("A-1"),
+            comments,
+            attachments: Vec::new(),
+            cached: false,
+        });
+    }
+
+    #[test]
+    fn reply_quotes_the_comment_and_remembers_the_author() {
+        let mut model = opened();
+        with_comments(
+            &mut model,
+            vec![comment(
+                "c1",
+                "Первая строка\nВторая строка",
+                Some(user("2", "petrov", "Иван Петров")),
+            )],
+        );
+
+        model.reply_to_comment("c1");
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(
+            open.comment_draft,
+            "> **Иван Петров**:\n> Первая строка\n> Вторая строка\n\n"
+        );
+        assert_eq!(
+            open.reply_to.as_ref().map(|reply| reply.author_id.as_str()),
+            Some("2")
+        );
+        assert!(open.focus_comment, "фокус должен уйти в поле ответа");
+    }
+
+    #[test]
+    fn submit_summons_reply_author_and_mentioned_user() {
+        let mut model = opened();
+        with_comments(
+            &mut model,
+            vec![comment(
+                "c1",
+                "Исходный",
+                Some(user("2", "petrov", "Иван Петров")),
+            )],
+        );
+        model.dictionaries.users = vec![user("5", "ivan", "Иван Иванов")];
+
+        model.reply_to_comment("c1");
+        let open = model.open.as_mut().expect("задача открыта");
+        open.comment_draft.push_str("@ivan смотри");
+
+        let effects = model.submit_comment();
+
+        match effects.as_slice() {
+            [Effect::Worker(Command::AddComment {
+                summonees, text, ..
+            })] => {
+                assert!(text.contains("@ivan"), "{text}");
+                assert_eq!(summonees, &["2".to_owned(), "5".to_owned()]);
+            }
+            other => panic!("не та команда: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editing_a_comment_summons_mentioned_users() {
+        let mut model = opened();
+        with_comments(
+            &mut model,
+            vec![comment(
+                "c1",
+                "Исходный",
+                Some(user("2", "petrov", "Иван Петров")),
+            )],
+        );
+        model.dictionaries.users = vec![user("5", "ivan", "Иван Иванов")];
+        model.start_comment_edit("c1", "Текст");
+        model
+            .open
+            .as_mut()
+            .expect("задача открыта")
+            .comment_edit_draft = "@ivan проверь".to_owned();
+
+        let effects = model.save_comment_edit();
+
+        match effects.as_slice() {
+            [Effect::Worker(Command::EditComment { summonees, .. })] => {
+                assert_eq!(summonees, &["5".to_owned()]);
+            }
+            other => panic!("не та команда: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_mention_is_not_summoned() {
+        let mut model = opened();
+        model.dictionaries.users = vec![user("5", "ivan", "Иван Иванов")];
+        let open = model.open.as_mut().expect("задача открыта");
+        open.comment_draft = "@nobody проверь".to_owned();
+
+        let effects = model.submit_comment();
+
+        match effects.as_slice() {
+            [Effect::Worker(Command::AddComment { summonees, .. })] => {
+                assert!(summonees.is_empty());
+            }
+            other => panic!("не та команда: {other:?}"),
+        }
     }
 }

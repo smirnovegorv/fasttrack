@@ -671,8 +671,36 @@ fn append(
     for inline in inlines {
         match inline {
             Inline::Text(text) => {
-                job.append(text, 0.0, format.clone());
-                *chars += text.chars().count();
+                // Упоминания @login подсвечиваем как ссылки: так они видны
+                // и в описании, и в комментарии.
+                let mut start = 0;
+                let mut count = 0;
+                for range in ft_core::mention::ranges(text) {
+                    if start < range.start {
+                        let part = &text[start..range.start];
+                        job.append(part, 0.0, format.clone());
+                        count += part.chars().count();
+                    }
+                    let part = &text[range.clone()];
+                    job.append(
+                        part,
+                        0.0,
+                        Style {
+                            color: ACCENT,
+                            underline: true,
+                            ..style
+                        }
+                        .format(),
+                    );
+                    count += part.chars().count();
+                    start = range.end;
+                }
+                if start < text.len() {
+                    let part = &text[start..];
+                    job.append(part, 0.0, format.clone());
+                    count += part.chars().count();
+                }
+                *chars += count;
             }
             Inline::Bold(inner) => append(
                 job,

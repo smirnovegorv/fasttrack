@@ -111,7 +111,40 @@ fn comment_is_posted_and_parsed_back() {
 
     let body: serde_json::Value =
         serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
-    assert_eq!(body, serde_json::json!({ "text": "Готово" }));
+    assert_eq!(
+        body,
+        serde_json::json!({ "text": "Готово", "markupType": "md" })
+    );
+}
+
+#[test]
+fn comment_with_summonees_sends_ids_and_markdown() {
+    let transport = FakeTransport {
+        response: r#"{"id":9533,"text":"@ivan смотри",
+                      "createdBy":{"id":"1","display":"Иван Петров"},
+                      "createdAt":"2026-11-04T10:00:00.000+0000"}"#
+            .to_owned(),
+        sent: Arc::default(),
+    };
+    let probe = transport.clone();
+    let client = client(transport);
+    let writer = TrackerWriter::new(&client, WriteAccess::allow());
+
+    writer
+        .add_comment_with(&key(), "@ivan смотри", &["ivan".to_owned()])
+        .expect("комментарий добавлен");
+
+    let request = probe.requests().pop().expect("запрос был");
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_ref().expect("тело есть")).expect("тело — JSON");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "text": "@ivan смотри",
+            "markupType": "md",
+            "summonees": ["ivan"]
+        })
+    );
 }
 
 #[test]

@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, text_edit::TextEditState, Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextEdit,
+    self,
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditState,
+    Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense,
+    Stroke, TextEdit,
 };
-use ft_core::{Attachment, IssueKey};
+use ft_core::{Attachment, IssueKey, User};
 
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
@@ -36,6 +39,8 @@ pub enum PanelAction {
     RemoveLink(String),
     /// Начать правку комментария: идентификатор и текущий текст.
     StartEditComment(String, String),
+    /// Ответить на комментарий: вставить цитату в поле нового комментария.
+    ReplyToComment(String),
     /// Сохранить изменённый комментарий.
     SaveCommentEdit,
     /// Отменить правку комментария.
@@ -152,7 +157,9 @@ pub fn show(
                     // У карточки с доски описания нет: показываем заглушку,
                     // пока не придёт полная задача.
                     if open.full {
-                        if let Some(next) = description_section(ui, open, images) {
+                        if let Some(next) =
+                            description_section(ui, open, images, &dictionaries.users)
+                        {
                             action = Some(next);
                         }
                     } else {
@@ -191,7 +198,7 @@ pub fn show(
                         action = Some(next);
                     }
                     ui.add_space(16.0);
-                    if let Some(next) = comments(ui, open, images, me) {
+                    if let Some(next) = comments(ui, open, images, me, &dictionaries.users) {
                         action = Some(next);
                     }
                 });
@@ -426,6 +433,7 @@ fn description_section(
     ui: &mut egui::Ui,
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
+    users: &[User],
 ) -> Option<PanelAction> {
     let (description_empty, key, document) = {
         let Some(issue) = &open.issue else {
@@ -470,6 +478,7 @@ fn description_section(
             &mut open.description_draft,
             10,
             "Markdown. Ctrl+V — вложить файл или картинку",
+            users,
         ) {
             action = Some(paste);
         }
@@ -609,6 +618,7 @@ fn comments(
     open: &mut OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
     me: Option<&ft_core::User>,
+    users: &[User],
 ) -> Option<PanelAction> {
     let Some(count) = open.comments.as_ref().map(Vec::len) else {
         loading(ui, "Комментарии");
@@ -682,21 +692,33 @@ fn comments(
                             );
                         }
 
-                        if mine && !editing {
+                        if !editing {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("изменить").font(regular(11.0)),
+                                if mine
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("изменить").font(regular(11.0)),
+                                            )
+                                            .frame(false),
                                         )
-                                        .frame(false),
-                                    )
-                                    .clicked()
+                                        .clicked()
                                 {
                                     action = Some(PanelAction::StartEditComment(
                                         comment.id.clone(),
                                         comment.text.clone(),
                                     ));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("ответить").font(regular(11.0)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(PanelAction::ReplyToComment(comment.id.clone()));
                                 }
                             });
                         }
@@ -714,6 +736,7 @@ fn comments(
                             &mut open.comment_edit_draft,
                             3,
                             "Markdown. Ctrl+V — файл или картинка",
+                            users,
                         ) {
                             action = Some(paste);
                         }
@@ -783,8 +806,20 @@ fn comments(
         &mut open.comment_draft,
         3,
         "Написать комментарий… Ctrl+V — файл или картинка",
+        users,
     ) {
         action = Some(paste);
+    }
+    if open.focus_comment {
+        open.focus_comment = false;
+        ui.memory_mut(|memory| memory.request_focus(editor_id));
+        if let Some(mut state) = TextEditState::load(ui.ctx(), editor_id) {
+            let end = open.comment_draft.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+            state.store(ui.ctx(), editor_id);
+        }
     }
     ui.add_space(6.0);
 
@@ -822,17 +857,115 @@ fn markdown_field(
     text: &mut String,
     rows: usize,
     hint: &str,
+    users: &[User],
 ) -> Option<PanelAction> {
+    // Список пользователей рисуем до поля, обычным виджетом: всплывающее
+    // окно поверх панели не получало нажатий, и выбрать человека было нельзя.
+    if let Some(pick) = mention_menu(ui, id, text, users) {
+        apply_mention(ui, id, text, pick);
+    }
+
     let paste = paste_action(ui, id, target, text);
-    ui.add(
-        TextEdit::multiline(text)
-            .id(id)
-            .desired_rows(rows)
-            .desired_width(ui.available_width())
-            .font(regular(13.0))
-            .hint_text(hint),
-    );
+    TextEdit::multiline(text)
+        .id(id)
+        .desired_rows(rows)
+        .desired_width(ui.available_width())
+        .font(regular(13.0))
+        .hint_text(hint)
+        .show(ui);
     paste
+}
+
+/// Выбранный в списке пользователь и границы набранного `@…`.
+struct MentionPick {
+    login: String,
+    start: usize,
+    end: usize,
+}
+
+/// Список пользователей после `@`: подсказка для призыва.
+///
+/// Рисуется обычным виджетом над полем: так нажатие гарантированно доходит
+/// до строки списка. Выбранный логин подставляет [`apply_mention`].
+fn mention_menu(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &str,
+    users: &[User],
+) -> Option<MentionPick> {
+    if !ui.memory(|memory| memory.has_focus(id)) {
+        return None;
+    }
+    let state = TextEditState::load(ui.ctx(), id)?;
+    let range = state.cursor.char_range()?;
+    if range.primary.index != range.secondary.index {
+        return None;
+    }
+    let at: usize = range.primary.index.into();
+
+    let before: String = text.chars().take(at).collect();
+    let at_sign = before.rfind('@')?;
+    let query = &before[at_sign + 1..];
+    if query.chars().count() > 24 || query.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(previous) = before[..at_sign].chars().next_back() {
+        if previous.is_alphanumeric() || matches!(previous, '@' | '.') {
+            return None;
+        }
+    }
+
+    let query = query.to_lowercase();
+    let matches: Vec<&User> = users
+        .iter()
+        .filter(|user| {
+            user.login.as_deref().is_some_and(|login| {
+                login.to_lowercase().contains(&query)
+                    || user.display.to_lowercase().contains(&query)
+            })
+        })
+        .take(8)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+
+    let start = before[..at_sign].chars().count();
+    let mut pick = None;
+    egui::Frame::popup(ui.style()).show(ui, |ui| {
+        ui.set_min_width(240.0);
+        for user in &matches {
+            let login = user.login.as_deref().unwrap_or_default();
+            let label = format!("{}  @{login}", user.display);
+            if ui.selectable_label(false, label).clicked() {
+                pick = Some(MentionPick {
+                    login: login.to_owned(),
+                    start,
+                    end: at,
+                });
+            }
+        }
+    });
+    pick
+}
+
+/// Заменяет набранное `@…` логином и ставит каретку после пробела.
+fn apply_mention(ui: &mut egui::Ui, id: egui::Id, text: &mut String, pick: MentionPick) {
+    let mut chars: Vec<char> = text.chars().collect();
+    let insertion: Vec<char> = format!("@{} ", pick.login).chars().collect();
+    let end = pick.end.min(chars.len());
+    let start = pick.start.min(end);
+    chars.splice(start..end, insertion.iter().copied());
+    *text = chars.into_iter().collect();
+
+    let cursor = start + insertion.len();
+    if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+        state.store(ui.ctx(), id);
+    }
+    ui.memory_mut(|memory| memory.request_focus(id));
 }
 
 /// Вложения, на которые ссылается комментарий.

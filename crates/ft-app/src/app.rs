@@ -801,6 +801,9 @@ impl FastTrackerApp {
             Some(PanelAction::StartEditComment(comment_id, text)) => {
                 self.model.start_comment_edit(&comment_id, &text);
             }
+            Some(PanelAction::ReplyToComment(comment_id)) => {
+                self.model.reply_to_comment(&comment_id);
+            }
             Some(PanelAction::SaveCommentEdit) => {
                 let effects = self.model.save_comment_edit();
                 self.apply(effects);
