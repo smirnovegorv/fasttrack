@@ -178,6 +178,22 @@ pub struct Link {
     pub label: String,
     pub target_key: IssueKey,
     pub target_summary: String,
+    /// Статус связанной задачи: API отдаёт его в самой связи, но категорию
+    /// для цвета и зачёркивания приходится уточнять по задаче.
+    pub target_status: Option<EntityRef>,
+    /// Категория статуса связанной задачи: `done` — закрыта.
+    pub target_status_category: Option<String>,
+    pub target_assignee: Option<User>,
+}
+
+impl Link {
+    /// Закрыта ли связанная задача.
+    ///
+    /// Как и у задачи на доске, закрытой считается только категория `done`:
+    /// отменённая задача закрытой не выглядит.
+    pub fn is_closed(&self) -> bool {
+        self.target_status_category.as_deref() == Some("done")
+    }
 }
 
 /// Тип связи между задачами из справочника Трекера.
@@ -352,5 +368,26 @@ mod tests {
 
         issue.status_category = None;
         assert!(!issue.is_closed());
+    }
+
+    #[test]
+    fn linked_issue_is_closed_only_by_done_category() {
+        let mut link = Link {
+            id: "7".into(),
+            direction: LinkDirection::Outward,
+            link_type: "relates".into(),
+            label: "Связана с".into(),
+            target_key: IssueKey::parse("BACKEND-2").unwrap(),
+            target_summary: "Вторая".into(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
+        };
+
+        assert!(!link.is_closed());
+        link.target_status_category = Some("done".into());
+        assert!(link.is_closed());
+        link.target_status_category = Some("cancelled".into());
+        assert!(!link.is_closed());
     }
 }

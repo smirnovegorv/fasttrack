@@ -6,7 +6,21 @@
     "version": 3,
     "name": "Генератор озеленения",
     "description": "Задачи генератора",
-    "assignAuto": false
+    "assignAuto": false,
+    "issueTypes": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/issuetypes/1",
+        "id": "1",
+        "key": "task",
+        "display": "Задача"
+      },
+      {
+        "self": "https://api.tracker.yandex.net/v3/issuetypes/2",
+        "id": "2",
+        "key": "bug",
+        "display": "Ошибка"
+      }
+    ]
   },
   {
     "self": "https://api.tracker.yandex.net/v3/queues/BACKEND",
@@ -15,6 +29,14 @@
     "version": 5,
     "name": "Backend",
     "description": "Серверная часть",
-    "assignAuto": true
+    "assignAuto": true,
+    "issueTypes": [
+      {
+        "self": "https://api.tracker.yandex.net/v3/issuetypes/1",
+        "id": "1",
+        "key": "task",
+        "display": "Задача"
+      }
+    ]
   }
 ]

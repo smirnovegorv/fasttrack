@@ -399,6 +399,9 @@ impl Api for FakeApi {
             label: relationship.to_owned(),
             target_key: IssueKey::parse(target).map_err(|_| "плохой ключ".to_owned())?,
             target_summary: "Вторая задача".into(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
         })
     }
 
@@ -935,6 +938,9 @@ fn links_are_mentioned_in_task() {
             label: "Подзадача".into(),
             target_key: IssueKey::parse("ARCHGAN-150").expect("ключ"),
             target_summary: "Добавить колонку".into(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
         }],
         ..FakeApi::default()
     };
@@ -1355,6 +1361,9 @@ fn remove_link_by_id_and_by_target() {
             label: "Подзадача".into(),
             target_key: IssueKey::parse("ARCHGAN-150").expect("ключ"),
             target_summary: "Вторая".into(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
         }],
         ..FakeApi::default()
     };
@@ -1385,6 +1394,9 @@ fn remove_link_reports_ambiguous_target() {
         label: label.into(),
         target_key: IssueKey::parse("ARCHGAN-150").expect("ключ"),
         target_summary: "Вторая".into(),
+        target_status: None,
+        target_status_category: None,
+        target_assignee: None,
     };
     let api = FakeApi {
         links: vec![link("5", "Связана с"), link("6", "Зависит от")],

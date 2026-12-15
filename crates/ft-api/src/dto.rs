@@ -71,6 +71,43 @@ impl EntityDto {
     }
 }
 
+/// Очередь задач.
+///
+/// `issueTypes` приходит только при `expand=types`; без него поле остаётся
+/// пустым, и приложение не пытается ограничивать выбор типа.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDto {
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub issue_types: Vec<EntityDto>,
+}
+
+impl QueueDto {
+    /// Машинное имя очереди: `key`, если есть, иначе идентификатор.
+    pub fn key_or_id(&self) -> String {
+        self.key
+            .clone()
+            .or_else(|| self.id.clone().map(IdValue::into_string))
+            .unwrap_or_default()
+    }
+
+    /// Человекочитаемое имя: `display`, если есть, иначе `name`.
+    pub fn display_name(&self) -> String {
+        self.display
+            .clone()
+            .or_else(|| self.name.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Пользователь.
 ///
 /// Два разных формата: вложенный пользователь (исполнитель, автор) приходит

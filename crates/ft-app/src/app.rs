@@ -880,173 +880,8 @@ impl FastTrackerApp {
 
     /// Окно создания задачи.
     fn new_issue_window(&mut self, ctx: &egui::Context) {
-        if !self.model.form.visible {
-            return;
-        }
-
-        let mut keep_open = true;
-        let mut submit = false;
-        let mut cancel = false;
-
-        egui::Window::new("Новая задача")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .open(&mut keep_open)
-            .show(ctx, |ui| {
-                ui.set_width(520.0);
-
-                let dictionaries = self.model.dictionaries.clone();
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.form.queue)
-                            .desired_width(140.0)
-                            .hint_text("ARCHGAN"),
-                    );
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
-                    let selected = dictionaries
-                        .issue_types
-                        .iter()
-                        .find(|kind| kind.key == self.model.form.issue_type)
-                        .map_or("по умолчанию".to_owned(), |kind| {
-                            kind.display.clone()
-                        });
-                    egui::ComboBox::from_id_salt("new_type")
-                        .selected_text(RichText::new(selected).font(regular(12.0)))
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.model.form.issue_type.is_empty(),
-                                    "по умолчанию",
-                                )
-                                .clicked()
-                            {
-                                self.model.form.issue_type.clear();
-                            }
-                            for kind in &dictionaries.issue_types {
-                                let picked = self.model.form.issue_type == kind.key;
-                                if ui.selectable_label(picked, &kind.display).clicked() {
-                                    self.model.form.issue_type = kind.key.clone();
-                                }
-                            }
-                        });
-                });
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
-                    let selected = dictionaries
-                        .priorities
-                        .iter()
-                        .find(|priority| priority.key == self.model.form.priority)
-                        .map_or("обычный".to_owned(), |priority| {
-                            priority.display.clone()
-                        });
-                    egui::ComboBox::from_id_salt("new_priority")
-                        .selected_text(RichText::new(selected).font(regular(12.0)))
-                        .width(160.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(self.model.form.priority.is_empty(), "обычный")
-                                .clicked()
-                            {
-                                self.model.form.priority.clear();
-                            }
-                            for priority in &dictionaries.priorities {
-                                let picked = self.model.form.priority == priority.key;
-                                if ui.selectable_label(picked, &priority.display).clicked() {
-                                    self.model.form.priority = priority.key.clone();
-                                }
-                            }
-                        });
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Исполнитель")
-                            .font(regular(12.0))
-                            .color(MUTED),
-                    );
-                    let selected = dictionaries
-                        .users
-                        .iter()
-                        .find(|user| {
-                            self.model.form.assignee == user.login.clone().unwrap_or_default()
-                        })
-                        .map_or("не назначен".to_owned(), |user| {
-                            user.display.clone()
-                        });
-                    let active = self.model.active_users();
-                    if let Some(choice) = crate::widgets::assignee_combo(
-                        ui,
-                        "new_assignee",
-                        &selected,
-                        &self.model.form.assignee,
-                        &dictionaries.users,
-                        &active,
-                    ) {
-                        self.model.form.assignee = choice.unwrap_or_default();
-                    }
-                });
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.form.deadline)
-                            .desired_width(140.0)
-                            .hint_text("ГГГГ-ММ-ДД"),
-                    );
-                    ui.label(
-                        RichText::new("можно оставить пустым")
-                            .font(regular(11.0))
-                            .color(MUTED),
-                    );
-                });
-                ui.add_space(6.0);
-
-                ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.model.form.summary)
-                        .desired_width(ui.available_width())
-                        .hint_text("Коротко о задаче"),
-                );
-                ui.add_space(6.0);
-
-                ui.label(RichText::new("Описание").font(regular(12.0)).color(MUTED));
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.model.form.description)
-                        .desired_rows(7)
-                        .desired_width(ui.available_width())
-                        .hint_text("Разметка Markdown, как в веб-клиенте"),
-                );
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let ready = !self.model.form.summary.trim().is_empty();
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Создать"))
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if ui.button("Отмена").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-
-        if !keep_open || cancel {
-            self.model.close_new_issue();
-        }
-        if submit {
-            let effects = self.model.submit_new_issue();
-            self.apply(effects);
-        }
+        let effects = new_issue_dialog(ctx, &mut self.model);
+        self.apply(effects);
     }
 
     fn board_area(&mut self, ui: &mut egui::Ui) {
@@ -1693,6 +1528,18 @@ impl FastTrackerApp {
             self.apply(effects);
         }
 
+        if picked.clear {
+            self.model.clear_notifications();
+            // Счётчик непрочитанных изменился внутри кадра: трей обновится
+            // в следующем `logic`, но просим перерисовку явно, чтобы метка
+            // исчезла сразу, а не после следующего события.
+            self.last_unread = 0;
+            if let Some(tray) = &mut self.tray {
+                tray.show_unread(0);
+            }
+            ctx.request_repaint();
+        }
+
         if picked.closed {
             self.model.read_notifications();
         }
@@ -1759,6 +1606,23 @@ impl FastTrackerApp {
                             }
                         });
                 });
+                match self.model.link_dialog.relationship.as_str() {
+                    "is subtask for" => {
+                        ui.label(
+                            RichText::new("Выбранная задача станет родительской для открытой")
+                                .font(regular(11.0))
+                                .color(MUTED),
+                        );
+                    }
+                    "is parent task for" => {
+                        ui.label(
+                            RichText::new("Выбранная задача станет подзадачей открытой")
+                                .font(regular(11.0))
+                                .color(MUTED),
+                        );
+                    }
+                    _ => {}
+                }
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
@@ -2820,6 +2684,206 @@ impl eframe::App for FastTrackerApp {
     }
 }
 
+/// Окно создания задачи. Возвращает эффекты формы, которые нужно применить.
+///
+/// Окно перетаскивается за заголовок и растягивается: длинное описание
+/// удобнее набирать в большом поле. Поле описания занимает оставшуюся высоту,
+/// поэтому растёт вместе с окном. Кнопки вынесены в нижнюю панель, как в окне
+/// уведомлений: иначе при растягивании окно само увеличивалось бы каждым
+/// кадром вслед за содержимым.
+fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> {
+    if !model.form.visible {
+        return Vec::new();
+    }
+
+    let mut keep_open = true;
+    let mut submit = false;
+    let mut cancel = false;
+    let default_size = egui::vec2(620.0, 600.0);
+
+    egui::Window::new("Новая задача")
+        // Постоянный id: размер и место запоминаются между открытиями.
+        .id(egui::Id::unique("new_issue_window"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size(default_size)
+        .min_size([480.0, 460.0])
+        // Якорь запрещал бы перетаскивание: по центру окно стоит только при
+        // первом показе, дальше его двигают за заголовок.
+        .default_pos(ctx.content_rect().center() - default_size * 0.5)
+        .open(&mut keep_open)
+        .show(ctx, |ui| {
+            egui::Panel::bottom("new_issue_actions")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let ready = !model.form.summary.trim().is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Создать"))
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let dictionaries = model.dictionaries.clone();
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
+                        let queue = ui.add(
+                            egui::TextEdit::singleline(&mut model.form.queue)
+                                .desired_width(140.0)
+                                .hint_text("ARCHGAN"),
+                        );
+                        if queue.changed() {
+                            // Тип от прежней очереди мог стать недоступным.
+                            model.clear_unavailable_form_type();
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
+                        let issue_types =
+                            dictionaries.issue_types_for_queue(&model.form.queue);
+                        let selected = issue_types
+                            .iter()
+                            .find(|kind| kind.key == model.form.issue_type)
+                            .map_or("по умолчанию".to_owned(), |kind| {
+                                kind.display.clone()
+                            });
+                        egui::ComboBox::from_id_salt("new_type")
+                            .selected_text(RichText::new(selected).font(regular(12.0)))
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        model.form.issue_type.is_empty(),
+                                        "по умолчанию",
+                                    )
+                                    .clicked()
+                                {
+                                    model.form.issue_type.clear();
+                                }
+                                for kind in issue_types {
+                                    let picked = model.form.issue_type == kind.key;
+                                    if ui.selectable_label(picked, &kind.display).clicked() {
+                                        model.form.issue_type = kind.key.clone();
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
+                        let selected = dictionaries
+                            .priorities
+                            .iter()
+                            .find(|priority| priority.key == model.form.priority)
+                            .map_or("обычный".to_owned(), |priority| {
+                                priority.display.clone()
+                            });
+                        egui::ComboBox::from_id_salt("new_priority")
+                            .selected_text(RichText::new(selected).font(regular(12.0)))
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        model.form.priority.is_empty(),
+                                        "обычный",
+                                    )
+                                    .clicked()
+                                {
+                                    model.form.priority.clear();
+                                }
+                                for priority in &dictionaries.priorities {
+                                    let picked = model.form.priority == priority.key;
+                                    if ui.selectable_label(picked, &priority.display).clicked() {
+                                        model.form.priority = priority.key.clone();
+                                    }
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Исполнитель")
+                                .font(regular(12.0))
+                                .color(MUTED),
+                        );
+                        let selected = dictionaries
+                            .users
+                            .iter()
+                            .find(|user| {
+                                model.form.assignee == user.login.clone().unwrap_or_default()
+                            })
+                            .map_or("не назначен".to_owned(), |user| user.display.clone());
+                        let active = model.active_users();
+                        if let Some(choice) = crate::widgets::assignee_combo(
+                            ui,
+                            "new_assignee",
+                            &selected,
+                            &model.form.assignee,
+                            &dictionaries.users,
+                            &active,
+                        ) {
+                            model.form.assignee = choice.unwrap_or_default();
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut model.form.deadline)
+                                .desired_width(140.0)
+                                .hint_text("ГГГГ-ММ-ДД"),
+                        );
+                        ui.label(
+                            RichText::new("можно оставить пустым")
+                                .font(regular(11.0))
+                                .color(MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut model.form.summary)
+                            .desired_width(ui.available_width())
+                            .hint_text("Коротко о задаче"),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new("Описание").font(regular(12.0)).color(MUTED));
+                    let width = ui.available_width();
+                    let height = ui.available_height().max(120.0);
+                    ui.add_sized(
+                        [width, height],
+                        egui::TextEdit::multiline(&mut model.form.description)
+                            .desired_rows(8)
+                            .hint_text("Разметка Markdown, как в веб-клиенте"),
+                    );
+                });
+        });
+
+    if !keep_open || cancel {
+        model.close_new_issue();
+        return Vec::new();
+    }
+    if submit {
+        return model.submit_new_issue();
+    }
+    Vec::new()
+}
+
 fn to_color_image(image: &DecodedImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(
         [image.width as usize, image.height as usize],
@@ -2831,9 +2895,11 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        close_action, geometry_of, remembered_geometry, take_shortcuts, CloseAction, Shortcuts,
+        close_action, geometry_of, new_issue_dialog, remembered_geometry, take_shortcuts,
+        CloseAction, Shortcuts,
     };
-    use crate::config::WindowGeometry;
+    use crate::config::{Config, WindowGeometry};
+    use crate::model::BoardModel;
 
     #[test]
     fn closing_hides_to_tray_unless_quitting() {
@@ -3040,6 +3106,107 @@ mod tests {
             remembered_geometry(&minimized, Some(normal_window())),
             None,
             "свёрнутое окно не запоминаем"
+        );
+    }
+
+    /// Кадр окна новой задачи с указанными событиями ввода.
+    fn run_new_issue_pass(
+        ctx: &egui::Context,
+        model: &mut BoardModel,
+        events: Vec<egui::Event>,
+    ) -> Vec<crate::model::Effect> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        let mut effects = Vec::new();
+        let mut output = ctx.run_pass(input, |ctx| {
+            effects = new_issue_dialog(ctx, model);
+        });
+        output.textures_delta.clear();
+        effects
+    }
+
+    fn new_issue_window_rect(ctx: &egui::Context) -> egui::Rect {
+        ctx.memory(|memory| memory.area_rect(egui::Id::unique("new_issue_window")))
+            .expect("окно новой задачи нарисовано")
+    }
+
+    fn new_issue_model() -> BoardModel {
+        let mut model = BoardModel::new(Config::default());
+        model.open_new_issue();
+        model
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// Тянет указатель: нажатие и движение — разными кадрами.
+    fn drag_new_issue(
+        ctx: &egui::Context,
+        model: &mut BoardModel,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
+        run_new_issue_pass(ctx, model, vec![egui::Event::PointerMoved(from)]);
+        run_new_issue_pass(ctx, model, vec![pointer_button(from, true)]);
+        for pos in [from.lerp(to, 0.5), to] {
+            run_new_issue_pass(ctx, model, vec![egui::Event::PointerMoved(pos)]);
+        }
+        run_new_issue_pass(ctx, model, vec![pointer_button(to, false)]);
+        run_new_issue_pass(ctx, model, Vec::new());
+    }
+
+    /// Окно создания новой задачи перетаскивается за заголовок. С `anchor`
+    /// оно стояло бы на месте, и длинную задачу нельзя было бы отодвинуть.
+    #[test]
+    fn new_issue_window_moves_when_dragged_by_title() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut model = new_issue_model();
+
+        run_new_issue_pass(&ctx, &mut model, Vec::new());
+        let before = new_issue_window_rect(&ctx);
+        let grip = egui::pos2(before.center().x, before.top() + 10.0);
+
+        drag_new_issue(&ctx, &mut model, grip, grip + egui::vec2(55.0, 35.0));
+
+        let after = new_issue_window_rect(&ctx);
+        assert!(
+            (after.left() - before.left() - 55.0).abs() < 6.0
+                && (after.top() - before.top() - 35.0).abs() < 6.0,
+            "окно не перетащилось: было {before:?}, стало {after:?}"
+        );
+    }
+
+    /// Окно растягивают за угол, чтобы влезло длинное описание.
+    #[test]
+    fn new_issue_window_resizes_from_the_corner() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut model = new_issue_model();
+
+        run_new_issue_pass(&ctx, &mut model, Vec::new());
+        let before = new_issue_window_rect(&ctx);
+        let grip = before.right_bottom() - egui::vec2(2.0, 2.0);
+
+        drag_new_issue(&ctx, &mut model, grip, grip + egui::vec2(90.0, 70.0));
+
+        let after = new_issue_window_rect(&ctx);
+        assert!(
+            after.width() > before.width() + 20.0 && after.height() > before.height() + 20.0,
+            "окно не растянулось: было {before:?}, стало {after:?}"
         );
     }
 

@@ -31,6 +31,13 @@ use crate::issue_cache::IssueCache;
 /// Сколько результатов поиска запрашиваем: больше всё равно не покажем.
 const SEARCH_PAGE_SIZE: u32 = 50;
 
+/// Поля связанной задачи: строка связи показывает исполнителя и статус,
+/// а закрытую задачу — зачёркнутой.
+const LINK_ISSUE_FIELDS: [&str; 5] = ["key", "summary", "status", "statusType", "assignee"];
+
+/// Сколько связанных задач забираем одним поиском.
+const LINK_ISSUE_BATCH: usize = 50;
+
 /// Сколько изменившихся задач забираем за одну проверку.
 const WATCH_PAGE_SIZE: u32 = 50;
 
@@ -137,6 +144,52 @@ fn merge_key_matches(issues: Vec<Issue>, found: Vec<Issue>) -> Vec<Issue> {
         }
     }
     merged
+}
+
+/// Забирает задачи, на которые указывают связи: их статус, исполнитель и
+/// название показываются в строке связи.
+fn load_link_issues(client: &TrackerClient<UreqTransport>, links: &[Link]) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for chunk in links.chunks(LINK_ISSUE_BATCH) {
+        let query = chunk
+            .iter()
+            .map(|link| format!("Key: \"{}\"", link.target_key))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let search = IssueQuery::new(query)
+            .per_page(chunk.len() as u32)
+            .fields(LINK_ISSUE_FIELDS);
+        match client.search(&search) {
+            Ok(found) => issues.extend(found),
+            Err(error) => ft_log::debug(
+                "links",
+                format!("не удалось получить связанные задачи: {error}"),
+            ),
+        }
+    }
+    issues
+}
+
+/// Подставляет в связи данные связанных задач.
+fn apply_link_details(links: &mut [Link], issues: &[Issue]) {
+    for link in links {
+        let Some(issue) = issues.iter().find(|issue| issue.key == link.target_key) else {
+            continue;
+        };
+        link.target_summary = issue.summary.clone();
+        link.target_status = Some(issue.status.clone());
+        link.target_status_category = issue.status_category.clone();
+        link.target_assignee = issue.assignee.clone();
+    }
+}
+
+/// Догружает данные связанных задач и раскладывает их по связям.
+fn attach_link_details(client: &TrackerClient<UreqTransport>, links: &mut [Link]) {
+    if links.is_empty() {
+        return;
+    }
+    let issues = load_link_issues(client, links);
+    apply_link_details(links, &issues);
 }
 
 /// Поля результата поиска: описание нужно для расстановки по важности.
@@ -526,6 +579,8 @@ pub enum Event {
         users: Vec<ft_core::User>,
         priorities: Vec<ft_core::EntityRef>,
         issue_types: Vec<ft_core::EntityRef>,
+        /// Очереди с допустимыми в них типами задач.
+        queues: Vec<ft_core::Queue>,
     },
     /// Поле сохранено сервером: только по этому событию редактор закрывается.
     Saved {
@@ -1466,7 +1521,10 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             let writer = TrackerWriter::new(client, WriteAccess::allow());
             match writer.remove_link(&key, &link_id) {
                 Ok(()) => match client.links(&key) {
-                    Ok(links) => emit(runtime, snapshot.epoch, Event::Links { key, links }),
+                    Ok(mut links) => {
+                        attach_link_details(client, &mut links);
+                        emit(runtime, snapshot.epoch, Event::Links { key, links })
+                    }
                     Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
                 },
                 Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
@@ -1492,15 +1550,19 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
         }
 
         Command::LoadDictionaries => {
-            // Три независимых справочника — запрашиваем одновременно.
-            let (users, priorities, issue_types) = std::thread::scope(|scope| {
+            // Четыре независимых справочника — запрашиваем одновременно.
+            // Типы задач очередей нужны форме создания: общий `/issuetypes`
+            // содержит и те, которые в конкретной очереди запрещены.
+            let (users, priorities, issue_types, queues) = std::thread::scope(|scope| {
                 let users = scope.spawn(|| client.users());
                 let priorities = scope.spawn(|| client.priorities());
                 let types = scope.spawn(|| client.issue_types());
+                let queues = scope.spawn(|| client.queues_with_types());
                 (
                     users.join().ok().and_then(Result::ok),
                     priorities.join().ok().and_then(Result::ok),
                     types.join().ok().and_then(Result::ok),
+                    queues.join().ok().and_then(Result::ok),
                 )
             });
 
@@ -1511,6 +1573,7 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
                     users: users.unwrap_or_default(),
                     priorities: priorities.unwrap_or_default(),
                     issue_types: issue_types.unwrap_or_default(),
+                    queues: queues.unwrap_or_default(),
                 },
             );
         }
@@ -1555,7 +1618,10 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
         } => {
             let writer = TrackerWriter::new(client, WriteAccess::allow());
             match writer.add_link(&key, &relationship, &target) {
-                Ok(link) => emit(runtime, snapshot.epoch, Event::LinkAdded { key, link }),
+                Ok(mut link) => {
+                    attach_link_details(client, std::slice::from_mut(&mut link));
+                    emit(runtime, snapshot.epoch, Event::LinkAdded { key, link })
+                }
                 Err(error) => emit(runtime, snapshot.epoch, Event::LinkFailed(describe(&error))),
             }
         }
@@ -1573,15 +1639,18 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             }
 
             match writer.add_link(&key, &relationship, &target) {
-                Ok(link) => emit(
-                    runtime,
-                    snapshot.epoch,
-                    Event::LinkReplaced {
-                        key,
-                        old_id: link_id,
-                        link,
-                    },
-                ),
+                Ok(mut link) => {
+                    attach_link_details(client, std::slice::from_mut(&mut link));
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::LinkReplaced {
+                            key,
+                            old_id: link_id,
+                            link,
+                        },
+                    )
+                }
                 Err(error) => emit(runtime, snapshot.epoch, Event::Failed(describe(&error))),
             }
         }
@@ -1608,9 +1677,14 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             // Связь может не получиться уже после создания задачи. Событие
             // несёт обе половины, чтобы интерфейс показал задачу на доске
             // и честно сказал, что связи нет.
-            let link = writer
+            let mut link = writer
                 .add_link(&key, &relationship, created.key.as_str())
                 .map_err(|error| describe(&error));
+            if let Ok(link) = &mut link {
+                // Задача только что создана: её поля уже есть в ответе,
+                // искать её поиском сразу после создания не нужно.
+                apply_link_details(std::slice::from_mut(link), std::slice::from_ref(&created));
+            }
             emit(
                 runtime,
                 snapshot.epoch,
@@ -1952,14 +2026,17 @@ fn load_extras(runtime: &Runtime, epoch: u64, key: &IssueKey) {
     }
 
     match links {
-        Ok(Ok(links)) => emit(
-            runtime,
-            epoch,
-            Event::Links {
-                key: key.clone(),
-                links,
-            },
-        ),
+        Ok(Ok(mut links)) => {
+            attach_link_details(&snapshot.client, &mut links);
+            emit(
+                runtime,
+                epoch,
+                Event::Links {
+                    key: key.clone(),
+                    links,
+                },
+            )
+        }
         Ok(Err(error)) => {
             emit(runtime, epoch, Event::Failed(describe(&error)));
             // Пустой список снимает «загружаю…»: ошибка уже в нижней строке.
@@ -2222,6 +2299,43 @@ mod tests {
     fn errors_carry_a_hint() {
         let message = describe(&ft_api::ApiError::Unauthorized);
         assert!(message.contains("Войдите"));
+    }
+
+    /// Строка связи показывает статус и исполнителя связанной задачи,
+    /// а закрытая задача получает признак для зачёркивания.
+    #[test]
+    fn link_details_fill_status_assignee_and_closed() {
+        let mut link = Link {
+            id: "7".to_owned(),
+            direction: ft_core::LinkDirection::Outward,
+            link_type: "relates".to_owned(),
+            label: "Связана с".to_owned(),
+            target_key: IssueKey::parse("A-2").expect("ключ"),
+            target_summary: "Старое имя".to_owned(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
+        };
+        let mut target = issue("A-2");
+        target.summary = "Готово".to_owned();
+        target.status = ft_core::EntityRef::new("5", "closed", "Закрыт");
+        target.status_category = Some("done".to_owned());
+        target.assignee = Some(ft_core::User::new("42", "Иван Петров"));
+
+        apply_link_details(std::slice::from_mut(&mut link), &[target]);
+
+        assert_eq!(link.target_summary, "Готово");
+        assert_eq!(
+            link.target_status
+                .as_ref()
+                .map(|status| status.display.as_str()),
+            Some("Закрыт")
+        );
+        assert_eq!(
+            link.target_assignee.as_ref().map(|user| user.id.as_str()),
+            Some("42")
+        );
+        assert!(link.is_closed());
     }
 
     #[test]

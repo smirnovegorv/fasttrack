@@ -15,6 +15,8 @@ use crate::theme::*;
 pub struct Picked {
     /// Номер уведомления, по которому щёлкнули.
     pub open: Option<usize>,
+    /// Попросили очистить весь список.
+    pub clear: bool,
     /// Окно закрыли: всё в нём можно считать прочитанным.
     pub closed: bool,
 }
@@ -47,12 +49,25 @@ pub fn window(ctx: &egui::Context, open: &mut bool, items: &[Notification]) -> P
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     ui.separator();
-                    if ui
-                        .button(RichText::new("Закрыть").font(regular(11.5)))
-                        .clicked()
-                    {
-                        picked.closed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !items.is_empty(),
+                                egui::Button::new(
+                                    RichText::new("Очистить уведомления").font(regular(11.5)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            picked.clear = true;
+                        }
+                        if ui
+                            .button(RichText::new("Закрыть").font(regular(11.5)))
+                            .clicked()
+                        {
+                            picked.closed = true;
+                        }
+                    });
                 });
 
             egui::CentralPanel::default()

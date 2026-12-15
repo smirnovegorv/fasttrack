@@ -368,6 +368,8 @@ pub enum Icon {
     Reload,
     /// Меню приложения: три горизонтальные полосы.
     Menu,
+    /// Меню строки: три точки.
+    Dots,
     /// Свернуть колонку: две стрелки внутрь.
     Collapse,
     /// Развернуть колонку: две стрелки наружу.
@@ -384,10 +386,29 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
 /// `Ui::menu_button` принимает только текст, а символа `⋯` может не быть в
 /// шрифтах: он и показывался квадратиком.
 pub fn menu_button(ui: &mut egui::Ui, tooltip: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let response = icon_response(ui, Icon::Menu).on_hover_text(tooltip);
+    menu_with_icon(ui, Icon::Menu, tooltip, 260.0, add_contents);
+}
+
+/// Меню строки связи: та же всплывающая панель, но с тремя точками.
+pub fn dots_menu_button(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    menu_with_icon(ui, Icon::Dots, tooltip, 200.0, add_contents);
+}
+
+fn menu_with_icon(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    min_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let response = icon_response(ui, icon).on_hover_text(tooltip);
 
     let _ = egui::Popup::menu(&response).show(|ui| {
-        ui.set_min_width(260.0);
+        ui.set_min_width(min_width);
         add_contents(ui);
     });
 }
@@ -468,6 +489,15 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: 
                 painter.line_segment(
                     [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
                     egui::Stroke::new(1.6, color),
+                );
+            }
+        }
+        Icon::Dots => {
+            for step in -1..=1 {
+                painter.circle_filled(
+                    egui::pos2(inner.center().x + step as f32 * 4.5, inner.center().y),
+                    1.6,
+                    color,
                 );
             }
         }

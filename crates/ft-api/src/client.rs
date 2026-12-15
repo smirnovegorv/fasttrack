@@ -4,7 +4,7 @@
 //! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
 
 use ft_core::{
-    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkType,
+    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkType, Queue,
     Transition, User,
 };
 use serde::de::DeserializeOwned;
@@ -227,14 +227,35 @@ impl<T: HttpTransport> TrackerClient<T> {
 
     /// Очереди организации: в них создаются задачи.
     ///
-    /// `expand` не просим: типы задач и команда очереди нужны только при
-    /// настройке, а для создания задачи достаточно ключа и названия.
+    /// Типы задач не запрашиваем: для справочника очередей достаточно ключа
+    /// и названия. Доступные в очереди типы отдаёт [`Self::queues_with_types`].
     pub fn queues(&self) -> Result<Vec<EntityRef>, ApiError> {
         let mut queues = Vec::new();
         for page in 1..=MAX_REFERENCE_PAGES {
             let dtos: Vec<dto::EntityDto> = self.get("/queues", &page_query_at(page))?;
             let count = dtos.len();
             queues.extend(dtos.iter().map(convert::entity));
+            if count < PAGE_SIZE as usize {
+                break;
+            }
+        }
+        Ok(queues)
+    }
+
+    /// Очереди вместе с типами задач, которые в них разрешены.
+    ///
+    /// `GET /queues` без `expand=types` типы не отдаёт, а общий справочник
+    /// `/issuetypes` содержит типы всей организации. Поэтому фильтр для
+    /// создания задачи берём здесь: `expand=types` добавляет в каждую очередь
+    /// её `issueTypes`.
+    pub fn queues_with_types(&self) -> Result<Vec<Queue>, ApiError> {
+        let mut queues = Vec::new();
+        for page in 1..=MAX_REFERENCE_PAGES {
+            let mut query = page_query_at(page);
+            query.push(("expand".to_owned(), "types".to_owned()));
+            let dtos: Vec<dto::QueueDto> = self.get("/queues", &query)?;
+            let count = dtos.len();
+            queues.extend(dtos.iter().map(convert::queue));
             if count < PAGE_SIZE as usize {
                 break;
             }

@@ -178,6 +178,9 @@ fn task_shows_fields_transitions_and_attachments() {
         label: "Подзадача".into(),
         target_key: IssueKey::parse("ARCHGAN-150").expect("ключ корректен"),
         target_summary: "Добавить колонку".into(),
+        target_status: None,
+        target_status_category: None,
+        target_assignee: None,
     }];
     let images = scan::images(
         "![скрин](https://api.tracker.yandex.net/v3/issues/ARCHGAN-142/attachments/1638/image.png)",

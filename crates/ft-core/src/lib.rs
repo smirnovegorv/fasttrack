@@ -11,6 +11,7 @@ mod entity;
 mod error;
 mod issue;
 pub mod mention;
+mod queue;
 mod user;
 
 pub use attachment::{mime_for, Attachment};
@@ -20,6 +21,7 @@ pub use entity::EntityRef;
 pub use error::DomainError;
 pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, LinkType, Transition};
 pub use mention::logins;
+pub use queue::Queue;
 pub use user::User;
 
 /// Адрес веб-версии Трекера. Задачи открываются по `{WEB_BASE}/{ключ}`.

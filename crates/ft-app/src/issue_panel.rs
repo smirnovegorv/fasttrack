@@ -7,15 +7,15 @@ use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
-    Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense,
-    Stroke, TextEdit,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, Vec2,
 };
-use ft_core::{Attachment, EntityRef, IssueKey, User};
+use ft_core::{Attachment, EntityRef, IssueKey, Link, LinkDirection, User};
 
 use crate::description::{self, DescriptionContext};
 use crate::model::{Dictionaries, OpenIssue};
 use crate::theme::*;
-use crate::widgets::{assignee_combo, avatar, icon_button, Icon};
+use crate::widgets::{assignee_combo, avatar, dots_menu_button, icon_button, status_color, Icon};
 use crate::worker::DraftTarget;
 
 #[derive(Debug)]
@@ -197,7 +197,7 @@ pub fn show(
                         action = Some(next);
                     }
                     ui.add_space(16.0);
-                    if let Some(next) = links_section(ui, open) {
+                    if let Some(next) = links_section(ui, open, images, me) {
                         action = Some(next);
                     }
                     ui.add_space(16.0);
@@ -249,6 +249,9 @@ fn fields_block(
         .issue_type
         .as_ref()
         .map_or_else(|| "не задан".to_owned(), |value| value.display.clone());
+    // В очереди разрешены не все типы организации: показываем только её.
+    let issue_types = dictionaries
+        .issue_types_for_queue(issue.queue.as_ref().map_or("", |queue| queue.key.as_str()));
     let has_deadline = issue.deadline.is_some();
 
     let mut action = None;
@@ -313,7 +316,7 @@ fn fields_block(
                 .selected_text(RichText::new(&type_display).font(regular(12.5)))
                 .width(240.0)
                 .show_ui(ui, |ui| {
-                    for kind in &dictionaries.issue_types {
+                    for kind in issue_types {
                         let selected = type_key.as_deref() == Some(kind.key.as_str());
                         if ui.selectable_label(selected, &kind.display).clicked() {
                             action = Some(PanelAction::SetIssueType(kind.key.clone()));
@@ -1116,14 +1119,40 @@ fn paste_action(
 /// API принимает английскую фразу (`depends on`), а не id из `/linktypes`
 /// (`depends`): на id Трекер отвечает `400 Unrecognized value`. Ключ здесь —
 /// именно фраза для создания. У пришедшей связи в `link_type` лежит id,
-/// поэтому её подпись берём из `label` ответа.
-pub const LINK_TYPES: [(&str, &str); 5] = [
+/// а направление и id переводит обратно в фразу [`link_relationship`].
+///
+/// «Родительская» называет выбранную задачу, как в веб-клиенте: она станет
+/// родительской для открытой, а открытая — её подзадачей. Поэтому фраза для
+/// API — `is subtask for`, а не `is parent task for` (последняя делала бы
+/// родительской, наоборот, открытую задачу). «Подзадача» — обратный выбор.
+pub const LINK_TYPES: [(&str, &str); 6] = [
     ("relates", "связана с"),
     ("depends on", "зависит от"),
     ("is dependent by", "блокирует"),
     ("duplicates", "дублирует"),
-    ("is parent task for", "родительская"),
+    ("is subtask for", "родительская"),
+    ("is parent task for", "подзадача"),
 ];
+
+/// Какая фраза API соответствует уже пришедшей связи.
+///
+/// У пришедшей связи в `type` лежит id, а направление показывает, кто
+/// родитель. Для иерархии название в интерфейсе называет связанную задачу:
+/// «родительская» значит, что она родитель, а открытая — подзадача.
+pub fn link_relationship(link: &Link) -> Option<&'static str> {
+    match link.link_type.as_str() {
+        "relates" => Some("relates"),
+        "dependsOn" | "depends" => Some(match link.direction {
+            LinkDirection::Inward => "depends on",
+            LinkDirection::Outward => "is dependent by",
+        }),
+        "subtask" => Some(match link.direction {
+            LinkDirection::Inward => "is subtask for",
+            LinkDirection::Outward => "is parent task for",
+        }),
+        _ => None,
+    }
+}
 
 /// Как называется тип связи для интерфейса.
 pub fn link_type_title(key: &str) -> String {
@@ -1133,20 +1162,235 @@ pub fn link_type_title(key: &str) -> String {
         .map_or_else(|| key.to_owned(), |(_, title)| (*title).to_owned())
 }
 
-/// Связи задачи: тип, вторая задача, удаление.
-fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction> {
+/// Ширины колонок строки связи.
+///
+/// Считаются от ширины панели, чтобы таблица подстраивалась под её размер.
+#[derive(Clone, Copy)]
+struct LinkColumns {
+    key: f32,
+    summary: f32,
+    status: f32,
+    assignee: f32,
+    menu: f32,
+}
+
+fn link_columns(ui: &egui::Ui) -> LinkColumns {
+    let available = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let menu = 22.0;
+    let key = (available * 0.17).clamp(58.0, 84.0);
+    let status = (available * 0.18).clamp(76.0, 112.0);
+    let assignee = (available * 0.24).clamp(90.0, 150.0);
+    let summary = (available - key - status - assignee - menu - gap * 4.0).max(90.0);
+
+    LinkColumns {
+        key,
+        summary,
+        status,
+        assignee,
+        menu,
+    }
+}
+
+/// Группа связей одного типа.
+struct LinkGroup {
+    key: String,
+    title: String,
+    links: Vec<Link>,
+}
+
+/// Название группы в интерфейсе.
+///
+/// В веб-клиенте группа называется по типу связи; для иерархии это
+/// «Подзадачи» и «Родительская задача».
+fn link_group_title(relationship: Option<&str>, fallback: &str) -> String {
+    match relationship {
+        Some("relates") => "Связанные".to_owned(),
+        Some("depends on") => "Зависит от".to_owned(),
+        Some("is dependent by") => "Блокирует".to_owned(),
+        Some("duplicates") => "Дублирует".to_owned(),
+        Some("is subtask for") => "Родительская задача".to_owned(),
+        Some("is parent task for") => "Подзадачи".to_owned(),
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Группирует связи по типу, сохраняя порядок первого появления.
+fn group_links(links: Vec<Link>) -> Vec<LinkGroup> {
+    let mut groups: Vec<LinkGroup> = Vec::new();
+    for link in links {
+        let relationship = link_relationship(&link);
+        let key = relationship
+            .map(|key| key.to_owned())
+            .unwrap_or_else(|| link.label.clone());
+        let title = link_group_title(relationship, &link.label);
+
+        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+            group.links.push(link);
+        } else {
+            groups.push(LinkGroup {
+                key,
+                title,
+                links: vec![link],
+            });
+        }
+    }
+    groups
+}
+
+/// Шапка таблицы связей: те же колонки, что и у строк.
+fn link_column_header(ui: &mut egui::Ui) {
+    Frame::NONE
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            let columns = link_columns(ui);
+            ui.horizontal(|ui| {
+                let mut column = |width: f32, text: &str| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(text).font(regular(10.5)).color(MUTED));
+                        },
+                    );
+                };
+                column(columns.key, "Ключ");
+                column(columns.summary, "Задача");
+                column(columns.status, "Статус");
+                column(columns.assignee, "Исполнитель");
+            });
+        });
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+/// Одна строка связи: ключ, название, статус, исполнитель и меню.
+fn link_row(
+    ui: &mut egui::Ui,
+    link: &Link,
+    relationship: Option<&str>,
+    images: &HashMap<String, egui::TextureHandle>,
+    me: Option<&ft_core::User>,
+    action: &mut Option<PanelAction>,
+) {
+    let columns = link_columns(ui);
+    let closed = link.is_closed();
+
+    Frame::NONE
+        .fill(PANEL)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, BORDER))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(columns.key, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let target = ui.add(
+                            egui::Label::new(
+                                RichText::new(link.target_key.as_str())
+                                    .font(mono(11.5))
+                                    .color(ACCENT),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if target.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if target.clicked() {
+                            *action = Some(PanelAction::OpenIssue(link.target_key.clone()));
+                        }
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(columns.summary, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if !link.target_summary.is_empty() {
+                            let mut summary = RichText::new(&link.target_summary)
+                                .font(regular(12.0))
+                                .color(TEXT);
+                            if closed {
+                                summary = summary.strikethrough();
+                            }
+                            ui.add(egui::Label::new(summary).truncate())
+                                .on_hover_text(&link.target_summary);
+                        }
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(columns.status, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        link_status_badge(
+                            ui,
+                            link.target_status.as_ref(),
+                            link.target_status_category.as_deref(),
+                        );
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(columns.assignee, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        link_assignee(ui, link.target_assignee.as_ref(), images, me);
+                    },
+                );
+
+                ui.add_space(columns.menu - 22.0);
+                dots_menu_button(ui, "Действия со связью", |ui| {
+                    ui.menu_button("Изменить тип связи", |ui| {
+                        for (key, title) in LINK_TYPES {
+                            let picked = relationship == Some(key);
+                            if ui.add_enabled(!picked, egui::Button::new(title)).clicked() {
+                                *action = Some(PanelAction::ChangeLinkType {
+                                    link_id: link.id.clone(),
+                                    target: link.target_key.clone(),
+                                    relationship: (*key).to_owned(),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui
+                        .button(RichText::new("Удалить связь").color(DANGER))
+                        .clicked()
+                    {
+                        *action = Some(PanelAction::RemoveLink(link.id.clone()));
+                        ui.close();
+                    }
+                });
+            });
+        });
+}
+
+/// Связи задачи: строки сгруппированы по типу, как в веб-клиенте.
+///
+/// Каждая группа сворачивается отдельно; состояние помнит egui, поэтому
+/// после перерисовки и повторного открытия задачи группы остаются как были.
+fn links_section(
+    ui: &mut egui::Ui,
+    open: &mut OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
+    me: Option<&ft_core::User>,
+) -> Option<PanelAction> {
     let Some(links) = open.links.clone() else {
         loading(ui, "Связи");
         return None;
     };
-
+    let issue_key = open.key.clone();
     let mut action = None;
 
     ui.label(
         RichText::new(if links.is_empty() {
-            "Связи".to_owned()
+            "Связанные задачи".to_owned()
         } else {
-            format!("Связи · {}", links.len())
+            format!("Связанные задачи · {}", links.len())
         })
         .font(bold(13.0))
         .color(MUTED),
@@ -1162,75 +1406,94 @@ fn links_section(ui: &mut egui::Ui, open: &mut OpenIssue) -> Option<PanelAction>
     }
     ui.add_space(6.0);
 
-    for link in links {
-        Frame::NONE
-            .fill(PANEL)
-            .corner_radius(CornerRadius::same(8))
-            .stroke(Stroke::new(1.0, BORDER))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let selected = LINK_TYPES
-                        .iter()
-                        .find(|(key, _)| *key == link.link_type)
-                        .map_or(link.label.clone(), |(_, title)| (*title).to_owned());
-                    egui::ComboBox::from_id_salt(("link_type", &link.id))
-                        .selected_text(RichText::new(selected).font(regular(11.5)).color(MUTED))
-                        .width(140.0)
-                        .show_ui(ui, |ui| {
-                            for (key, title) in LINK_TYPES {
-                                let picked = link.link_type == *key;
-                                if ui.selectable_label(picked, title).clicked() && !picked {
-                                    action = Some(PanelAction::ChangeLinkType {
-                                        link_id: link.id.clone(),
-                                        target: link.target_key.clone(),
-                                        relationship: (*key).to_owned(),
-                                    });
-                                }
-                            }
-                        });
+    if links.is_empty() {
+        return action;
+    }
 
-                    let target = ui.add(
-                        egui::Label::new(
-                            RichText::new(link.target_key.as_str())
-                                .font(mono(11.5))
-                                .color(ACCENT),
-                        )
-                        .sense(Sense::click()),
-                    );
-                    if target.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if target.clicked() {
-                        action = Some(PanelAction::OpenIssue(link.target_key.clone()));
-                    }
+    link_column_header(ui);
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("×").font(regular(14.0)))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Удалить связь")
-                            .clicked()
-                        {
-                            action = Some(PanelAction::RemoveLink(link.id.clone()));
-                        }
-                    });
-                });
-
-                if !link.target_summary.is_empty() {
-                    ui.label(
-                        RichText::new(&link.target_summary)
-                            .font(regular(12.0))
-                            .color(TEXT),
-                    );
+    for group in group_links(links) {
+        let title = format!("{} {}", group.title, group.links.len());
+        egui::CollapsingHeader::new(RichText::new(title).font(bold(12.5)).color(TEXT))
+            .id_salt(("link_group", issue_key.as_str(), group.key.as_str()))
+            .default_open(true)
+            .show_unindented(ui, |ui| {
+                ui.add_space(4.0);
+                for link in group.links {
+                    let relationship = link_relationship(&link);
+                    link_row(ui, &link, relationship, images, me, &mut action);
+                    ui.add_space(4.0);
                 }
             });
         ui.add_space(6.0);
     }
 
     action
+}
+
+/// Статус связанной задачи: цветная плашка, как в веб-клиенте.
+fn link_status_badge(ui: &mut egui::Ui, status: Option<&EntityRef>, category: Option<&str>) {
+    let Some(status) = status else {
+        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED));
+        return;
+    };
+
+    let color = status_color(category);
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            28,
+        ))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 2.5, color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&status.display)
+                            .font(regular(11.0))
+                            .color(color),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+}
+
+/// Исполнитель связанной задачи: аватарка и имя, как на карточке.
+fn link_assignee(
+    ui: &mut egui::Ui,
+    assignee: Option<&ft_core::User>,
+    images: &HashMap<String, egui::TextureHandle>,
+    me: Option<&ft_core::User>,
+) {
+    let Some(assignee) = assignee else {
+        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED));
+        return;
+    };
+
+    let texture = assignee
+        .avatar_url
+        .as_ref()
+        .or_else(|| {
+            me.filter(|me| me.id == assignee.id)
+                .and_then(|me| me.avatar_url.as_ref())
+        })
+        .and_then(|url| images.get(&crate::attachments::avatar_key(url)));
+
+    avatar(ui, assignee, 20.0, texture);
+    ui.add(
+        egui::Label::new(
+            RichText::new(&assignee.display)
+                .font(regular(11.5))
+                .color(TEXT),
+        )
+        .truncate(),
+    );
 }
 
 /// Дата комментария в заголовке его карточки.
@@ -1307,6 +1570,45 @@ mod tests {
         assert_eq!(link_type_title("depends on"), "зависит от");
     }
 
+    /// «Родительская» — это выбранная задача, поэтому открытая становится
+    /// подзадачей. Фраза `is parent task for` делала бы наоборот.
+    #[test]
+    fn parent_relationship_makes_the_picked_issue_the_parent() {
+        let (key, _) = LINK_TYPES
+            .iter()
+            .find(|(_, title)| *title == "родительская")
+            .expect("тип «родительская» есть");
+
+        assert_eq!(*key, "is subtask for");
+    }
+
+    /// В списке связей подпись называет связанную задачу: «родительская»
+    /// значит, что она родитель, а не что открытая задача — родитель.
+    #[test]
+    fn parent_link_title_follows_the_linked_issue() {
+        let link = |direction| Link {
+            id: "7".to_owned(),
+            direction,
+            link_type: "subtask".to_owned(),
+            label: "Подпись API".to_owned(),
+            target_key: IssueKey::parse("A-2").expect("ключ корректен"),
+            target_summary: "Другая".to_owned(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
+        };
+
+        let parent = link(LinkDirection::Inward);
+        let relationship = link_relationship(&parent).expect("тип связи известен");
+        assert_eq!(relationship, "is subtask for");
+        assert_eq!(link_type_title(relationship), "родительская");
+
+        let child = link(LinkDirection::Outward);
+        let relationship = link_relationship(&child).expect("тип связи известен");
+        assert_eq!(relationship, "is parent task for");
+        assert_eq!(link_type_title(relationship), "подзадача");
+    }
+
     /// В списке статусов нет повторов, а текущий виден, даже если его нет
     /// среди статусов доски.
     #[test]
@@ -1380,6 +1682,85 @@ mod tests {
             });
         });
         // Текстуры — забота настоящего окна: в тесте их некому применить.
+        output.textures_delta.clear();
+
+        assert!(action.is_none(), "без ввода панель ничего не нажимает");
+    }
+
+    /// Связи группируются по типу в порядке первого появления, чтобы
+    /// «Подзадачи» не перемешивались с «Связанными».
+    #[test]
+    fn links_are_grouped_by_type_in_first_seen_order() {
+        let link = |id: &str, link_type: &str, direction, label: &str| Link {
+            id: id.to_owned(),
+            direction,
+            link_type: link_type.to_owned(),
+            label: label.to_owned(),
+            target_key: IssueKey::parse("A-2").expect("ключ корректен"),
+            target_summary: "Задача".to_owned(),
+            target_status: None,
+            target_status_category: None,
+            target_assignee: None,
+        };
+
+        let groups = group_links(vec![
+            link("1", "subtask", LinkDirection::Outward, "Подзадача"),
+            link("2", "relates", LinkDirection::Inward, "Связана с"),
+            link("3", "subtask", LinkDirection::Outward, "Подзадача"),
+        ]);
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].title, "Подзадачи");
+        assert_eq!(groups[0].links.len(), 2);
+        assert_eq!(groups[1].title, "Связанные");
+        assert_eq!(groups[1].links.len(), 1);
+    }
+
+    /// Строка связи с исполнителем и статусом должна раскладываться без
+    /// паники: ширины колонок считаются от ширины панели.
+    #[test]
+    fn link_rows_render_with_status_and_assignee() {
+        let mut model = BoardModel::new(Config::default());
+        model.open_issue(issue().key.clone());
+        model.on_event(Event::IssueOpened {
+            issue: Box::new(issue()),
+            cached: false,
+        });
+        model.open.as_mut().expect("задача открыта").links = Some(vec![Link {
+            id: "7".to_owned(),
+            direction: LinkDirection::Inward,
+            link_type: "subtask".to_owned(),
+            label: "Подзадача".to_owned(),
+            target_key: IssueKey::parse("A-2").expect("ключ корректен"),
+            target_summary: "Готовая задача".to_owned(),
+            target_status: Some(EntityRef::new("5", "closed", "Закрыт")),
+            target_status_category: Some("done".to_owned()),
+            target_assignee: Some(ft_core::User::new("42", "Иван Петров")),
+        }]);
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut action = None;
+        let mut output = ctx.run_pass(input, |ctx| {
+            egui::Window::new("Задача").show(ctx, |ui| {
+                action = show(
+                    ui,
+                    model.open.as_mut().expect("задача открыта"),
+                    &HashMap::new(),
+                    &Dictionaries::default(),
+                    &[],
+                    &std::collections::HashSet::new(),
+                    None,
+                );
+            });
+        });
         output.textures_delta.clear();
 
         assert!(action.is_none(), "без ввода панель ничего не нажимает");

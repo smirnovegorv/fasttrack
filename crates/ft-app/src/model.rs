@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ft_api::{DirectoryOrganization, IssuePatch, NewIssue, OrgKind};
-use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, User};
+use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, Queue, User};
 
 use crate::config::{
     Config, SavedBoardView, SavedOrganization, SavedSortKey, WatchedIssue, WATCH_SNAPSHOT_VERSION,
@@ -419,9 +419,35 @@ impl Default for LinkDialog {
 pub struct Dictionaries {
     pub users: Vec<User>,
     pub priorities: Vec<EntityRef>,
+    /// Типы задач всей организации.
     pub issue_types: Vec<EntityRef>,
+    /// Очереди с типами, которые разрешены именно в них.
+    pub queues: Vec<Queue>,
     /// Загружены ли справочники: до этого списки в панели пустые.
     pub loaded: bool,
+}
+
+impl Dictionaries {
+    /// Типы, доступные в выбранной очереди.
+    ///
+    /// Если очередь ещё не загружена или API не прислал её типы, отдаём общий
+    /// справочник: без данных ограничивать выбор нельзя, иначе форма молча
+    /// осталась бы без типов. Когда очередь известна, показываем только её
+    /// список — Трекер отклоняет неподходящий тип при создании.
+    pub fn issue_types_for_queue(&self, queue: &str) -> &[EntityRef] {
+        let queue = queue.trim();
+        if queue.is_empty() {
+            return &self.issue_types;
+        }
+
+        self.queues
+            .iter()
+            .find(|known| known.key.eq_ignore_ascii_case(queue))
+            .filter(|known| !known.issue_types.is_empty())
+            .map_or(self.issue_types.as_slice(), |known| {
+                known.issue_types.as_slice()
+            })
+    }
 }
 
 /// Сравнение моментов с учётом направления: задачи без даты всегда в конце.
@@ -1262,13 +1288,20 @@ impl BoardModel {
                 users,
                 priorities,
                 issue_types,
+                queues,
             } => {
                 self.dictionaries = Dictionaries {
                     users,
                     priorities,
                     issue_types,
+                    queues,
                     loaded: true,
                 };
+                // Форму могли открыть до прихода справочников: выбранный
+                // тогда тип больше не должен остаться, если он не подходит.
+                if self.form.visible {
+                    self.clear_unavailable_form_type();
+                }
                 Vec::new()
             }
             Event::UpdateAvailable { version } => {
@@ -1916,6 +1949,32 @@ impl BoardModel {
         }
     }
 
+    /// Типы задач, доступные в очереди, которую сейчас заполняет форма.
+    pub fn form_issue_types(&self) -> &[EntityRef] {
+        self.dictionaries.issue_types_for_queue(&self.form.queue)
+    }
+
+    /// Сбрасывает выбранный тип, если он не подходит к новой очереди.
+    ///
+    /// Пользователь может сначала выбрать тип, а потом исправить очередь:
+    /// оставлять недопустимый тип в форме нельзя, иначе создание упадёт.
+    pub fn clear_unavailable_form_type(&mut self) {
+        if self.form.issue_type.is_empty() {
+            return;
+        }
+        let available = self.form_issue_types();
+        // Справочники могли ещё не приехать: пустой список — это «не знаем»,
+        // а не «типов нет», и стирать выбор пользователя нельзя.
+        if available.is_empty()
+            || available
+                .iter()
+                .any(|kind| kind.key == self.form.issue_type)
+        {
+            return;
+        }
+        self.form.issue_type.clear();
+    }
+
     /// Показывает форму новой задачи.
     pub fn open_new_issue(&mut self) {
         // По умолчанию подставляем очередь текущей доски: чаще всего задачу
@@ -1950,6 +2009,16 @@ impl BoardModel {
         }
         if queue.is_empty() {
             self.notice = Some("Нужна очередь".to_owned());
+            return Vec::new();
+        }
+        let available = self.form_issue_types();
+        if !self.form.issue_type.is_empty()
+            && !available.is_empty()
+            && !available
+                .iter()
+                .any(|kind| kind.key == self.form.issue_type)
+        {
+            self.notice = Some(format!("Тип задачи недоступен в очереди {queue}"));
             return Vec::new();
         }
 
@@ -2516,6 +2585,11 @@ impl BoardModel {
         }
     }
 
+    /// Убирает все уведомления и вместе с ними счётчик непрочитанных.
+    pub fn clear_notifications(&mut self) {
+        self.notifications.clear();
+    }
+
     /// Открывает задачу из уведомления и убирает отметку «новое».
     pub fn open_notification(&mut self, index: usize) -> Vec<Effect> {
         let Some(item) = self.notifications.get_mut(index) else {
@@ -2873,27 +2947,28 @@ impl BoardModel {
             return Vec::new();
         };
 
-        // Картинки из описания, из комментариев и все картинки-вложения:
-        // плитка в списке тоже показывает миниатюру. Дерево разметки уже
-        // разобрано при загрузке, повторно его не строим.
-        let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        // Для плиток вложений нужны миниатюры. Для картинок внутри текста —
+        // оригинал: в веб-версии они показываются во всю ширину, а миниатюра
+        // квадратная и на такой ширине выглядела бы обрезанной.
+        let mut thumbnail_ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut text_ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
 
         match &open.description_doc {
             Some(document) => {
-                ids.extend(
-                    document
-                        .image_sources()
-                        .iter()
-                        .filter_map(|source| crate::attachments::attachment_id_from_source(source)),
-                );
+                for source in document.image_sources() {
+                    if let Some(id) = crate::attachments::attachment_id_from_source(&source) {
+                        thumbnail_ids.insert(id);
+                        text_ids.insert(id);
+                    }
+                }
             }
             None => {
-                ids.extend(
-                    ft_wiki::parse(&issue.description)
-                        .image_sources()
-                        .iter()
-                        .filter_map(|source| crate::attachments::attachment_id_from_source(source)),
-                );
+                for source in ft_wiki::parse(&issue.description).image_sources() {
+                    if let Some(id) = crate::attachments::attachment_id_from_source(&source) {
+                        thumbnail_ids.insert(id);
+                        text_ids.insert(id);
+                    }
+                }
             }
         }
 
@@ -2904,7 +2979,8 @@ impl BoardModel {
             };
             for source in sources {
                 if let Some(id) = crate::attachments::attachment_id_from_source(&source) {
-                    ids.insert(id);
+                    thumbnail_ids.insert(id);
+                    text_ids.insert(id);
                 }
             }
         }
@@ -2914,13 +2990,13 @@ impl BoardModel {
             .filter(|attachment| attachment.is_image())
         {
             if let Ok(id) = attachment.id.parse::<u64>() {
-                ids.insert(id);
+                thumbnail_ids.insert(id);
             }
         }
 
         let mut effects = Vec::new();
 
-        for id in ids {
+        for id in thumbnail_ids {
             let Some(attachment) = attachments
                 .iter()
                 .find(|attachment| attachment.id == id.to_string())
@@ -2933,6 +3009,23 @@ impl BoardModel {
                 effects.push(Effect::Worker(Command::LoadImage {
                     key,
                     url: attachment.preview_url().to_owned(),
+                }));
+            }
+        }
+
+        for id in text_ids {
+            let Some(attachment) = attachments
+                .iter()
+                .find(|attachment| attachment.id == id.to_string())
+            else {
+                continue;
+            };
+
+            let key = crate::attachments::full_image_key(&issue.key, &attachment.id);
+            if self.requested_images.insert(key.clone()) {
+                effects.push(Effect::Worker(Command::LoadImage {
+                    key,
+                    url: attachment.content_url.clone(),
                 }));
             }
         }
@@ -4146,6 +4239,63 @@ mod write_tests {
         assert_eq!(model.form.queue, "ARCHGAN");
     }
 
+    /// Типы в форме — только из выбранной очереди. Если очередь сменилась на
+    /// другую, недопустимый тип сбрасывается, а не уходит в API.
+    #[test]
+    fn new_issue_types_follow_the_selected_queue() {
+        let mut model = ready();
+        model.on_event(Event::Dictionaries {
+            users: Vec::new(),
+            priorities: Vec::new(),
+            issue_types: vec![
+                EntityRef::new("1", "task", "Задача"),
+                EntityRef::new("2", "bug", "Ошибка"),
+                EntityRef::new("3", "epic", "Эпик"),
+            ],
+            queues: vec![
+                Queue::new(
+                    "9",
+                    "ARCHGAN",
+                    "Генератор",
+                    vec![
+                        EntityRef::new("1", "task", "Задача"),
+                        EntityRef::new("2", "bug", "Ошибка"),
+                    ],
+                ),
+                Queue::new(
+                    "21",
+                    "BACKEND",
+                    "Backend",
+                    vec![EntityRef::new("1", "task", "Задача")],
+                ),
+            ],
+        });
+        model.open_new_issue();
+
+        let keys: Vec<&str> = model
+            .form_issue_types()
+            .iter()
+            .map(|kind| kind.key.as_str())
+            .collect();
+        assert_eq!(keys, ["task", "bug"], "эпика в ARCHGAN нет");
+
+        model.form.issue_type = "bug".to_owned();
+        model.form.queue = "backend".to_owned();
+        model.clear_unavailable_form_type();
+        assert!(
+            model.form.issue_type.is_empty(),
+            "после смены очереди ошибка не должна остаться выбранной"
+        );
+
+        model.form.issue_type = "epic".to_owned();
+        model.form.summary = "Задача".to_owned();
+        assert!(
+            model.submit_new_issue().is_empty(),
+            "недопустимый тип не отправляем"
+        );
+        assert!(matches!(&model.notice, Some(text) if text.contains("недоступен")));
+    }
+
     #[test]
     fn new_issue_needs_a_summary() {
         let mut model = ready();
@@ -4354,7 +4504,9 @@ mod write_tests {
             mime_type: "image/png".to_owned(),
             size: 1024,
             content_url: "https://api.tracker.yandex.net/v3/issues/A-1/attachments/11".to_owned(),
-            thumbnail_url: None,
+            thumbnail_url: Some(
+                "https://api.tracker.yandex.net/v3/issues/A-1/thumbnails/11".to_owned(),
+            ),
             width: None,
             height: None,
         }]);
@@ -4382,7 +4534,15 @@ mod write_tests {
                 Effect::Worker(Command::LoadImage { url, .. })
                     if url.ends_with("/attachments/11")
             )),
-            "картинку из сохранённого описания нужно загрузить"
+            "картинку из сохранённого описания нужно загрузить целиком"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Worker(Command::LoadImage { url, .. })
+                    if url.ends_with("/thumbnails/11")
+            )),
+            "плитке вложения всё ещё нужна миниатюра"
         );
     }
 
@@ -4626,6 +4786,7 @@ mod field_tests {
             }],
             priorities: vec![EntityRef::new("3", "normal", "Средний")],
             issue_types: vec![EntityRef::new("2", "task", "Задача")],
+            queues: Vec::new(),
         });
 
         assert!(model.dictionaries.loaded);
@@ -4795,6 +4956,9 @@ mod page_tests {
                 label: "Связана с".to_owned(),
                 target_key: key("A-2"),
                 target_summary: "Вторая задача".to_owned(),
+                target_status: None,
+                target_status_category: None,
+                target_assignee: None,
             }],
         });
 
@@ -5601,6 +5765,9 @@ mod panel_tests {
                 label: "связана с".to_owned(),
                 target_key: key("A-7"),
                 target_summary: "Новая по связи".to_owned(),
+                target_status: None,
+                target_status_category: None,
+                target_assignee: None,
             }),
         });
 
@@ -5666,6 +5833,9 @@ mod panel_tests {
                 label: "связана с".to_owned(),
                 target_key: key("A-9"),
                 target_summary: "Другая".to_owned(),
+                target_status: None,
+                target_status_category: None,
+                target_assignee: None,
             },
         });
 
@@ -5694,6 +5864,9 @@ mod panel_tests {
                 label: "блокирует".to_owned(),
                 target_key: key("A-9"),
                 target_summary: "Другая".to_owned(),
+                target_status: None,
+                target_status_category: None,
+                target_assignee: None,
             },
         });
 
@@ -5722,6 +5895,9 @@ mod panel_tests {
                 label: "связана с".to_owned(),
                 target_key: key("A-9"),
                 target_summary: "Другая".to_owned(),
+                target_status: None,
+                target_status_category: None,
+                target_assignee: None,
             },
         });
 
@@ -6061,6 +6237,19 @@ mod watch_tests {
 
         assert_eq!(model.unread_notifications(), 0);
         assert_eq!(model.notifications.len(), 1, "сами уведомления остаются");
+    }
+
+    #[test]
+    fn clear_removes_notifications_and_unread_counter() {
+        let mut model = model();
+        model.apply_watch(Vec::new());
+        model.apply_watch(vec![issue("A-1", ("open", "Открыт"), 0, Some("me"))]);
+        assert_eq!(model.unread_notifications(), 1);
+
+        model.clear_notifications();
+
+        assert!(model.notifications.is_empty());
+        assert_eq!(model.unread_notifications(), 0);
     }
 
     #[test]

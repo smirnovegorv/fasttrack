@@ -269,6 +269,29 @@ fn queues_are_parsed_from_the_queue_list() {
 }
 
 #[test]
+fn queues_with_types_request_expansion_and_carry_allowed_types() {
+    let transport = FakeTransport::ok("queues.json");
+    let probe = transport.clone();
+    let queues = cloud_client(transport)
+        .queues_with_types()
+        .expect("ответ разбирается");
+
+    assert_eq!(queues.len(), 2);
+    assert_eq!(queues[0].key, "ARCHGAN");
+    assert_eq!(queues[0].issue_types.len(), 2);
+    assert_eq!(queues[0].issue_types[0].key, "task");
+    assert_eq!(queues[1].key, "BACKEND");
+    assert_eq!(queues[1].issue_types.len(), 1);
+
+    let request = probe.last_request();
+    assert!(
+        request.url.contains("expand=types"),
+        "без expand API не вернёт типы очереди: {}",
+        request.url
+    );
+}
+
+#[test]
 fn link_types_carry_names_from_both_sides() {
     let transport = FakeTransport::ok("linktypes.json");
     let probe = transport.clone();

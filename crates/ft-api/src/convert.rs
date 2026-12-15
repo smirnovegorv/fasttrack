@@ -6,12 +6,12 @@
 
 use ft_core::{
     Attachment, Board, BoardColumn, Comment, Cover, EntityRef, Issue, IssueKey, Link,
-    LinkDirection, LinkType, Transition, User,
+    LinkDirection, LinkType, Queue, Transition, User,
 };
 
 use crate::dto::{
     self, AttachmentDto, BoardColumnDto, BoardDto, CommentDto, DecorationDto, EntityDto, IssueDto,
-    LinkDto, LinkTypeDto, TransitionDto, UserDto,
+    LinkDto, LinkTypeDto, QueueDto, TransitionDto, UserDto,
 };
 use crate::error::ApiError;
 
@@ -28,6 +28,19 @@ pub fn entity(dto: &EntityDto) -> EntityRef {
             .unwrap_or_default(),
         dto.key_or_id(),
         dto.display_name(),
+    )
+}
+
+/// Очередь с допустимыми в ней типами задач.
+pub fn queue(dto: &QueueDto) -> Queue {
+    Queue::new(
+        dto.id
+            .as_ref()
+            .map(|id| id.clone().into_string())
+            .unwrap_or_default(),
+        dto.key_or_id(),
+        dto.display_name(),
+        dto.issue_types.iter().map(entity).collect(),
     )
 }
 
@@ -232,6 +245,9 @@ pub fn link(dto: LinkDto) -> Option<Link> {
         label,
         target_key,
         target_summary: object.display_name(),
+        target_status: None,
+        target_status_category: None,
+        target_assignee: None,
     })
 }
 

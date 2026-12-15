@@ -19,7 +19,7 @@ use crate::theme::*;
 
 // Ключи кеша и разбор адресов картинок живут в `attachments`: те же ключи
 // нужны плиткам вложений и окну просмотра.
-pub use crate::attachments::{attachment_id_from_source, image_key};
+pub use crate::attachments::attachment_id_from_source;
 
 /// Что нужно отрисовке, кроме самого текста.
 pub struct DescriptionContext<'a> {
@@ -446,9 +446,10 @@ fn image(
                 .any(|attachment| attachment.id == id.to_string())
         })
         .and_then(|id| {
-            context
-                .images
-                .get(&image_key(context.issue, &id.to_string()))
+            context.images.get(&crate::attachments::full_image_key(
+                context.issue,
+                &id.to_string(),
+            ))
         });
 
     let Some(texture) = texture else {
@@ -894,7 +895,10 @@ mod tests {
     #[test]
     fn image_key_is_stable_for_issue() {
         let key = IssueKey::parse("ARCHGAN-5").expect("ключ корректен");
-        assert_eq!(image_key(&key, "1311"), "inline:ARCHGAN-5:1311");
+        assert_eq!(
+            crate::attachments::image_key(&key, "1311"),
+            "inline:ARCHGAN-5:1311"
+        );
     }
 
     #[test]
