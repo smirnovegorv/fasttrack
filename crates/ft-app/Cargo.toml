@@ -39,6 +39,9 @@ chrono.workspace = true
 keyring = { version = "3", features = ["windows-native"] }
 # Список файлов, скопированных в Проводнике: формат CF_HDROP.
 clipboard-win = "5.5"
+# Размер системного текста и контрастная схема Windows: читаем реестр
+# безопасным API, без собственного FFI.
+winreg = "0.56"
 
 # На других системах связку ключей подключаем отдельно; пока остаётся файл.
 [target.'cfg(not(windows))'.dependencies]

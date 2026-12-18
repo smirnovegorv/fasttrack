@@ -22,12 +22,16 @@ use crate::login::{ClientId, LoginFlow, LoginTab};
 use crate::mcp::UiMcp;
 use crate::model::{BoardModel, Effect, Status, UpdateState};
 use crate::notifications;
+use crate::settings::{self, SettingsAction};
 use crate::theme::*;
 use crate::widgets::{
-    avatar, brand, field, field_label, footnote, icon_button, mcp_button, menu_button, notice,
-    primary_button, secondary_button, tab_button, Icon,
+    account_menu, avatar, bell_button, brand, field, field_label, footnote, icon_button,
+    mcp_button, menu_button, notice, primary_button, secondary_button, tab_button, Icon,
 };
 use crate::worker::{Command, Event, Worker};
+
+/// Как часто перечитывать системные настройки Windows.
+const SYSTEM_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct FastTrackerApp {
     model: BoardModel,
@@ -87,6 +91,16 @@ pub struct FastTrackerApp {
     journal: JournalUi,
     /// Открыто окно «О программе».
     about_open: bool,
+    /// Открыто окно настроек.
+    settings_open: bool,
+    /// Последние прочитанные системные настройки Windows.
+    system: crate::system::SystemSettings,
+    /// Что уже применено к окну: чтобы не пересобирать стили каждый кадр.
+    applied_appearance: Option<AppliedAppearance>,
+    /// Какой системный масштаб текста уже применён.
+    applied_text_scale: Option<u32>,
+    /// Когда последний раз читали реестр Windows.
+    last_system_poll: Option<std::time::Instant>,
     /// Положение и размер окна в этом кадре: сохраняются при выходе.
     window_geometry: Option<WindowGeometry>,
     /// Куда прокручена доска в этом кадре.
@@ -95,6 +109,14 @@ pub struct FastTrackerApp {
     board_scroll_restore: Option<egui::Vec2>,
     /// Задача, открытая в прошлый раз: открывается после загрузки доски.
     restore_issue: Option<IssueKey>,
+}
+
+/// Состояние оформления, уже применённое к egui.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppliedAppearance {
+    theme: crate::config::SavedTheme,
+    system_theme: Option<egui::Theme>,
+    system: crate::system::SystemSettings,
 }
 
 impl FastTrackerApp {
@@ -151,6 +173,11 @@ impl FastTrackerApp {
             tracker_token: None,
             journal: JournalUi::default(),
             about_open: false,
+            settings_open: false,
+            system: crate::system::SystemSettings::default(),
+            applied_appearance: None,
+            applied_text_scale: None,
+            last_system_poll: None,
             window_geometry,
             board_scroll: egui::Vec2::ZERO,
             board_scroll_restore,
@@ -163,6 +190,8 @@ impl FastTrackerApp {
             app.model.notice = Some(stale.message());
         }
 
+        app.refresh_system(&cc.egui_ctx, true);
+        app.sync_appearance(&cc.egui_ctx);
         app.start_worker(&cc.egui_ctx);
         app
     }
@@ -198,6 +227,69 @@ impl FastTrackerApp {
                 }
                 Effect::Persist => self.persist(),
             }
+        }
+    }
+
+    /// Перечитывает системные настройки Windows не чаще раза в две секунды.
+    ///
+    /// Размер текста и контрастная схема меняются из параметров Windows, без
+    /// событий окну приложения: поэтому их приходится опрашивать самим.
+    fn refresh_system(&mut self, ctx: &egui::Context, force: bool) {
+        let now = std::time::Instant::now();
+        let due = force
+            || self
+                .last_system_poll
+                .is_none_or(|at| now.duration_since(at) >= SYSTEM_POLL);
+        if !due {
+            return;
+        }
+        self.last_system_poll = Some(now);
+
+        let fresh = crate::system::read();
+        if fresh != self.system {
+            self.system = fresh;
+            ft_log::debug(
+                "theme",
+                format!(
+                    "системные настройки: текст {}%, контрастность {}",
+                    self.system.text_scale_percent,
+                    if self.system.high_contrast {
+                        "включена"
+                    } else {
+                        "выключена"
+                    }
+                ),
+            );
+            self.sync_appearance(ctx);
+        }
+    }
+
+    /// Применяет тему оформления и системный масштаб текста к egui.
+    ///
+    /// Смена темы пересобирает стили виджетов, поэтому делаем это только при
+    /// изменении состояния, а не каждый кадр.
+    fn sync_appearance(&mut self, ctx: &egui::Context) {
+        let preference = self.model.config().theme;
+        let system_theme = ctx.system_theme();
+        let applied = AppliedAppearance {
+            theme: preference,
+            system_theme,
+            system: self.system,
+        };
+
+        if self.applied_appearance != Some(applied) {
+            crate::theme::apply(ctx, preference, system_theme, &self.system);
+            self.applied_appearance = Some(applied);
+            ctx.request_repaint();
+        }
+
+        let text_scale = self.system.text_scale_percent;
+        if self.applied_text_scale != Some(text_scale) {
+            // Масштаб интерфейса — не DPI экрана: Windows задаёт его отдельно,
+            // а DPI по-прежнему умножается сверху самим egui.
+            ctx.set_zoom_factor(self.system.scale_factor());
+            self.applied_text_scale = Some(text_scale);
+            ctx.request_repaint();
         }
     }
 
@@ -427,12 +519,12 @@ impl FastTrackerApp {
         egui::Panel::top("top_bar")
             .frame(
                 Frame::NONE
-                    .fill(PANEL)
+                    .fill(PANEL())
                     .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("FastTracker").font(bold(16.0)).color(TEXT));
+                    ui.label(RichText::new("FastTracker").font(bold(16.0)).color(TEXT()));
 
                     let organizations = self.model.config().organizations.clone();
                     let current = self.model.config().selected().map_or_else(
@@ -441,6 +533,7 @@ impl FastTrackerApp {
                     );
 
                     let mut chosen = None;
+                    let mut cloud_search = false;
                     egui::ComboBox::from_id_salt("organization")
                         .selected_text(RichText::new(current).font(regular(12.5)))
                         .width(200.0)
@@ -458,7 +551,32 @@ impl FastTrackerApp {
                                 ui.label(
                                     RichText::new("Список Яндекс 360 не получен")
                                         .font(regular(10.0))
-                                        .color(MUTED),
+                                        .color(MUTED()),
+                                )
+                                .on_hover_text(error);
+                            }
+
+                            ui.separator();
+                            if self.model.cloud_searching {
+                                ui.label(
+                                    RichText::new("Ищу облачные организации…")
+                                        .font(regular(11.5))
+                                        .color(MUTED()),
+                                )
+                                .on_hover_text("Подтвердите вход в Yandex Cloud в браузере");
+                            } else if ui
+                                .selectable_label(false, "Найти облачные организации Yandex Cloud…")
+                                .clicked()
+                            {
+                                cloud_search = true;
+                                ui.close();
+                            }
+
+                            if let Some(error) = &self.model.cloud_error {
+                                ui.label(
+                                    RichText::new("Облачные организации не получены")
+                                        .font(regular(10.0))
+                                        .color(MUTED()),
                                 )
                                 .on_hover_text(error);
                             }
@@ -474,6 +592,10 @@ impl FastTrackerApp {
                     if let Some(organization) = chosen {
                         let effects = self.model.switch_organization(organization);
                         self.images.clear();
+                        self.apply(effects);
+                    }
+                    if cloud_search {
+                        let effects = self.model.find_cloud_organizations();
                         self.apply(effects);
                     }
 
@@ -513,49 +635,18 @@ impl FastTrackerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(user) = &self.model.myself {
-                            let texture = user.avatar_url.as_ref().and_then(|url| {
-                                self.images.get(&crate::attachments::avatar_key(url))
-                            });
-                            avatar(ui, user, 26.0, texture);
-                            ui.label(RichText::new(&user.display).font(regular(12.5)).color(TEXT));
-                        }
-                        // Уведомления: что изменилось в моих задачах.
-                        let unread = self.model.unread_notifications();
-                        let label = if unread == 0 {
-                            "Уведомления".to_owned()
-                        } else {
-                            format!("Уведомления · {unread}")
-                        };
-                        let bell = egui::Button::new(
-                            RichText::new(label)
-                                .font(regular(11.5))
-                                .color(if unread == 0 { TEXT } else { ACCENT }),
-                        );
-                        if ui.add(bell).clicked() {
-                            self.model.notifications_open = true;
-                            self.model.read_notifications();
-                        }
-
-                        // Выход нужен, чтобы сменить учётную запись или
-                        // исправить неверный токен; спрашиваем подтверждение.
-                        if ui
-                            .button(RichText::new("Выйти").font(regular(11.5)))
-                            .on_hover_text("Забыть токен и вернуться к экрану входа")
-                            .clicked()
-                        {
-                            self.logout_confirm = true;
-                        }
-
-                        ui.add_space(6.0);
-
-                        // Меню приложения: журнал, «О программе», папки и выход.
+                        // Меню приложения: настройки, журнал, «О программе»,
+                        // папки и выход. Крайний правый пункт шапки.
                         // Отдельным значком, а не строкой меню: шапка и без
                         // него занята организацией, доской и поиском.
                         menu_button(
                             ui,
-                            "Меню: журнал, «О программе», выход",
+                            "Меню: настройки, журнал, «О программе», выход",
                             |ui| {
+                                if ui.button("Настройки").clicked() {
+                                    self.open_settings(ui.ctx());
+                                    ui.close();
+                                }
                                 if ui.button("Журнал · Ctrl+Shift+L").clicked() {
                                     self.open_journal(ui.ctx());
                                     ui.close();
@@ -621,6 +712,72 @@ impl FastTrackerApp {
                                 }
                             },
                         );
+
+                        ui.add_space(12.0);
+
+                        // Аккаунт и уведомления — один смысловой блок: кто я
+                        // и что изменилось в моих задачах. Выход из аккаунта
+                        // живёт в меню аккаунта, чтобы не стоять в одном клике
+                        // от уведомлений.
+                        let myself = self.model.myself.clone();
+                        let texture = myself
+                            .as_ref()
+                            .and_then(|user| user.avatar_url.as_ref())
+                            .and_then(|url| self.images.get(&crate::attachments::avatar_key(url)))
+                            .cloned();
+
+                        let mut logout = false;
+                        account_menu(ui, myself.as_ref(), texture.as_ref(), |ui| {
+                            if let Some(user) = &myself {
+                                ui.horizontal(|ui| {
+                                    avatar(ui, user, 32.0, texture.as_ref());
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(&user.display)
+                                                .font(bold(12.5))
+                                                .color(TEXT()),
+                                        );
+                                        if let Some(caption) =
+                                            user.email.as_deref().or(user.login.as_deref())
+                                        {
+                                            ui.label(
+                                                RichText::new(caption)
+                                                    .font(regular(11.0))
+                                                    .color(MUTED()),
+                                            );
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.label(RichText::new("Аккаунт").font(bold(12.5)).color(TEXT()));
+                            }
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Выйти из аккаунта…").font(regular(12.0)))
+                                .on_hover_text("Забыть токен и вернуться к экрану входа")
+                                .clicked()
+                            {
+                                logout = true;
+                                ui.close();
+                            }
+                        });
+                        if logout {
+                            self.logout_confirm = true;
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Уведомления: что изменилось в моих задачах.
+                        let unread = self.model.unread_notifications();
+                        let tooltip = if unread == 0 {
+                            "Уведомления".to_owned()
+                        } else {
+                            format!("Уведомления · {unread}")
+                        };
+                        if bell_button(ui, unread, &tooltip) {
+                            self.model.notifications_open = true;
+                            self.model.read_notifications();
+                        }
                     });
                 });
 
@@ -663,7 +820,7 @@ impl FastTrackerApp {
                         ui.label(
                             RichText::new("Порядок: по совпадению")
                                 .font(regular(12.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         )
                         .on_hover_text("Сортировка доски снова подействует после сброса поиска");
                     } else {
@@ -747,7 +904,7 @@ impl FastTrackerApp {
             .default_size(half)
             .size_range(340.0..=1200.0)
             .show_separator_line(false)
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(0)))
+            .frame(Frame::NONE.fill(PANEL()).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let dictionaries = &model.dictionaries;
                 let statuses = model.board_statuses();
@@ -891,7 +1048,7 @@ impl FastTrackerApp {
                 ui.label(
                     RichText::new("Загружаю доску…")
                         .font(regular(13.0))
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             });
             return;
@@ -906,7 +1063,7 @@ impl FastTrackerApp {
                     ui.label(
                         RichText::new("Доска не выбрана")
                             .font(regular(13.0))
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 }
             }
@@ -983,13 +1140,17 @@ impl FastTrackerApp {
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("bottom_bar")
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 6)))
+            .frame(
+                Frame::NONE
+                    .fill(BG())
+                    .inner_margin(Margin::symmetric(16, 6)),
+            )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Текст строки собирает модель: в ней же проверяется,
                     // что ошибка важнее сообщения о прошлом действии.
                     let text = self.model.status_line();
-                    ui.label(RichText::new(text).font(regular(11.5)).color(MUTED));
+                    ui.label(RichText::new(text).font(regular(11.5)).color(MUTED()));
 
                     if self.model.has_more
                         && ui
@@ -1018,7 +1179,7 @@ impl FastTrackerApp {
                             ui.label(
                                 RichText::new(format!("доска {}", board.id))
                                     .font(mono(10.5))
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                         }
                     });
@@ -1044,10 +1205,10 @@ impl FastTrackerApp {
                     ui.label(
                         RichText::new(format!("Сервер: {}", self.mcp.status().label()))
                             .font(bold(13.0))
-                            .color(TEXT),
+                            .color(TEXT()),
                     );
                     if let Some(error) = self.mcp.error() {
-                        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+                        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER()));
                     }
                 });
                 ui.add_space(4.0);
@@ -1055,7 +1216,7 @@ impl FastTrackerApp {
                 match self.mcp.endpoint() {
                     Some(endpoint) => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Адрес").font(regular(11.0)).color(MUTED));
+                            ui.label(RichText::new("Адрес").font(regular(11.0)).color(MUTED()));
                             ui.monospace(&endpoint);
                             if ui.small_button("Скопировать").clicked() {
                                 ctx.copy_text(endpoint.clone());
@@ -1069,7 +1230,7 @@ impl FastTrackerApp {
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Токен").font(regular(11.0)).color(MUTED));
+                    ui.label(RichText::new("Токен").font(regular(11.0)).color(MUTED()));
                     ui.monospace("••••••••");
                     if ui.small_button("Скопировать").clicked() {
                         ctx.copy_text(self.mcp.token().to_owned());
@@ -1116,7 +1277,7 @@ impl FastTrackerApp {
                 ui.label(
                     RichText::new("Последние вызовы")
                         .font(regular(11.5))
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 let records = self.mcp.records();
                 if records.is_empty() {
@@ -1138,9 +1299,9 @@ impl FastTrackerApp {
                                     ))
                                     .font(mono(10.5))
                                     .color(if record.ok {
-                                        MUTED
+                                        MUTED()
                                     } else {
-                                        DANGER
+                                        DANGER()
                                     }),
                                 );
                             }
@@ -1303,12 +1464,12 @@ impl FastTrackerApp {
                     ui.label(
                         RichText::new(format!("{:.0}%", zoom * 100.0))
                             .font(regular(11.5))
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                     ui.label(
                         RichText::new("Ctrl+колесо — масштаб")
                             .font(regular(10.5))
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 }
             });
@@ -1355,7 +1516,7 @@ impl FastTrackerApp {
                             ui.label(
                                 RichText::new("Загружаю картинку…")
                                     .font(regular(12.5))
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                         });
                     }
@@ -1366,7 +1527,7 @@ impl FastTrackerApp {
                     ui.label(
                         RichText::new("Превью этого формата пока не поддерживается")
                             .font(regular(13.0))
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -1376,7 +1537,7 @@ impl FastTrackerApp {
                             crate::attachments::human_size(preview.attachment.size)
                         ))
                         .font(regular(12.0))
-                        .color(TEXT),
+                        .color(TEXT()),
                     );
                 });
                 ui.add_space(24.0);
@@ -1419,16 +1580,16 @@ impl FastTrackerApp {
                         attachment.name
                     ))
                     .font(regular(12.5))
-                    .color(TEXT),
+                    .color(TEXT()),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let remove = egui::Button::new(
                         RichText::new("Удалить")
                             .font(regular(12.5))
-                            .color(egui::Color32::WHITE),
+                            .color(ON_DANGER()),
                     )
-                    .fill(DANGER);
+                    .fill(DANGER());
                     if ui.add(remove).clicked() {
                         confirmed = true;
                     }
@@ -1482,16 +1643,16 @@ impl FastTrackerApp {
                          придётся войти заново.",
                     )
                     .font(regular(12.5))
-                    .color(TEXT),
+                    .color(TEXT()),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let leave = egui::Button::new(
                         RichText::new("Выйти")
                             .font(regular(12.5))
-                            .color(egui::Color32::WHITE),
+                            .color(ON_DANGER()),
                     )
-                    .fill(DANGER);
+                    .fill(DANGER());
                     if ui.add(leave).clicked() {
                         confirmed = true;
                     }
@@ -1591,7 +1752,11 @@ impl FastTrackerApp {
                 ui.set_width(460.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Тип связи").font(regular(12.0)).color(MUTED));
+                    ui.label(
+                        RichText::new("Тип связи")
+                            .font(regular(12.0))
+                            .color(MUTED()),
+                    );
                     let selected =
                         crate::issue_panel::link_type_title(&self.model.link_dialog.relationship);
                     egui::ComboBox::from_id_salt("dialog_link_type")
@@ -1611,14 +1776,14 @@ impl FastTrackerApp {
                         ui.label(
                             RichText::new("Выбранная задача станет родительской для открытой")
                                 .font(regular(11.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                     }
                     "is parent task for" => {
                         ui.label(
                             RichText::new("Выбранная задача станет подзадачей открытой")
                                 .font(regular(11.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                     }
                     _ => {}
@@ -1655,14 +1820,14 @@ impl FastTrackerApp {
                                 ui.label(
                                     RichText::new("Начните вводить: найдём по ключу и названию")
                                         .font(regular(11.5))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                             }
                             Some(found) if found.is_empty() => {
                                 ui.label(
                                     RichText::new("Ничего не найдено")
                                         .font(regular(12.0))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                             }
                             Some(found) => {
@@ -1684,7 +1849,7 @@ impl FastTrackerApp {
 
                         ui.add_space(8.0);
                         if let Some(error) = &self.model.link_dialog.error {
-                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER));
+                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER()));
                             ui.add_space(6.0);
                         }
                         ui.horizontal(|ui| {
@@ -1706,14 +1871,18 @@ impl FastTrackerApp {
                     }
                     crate::model::LinkTab::Create => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
+                            ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.model.link_dialog.queue)
                                     .desired_width(140.0),
                             );
                         });
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
+                        ui.label(
+                            RichText::new("Заголовок")
+                                .font(regular(12.0))
+                                .color(MUTED()),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.model.link_dialog.summary)
                                 .desired_width(ui.available_width())
@@ -1725,11 +1894,11 @@ impl FastTrackerApp {
                                 "Задача создастся с пустым описанием и сразу свяжется с этой.",
                             )
                             .font(regular(11.0))
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                         ui.add_space(8.0);
                         if let Some(error) = &self.model.link_dialog.error {
-                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER));
+                            ui.label(RichText::new(error).font(regular(11.5)).color(DANGER()));
                             ui.add_space(6.0);
                         }
                         ui.horizontal(|ui| {
@@ -1780,6 +1949,9 @@ impl FastTrackerApp {
                 crate::tray::TrayAction::About => {
                     self.open_about(ctx);
                 }
+                crate::tray::TrayAction::Settings => {
+                    self.open_settings(ctx);
+                }
                 crate::tray::TrayAction::SettingsFolder => open_settings_folder(),
                 crate::tray::TrayAction::Quit => {
                     self.quit(ctx);
@@ -1802,6 +1974,38 @@ impl FastTrackerApp {
         self.about_open = true;
         ft_log::debug("app", "открыто окно «О программе»");
         ctx.request_repaint();
+    }
+
+    /// Показывает окно настроек: команду могут дать меню и трей.
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        self.settings_open = true;
+        ft_log::debug("app", "открыто окно настроек");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Окно настроек: выбор темы и сведения о системе.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let before = self.model.config().theme;
+        let mut theme = before;
+        let actions = settings::window(ctx, &mut self.settings_open, &mut theme, &self.system);
+
+        if theme != before {
+            self.model.config_mut().theme = theme;
+            self.persist();
+            ft_log::debug("app", format!("выбрана тема: {theme:?}"));
+            self.applied_appearance = None;
+            self.sync_appearance(ctx);
+            ctx.request_repaint();
+        }
+
+        for action in actions {
+            match action {
+                SettingsAction::OpenFolder => open_settings_folder(),
+            }
+        }
     }
 
     /// Завершает приложение: то же, что «Выход» в меню значка.
@@ -1948,7 +2152,7 @@ impl FastTrackerApp {
         const CARD_WIDTH: f32 = 420.0;
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG))
+            .frame(Frame::NONE.fill(BG()))
             .show(ui, |ui| {
                 // Окно может быть низким: карточка должна оставаться
                 // доступной, поэтому прокручиваем, а не обрезаем.
@@ -1963,9 +2167,9 @@ impl FastTrackerApp {
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     Frame::NONE
-                                        .fill(PANEL)
+                                        .fill(PANEL())
                                         .corner_radius(egui::CornerRadius::same(16))
-                                        .stroke(egui::Stroke::new(1.0, BORDER))
+                                        .stroke(egui::Stroke::new(1.0, BORDER()))
                                         .shadow(egui::epaint::Shadow {
                                             offset: [0, 6],
                                             blur: 24,
@@ -2062,6 +2266,13 @@ impl FastTrackerApp {
             self.save_client_id();
         }
 
+        ui.add_space(6.0);
+        footnote(
+            ui,
+            "По умолчанию подставлен ClientID приложения автора FastTracker. \
+             Если не доверяете ему, создайте своё приложение на oauth.yandex.ru \
+             и вставьте его ClientID.",
+        );
         ui.add_space(8.0);
         login_permissions(ui);
 
@@ -2087,7 +2298,7 @@ impl FastTrackerApp {
                  подтверждения. Пароль никуда не передаётся.",
             )
             .font(regular(13.0))
-            .color(TEXT),
+            .color(TEXT()),
         );
         ui.add_space(16.0);
 
@@ -2114,7 +2325,7 @@ impl FastTrackerApp {
                  Этот путь нужен, если браузер не открывается.",
             )
             .font(regular(13.0))
-            .color(TEXT),
+            .color(TEXT()),
         );
         ui.add_space(14.0);
 
@@ -2197,7 +2408,7 @@ impl FastTrackerApp {
             ui.label(
                 RichText::new("Ждём подтверждения в браузере…")
                     .font(regular(13.5))
-                    .color(TEXT),
+                    .color(TEXT()),
             );
         });
         ui.add_space(8.0);
@@ -2227,7 +2438,7 @@ impl FastTrackerApp {
             ui.label(
                 RichText::new("Адрес возврата:")
                     .font(regular(11.5))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
             if ui
                 .small_button(RichText::new("копировать").font(regular(11.0)))
@@ -2237,7 +2448,7 @@ impl FastTrackerApp {
                 ui.ctx().copy_text(redirect.clone());
             }
         });
-        ui.label(RichText::new(&redirect).font(mono(11.0)).color(TEXT));
+        ui.label(RichText::new(&redirect).font(mono(11.0)).color(TEXT()));
     }
 
     /// Карточка добавления организации: токен уже есть, доски ещё нет.
@@ -2248,7 +2459,7 @@ impl FastTrackerApp {
         ui.label(
             RichText::new("Добавьте организацию")
                 .font(bold(16.0))
-                .color(TEXT),
+                .color(TEXT()),
         );
         ui.add_space(4.0);
         ui.label(
@@ -2257,7 +2468,7 @@ impl FastTrackerApp {
                  у Яндекс 360. Вид определяется по форме идентификатора.",
             )
             .font(regular(12.5))
-            .color(MUTED),
+            .color(MUTED()),
         );
         ui.add_space(14.0);
 
@@ -2315,11 +2526,13 @@ impl FastTrackerApp {
                 ui.label(
                     RichText::new(
                         "Организации Яндекс 360 находятся сами, если у приложения есть \
-                         доступ directory:read_organization. Здесь вводят идентификатор \
-                         вручную — например, для Yandex Cloud (bpf…).",
+                         доступ directory:read_organization. Облачные организации \
+                         Yandex Cloud (bpf…) находятся пунктом «Найти облачные \
+                         организации Yandex Cloud…» в списке организаций. Здесь \
+                         идентификатор вводят вручную.",
                     )
                     .font(regular(12.0))
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
                 ui.add_space(12.0);
 
@@ -2364,6 +2577,7 @@ impl FastTrackerApp {
     /// Забывает токен и возвращает экран входа.
     fn logout(&mut self, ctx: &egui::Context) {
         let _ = config::clear_token();
+        crate::secret::clear_cloud_token();
         self.worker = None;
         self.images.clear();
         self.model = BoardModel::new(self.model.config().clone());
@@ -2431,22 +2645,28 @@ impl FastTrackerApp {
 /// Права, которые нужны приложению на oauth.yandex.ru.
 ///
 /// Без `tracker:read` Трекер отвечает 403 и доски не приходят; без
-/// `directory:read_organization` не находится список организаций.
+/// `tracker:write` не работают правка и комментарии. Список организаций
+/// Яндекс 360 — необязательное удобство: без него остаются сохранённые
+/// организации и ручной ввод.
 fn login_permissions(ui: &mut egui::Ui) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
             RichText::new("Права приложения на oauth.yandex.ru:")
                 .font(regular(11.0))
-                .color(MUTED),
+                .color(MUTED()),
         );
-        permission_row(ui, "tracker:read", "читать доски и задачи");
+        permission_row(ui, "tracker:read", "читать доски и задачи (обязательно)");
         permission_row(
             ui,
             "tracker:write",
-            "создавать и править задачи, комментарии",
+            "создавать и править задачи, комментарии (обязательно)",
         );
-        permission_row(ui, "directory:read_organization", "организации Яндекс 360");
+        permission_row(
+            ui,
+            "directory:read_organization",
+            "список организаций Яндекс 360 (по желанию)",
+        );
     });
 }
 
@@ -2454,11 +2674,11 @@ fn login_permissions(ui: &mut egui::Ui) {
 fn permission_row(ui: &mut egui::Ui, scope: &str, what: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(scope).font(mono(10.5)).color(TEXT));
+        ui.label(RichText::new(scope).font(mono(10.5)).color(TEXT()));
         ui.label(
             RichText::new(format!("— {what}"))
                 .font(regular(10.5))
-                .color(MUTED),
+                .color(MUTED()),
         );
     });
 }
@@ -2612,12 +2832,18 @@ impl eframe::App for FastTrackerApp {
     /// («Открыть FastTracker») и второго экземпляра — иначе окно из трея было
     /// бы не вернуть, — а также обновляются уведомления и MCP.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh_system(ctx, false);
+        self.sync_appearance(ctx);
+
         self.pump_tray(ctx);
         self.pump_show_request(ctx);
         self.pump_quit_request(ctx);
         self.keep_in_tray(ctx);
 
         if self.worker.is_none() {
+            // Размер текста Windows меняется без событий приложению, поэтому
+            // даже на экране входа периодически просыпаемся для проверки.
+            ctx.request_repaint_after(SYSTEM_POLL);
             return;
         }
 
@@ -2627,13 +2853,15 @@ impl eframe::App for FastTrackerApp {
         self.poll_mcp_events(ctx);
         self.poll_watch(ctx);
 
-        // Раз в минуту будим себя: уведомления и фоновая проверка доски
-        // должны работать, даже когда окно спрятано в трей.
-        ctx.request_repaint_after(std::time::Duration::from_secs(60));
+        // Уведомления и фоновая проверка доски работают и в трее; заодно
+        // проверяем системный размер текста и контрастную схему.
+        ctx.request_repaint_after(SYSTEM_POLL);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.remember_geometry(ui.ctx());
+        self.refresh_system(ui.ctx(), false);
+        self.sync_appearance(ui.ctx());
         self.handle_shortcuts(ui.ctx());
 
         // На экране входа доска недоступна, но журнал и «О программе» нужны:
@@ -2643,6 +2871,7 @@ impl eframe::App for FastTrackerApp {
             self.no_credentials_screen(ui);
             self.journal_window(ui.ctx());
             self.about_window(ui.ctx());
+            self.settings_window(ui.ctx());
             return;
         }
 
@@ -2660,7 +2889,11 @@ impl eframe::App for FastTrackerApp {
         self.bottom_bar(ui);
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))
+            .frame(
+                Frame::NONE
+                    .fill(BG())
+                    .inner_margin(Margin::symmetric(16, 12)),
+            )
             .show(ui, |ui| self.board_area(ui));
 
         // Окна рисуем после панелей: иначе они могут оказаться под доской.
@@ -2674,6 +2907,7 @@ impl eframe::App for FastTrackerApp {
         self.mcp_window(ui.ctx());
         self.journal_window(ui.ctx());
         self.about_window(ui.ctx());
+        self.settings_window(ui.ctx());
     }
 
     /// Штатное закрытие: сохраняем сеанс и снимаем отметку о запуске, иначе
@@ -2738,7 +2972,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     let dictionaries = model.dictionaries.clone();
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED));
+                        ui.label(RichText::new("Очередь").font(regular(12.0)).color(MUTED()));
                         let queue = ui.add(
                             egui::TextEdit::singleline(&mut model.form.queue)
                                 .desired_width(140.0)
@@ -2750,7 +2984,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                         }
 
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
+                        ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED()));
                         let issue_types =
                             dictionaries.issue_types_for_queue(&model.form.queue);
                         let selected = issue_types
@@ -2783,7 +3017,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
+                        ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED()));
                         let selected = dictionaries
                             .priorities
                             .iter()
@@ -2816,7 +3050,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                         ui.label(
                             RichText::new("Исполнитель")
                                 .font(regular(12.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                         let selected = dictionaries
                             .users
@@ -2840,7 +3074,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
+                        ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED()));
                         ui.add(
                             egui::TextEdit::singleline(&mut model.form.deadline)
                                 .desired_width(140.0)
@@ -2849,12 +3083,12 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                         ui.label(
                             RichText::new("можно оставить пустым")
                                 .font(regular(11.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                     });
                     ui.add_space(6.0);
 
-                    ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED));
+                    ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED()));
                     ui.add(
                         egui::TextEdit::singleline(&mut model.form.summary)
                             .desired_width(ui.available_width())
@@ -2862,7 +3096,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     );
                     ui.add_space(6.0);
 
-                    ui.label(RichText::new("Описание").font(regular(12.0)).color(MUTED));
+                    ui.label(RichText::new("Описание").font(regular(12.0)).color(MUTED()));
                     let width = ui.available_width();
                     let height = ui.available_height().max(120.0);
                     ui.add_sized(

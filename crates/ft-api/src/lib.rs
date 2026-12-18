@@ -10,11 +10,13 @@
 
 pub mod auth;
 mod client;
+mod cloud;
 mod convert;
 mod credentials;
 mod directory;
 mod dto;
 mod error;
+mod organizations;
 mod query;
 mod transport;
 mod ureq_transport;
@@ -22,9 +24,11 @@ pub mod write;
 
 pub use auth::{AccessToken, AuthError, OauthClient, OauthConfig, PkceCode};
 pub use client::{IssuePage, TrackerClient, EXPAND_DECORATION};
+pub use cloud::CloudClient;
 pub use credentials::{Credentials, OrgKind, Organization, Token};
-pub use directory::{DirectoryClient, DirectoryOrganization};
+pub use directory::DirectoryClient;
 pub use error::ApiError;
+pub use organizations::FoundOrganization;
 pub use query::IssueQuery;
 pub use transport::{
     HttpRequest, HttpResponse, HttpTransport, Method, RateLimiter, RequestClass, TransportError,

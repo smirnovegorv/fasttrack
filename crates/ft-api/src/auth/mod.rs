@@ -15,7 +15,10 @@ mod oauth;
 mod pkce;
 
 pub use loopback::{Callback, LoopbackServer, Verdict, CALLBACK_PATH, DEFAULT_PORTS};
-pub use oauth::{AccessToken, OauthClient, OauthConfig, VERIFICATION_REDIRECT};
+pub use oauth::{
+    AccessToken, OauthClient, OauthConfig, VERIFICATION_REDIRECT, YANDEX_CLOUD_CLIENT_ID,
+    YANDEX_CLOUD_REDIRECT,
+};
 pub use pkce::PkceCode;
 
 use thiserror::Error;

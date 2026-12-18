@@ -275,6 +275,63 @@ POST https://tracker.yandex.ru/gateway/hi-there/root/tracker/listOrganizations
 этот адрес отвечает `401 {"code":"NEED_RESET"}`: шлюзу нужна сессионная кука,
 а не токен. Для клиента он недоступен.
 
+### Старый обмен OAuth → IAM для облачных организаций не работает
+
+Список облачных организаций умеет Cloud Organization API:
+
+```
+POST https://iam.api.cloud.yandex.net/iam/v1/tokens
+GET https://organization-manager.api.cloud.yandex.net/organization-manager/v1/organizations
+```
+
+Обычно OAuth-токен меняют на IAM-токен первым запросом, но с 1 июня 2026
+Yandex Cloud не принимает новые OAuth-токены, выданные через Яндекс ID.
+Проверено после добавления приложению права `cloud:auth` и повторного входа:
+
+```json
+400 {"code":3, "message":"OAuth token for user '…', issued after '2026-06-01', is not supported for IAM token exchange"}
+```
+
+Старые токены, выданные до этой даты, ещё работают до окончания срока, но
+право `cloud:auth` в них добавить нельзя — оно выдаётся только при новом входе.
+
+### Облачные организации через вход Yandex Cloud CLI получить можно
+
+Вместо старого обмена Yandex Cloud теперь предлагает браузерный вход через
+`auth.yandex.cloud` — так аутентифицируется и сам `yc init`. Для аккаунта на
+Яндексе используется публичный клиент `yc.oauth.public-sdk`, PKCE и локальный
+возврат на `http://127.0.0.1:42121/auth/callback` (порт можно взять из
+`redirect_uri` в ссылке `yc init`). Проверено вживую:
+
+```text
+GET  https://auth.yandex.cloud/oauth/authorize
+     ?response_type=code&client_id=yc.oauth.public-sdk
+     &code_challenge_method=S256&redirect_uri=http://127.0.0.1:42121/auth/callback
+     &scope=openid&state=...
+POST https://auth.yandex.cloud/oauth/token
+     grant_type=authorization_code&client_id=yc.oauth.public-sdk&code=...
+```
+
+Ответ токена содержит `access_token`, `id_token`, `expires_in` (около 43200
+секунд, 12 часов). В заголовке `Authorization: Bearer <access_token>` он
+подходит для Organization Manager API:
+
+```
+GET https://organization-manager.api.cloud.yandex.net/organization-manager/v1/organizations
+```
+
+Проверено: вернулись все пять облачных организаций пользователя, включая
+`organization-rocketgroup`; `id_token` в качестве Bearer не принимается
+(`401 UNAUTHENTICATED`). Refresh-токен в базовом обмене не выдаётся: для него
+нужны разрешение на уровне организации и DPoP. Без него через 12 часов нужен
+повторный браузерный вход.
+
+В FastTracker этот вход встроен в пункт меню «Найти облачные организации
+Yandex Cloud…». IAM-токен хранится в Windows Credential Manager (`FastTracker` /
+`cloud-token`) вместе со сроком. Пока он действует, при запуске облачные
+организации обновляются без браузера; после истечения сохранённый список
+остаётся, а вход запрашивается заново. Ручной ввод идентификатора сохранён.
+
 ### Список организаций умеет Яндекс 360 API
 
 ```
@@ -298,12 +355,12 @@ Authorization: OAuth <токен>
 его не отдаёт. Проверено на rocketgroup: `X-Org-ID: 100077390` (числовой id той
 же организации) → 403, `X-Cloud-Org-ID: bpfao0mqohdbr61ib8bb` → 200.
 
-### Что из этого следует для клиента
+### Что хранит клиент
 
 - Организации Яндекс 360 можно показывать списком, если токену выдано
   `directory:read_organization`.
-- Облачную организацию можно добавить только по идентификатору `bpf...`,
-  который вводится один раз вручную.
+- Облачные организации находятся отдельным входом в Yandex Cloud и
+  дописываются к списку; ручной ввод идентификатора остаётся запасным путём.
 - Сохранённые организации переключаются мгновенно: это смена заголовка,
   токен принадлежит пользователю и работает во всех его организациях.
 

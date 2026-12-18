@@ -5,7 +5,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Sense, Vec2};
 use ft_core::User;
 
 use crate::theme::{
-    ACCENT, ACCENT_HOVER, BG, BORDER, DANGER, DANGER_BG, GHOST, MUTED, PANEL, TEXT,
+    ACCENT, ACCENT_HOVER, ACCENT_SOFT, BG, BORDER, DANGER, DANGER_BG, GHOST, MUTED, ON_ACCENT,
+    PANEL, SUCCESS, TEXT, WARNING,
 };
 
 /// Заголовок приложения на экране входа.
@@ -13,13 +14,13 @@ pub fn brand(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(10), ACCENT);
+            .rect_filled(rect, egui::CornerRadius::same(10), ACCENT());
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
             "FT",
             FontId::proportional(15.0),
-            Color32::WHITE,
+            ON_ACCENT(),
         );
 
         ui.add_space(4.0);
@@ -28,12 +29,12 @@ pub fn brand(ui: &mut egui::Ui) {
                 egui::RichText::new("FastTracker")
                     .font(egui::FontId::proportional(20.0))
                     .strong()
-                    .color(TEXT),
+                    .color(TEXT()),
             );
             ui.label(
                 egui::RichText::new("Клиент Яндекс Трекера")
                     .font(egui::FontId::proportional(12.0))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         });
     });
@@ -122,7 +123,7 @@ pub fn assignee_combo(
                     ui.label(
                         egui::RichText::new("Работают на этой доске")
                             .font(crate::theme::regular(10.5))
-                            .color(crate::theme::MUTED),
+                            .color(crate::theme::MUTED()),
                     );
                 }
                 if !here && !shown_others {
@@ -130,7 +131,7 @@ pub fn assignee_combo(
                     ui.label(
                         egui::RichText::new("Остальные сотрудники")
                             .font(crate::theme::regular(10.5))
-                            .color(crate::theme::MUTED),
+                            .color(crate::theme::MUTED()),
                     );
                 }
 
@@ -147,7 +148,7 @@ pub fn assignee_combo(
             ui.label(
                 egui::RichText::new("Никого не нашли")
                     .font(crate::theme::regular(11.5))
-                    .color(crate::theme::MUTED),
+                    .color(crate::theme::MUTED()),
             );
         });
 
@@ -162,11 +163,11 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> bool {
     let width = ui.available_width();
     let enabled = ui.is_enabled();
     let (fill, hover, color) = if enabled {
-        (ACCENT, ACCENT_HOVER, Color32::WHITE)
+        (ACCENT(), ACCENT_HOVER(), ON_ACCENT())
     } else {
         // egui гасит недоступные виджеты наполовину: сероватая подпись на
         // светлой подложке пропадала бы совсем, поэтому берём цвет текста.
-        (GHOST, GHOST, TEXT)
+        (GHOST(), GHOST(), TEXT())
     };
 
     ui.scope(|ui| {
@@ -200,10 +201,10 @@ pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
     let button = egui::Button::new(
         egui::RichText::new(text)
             .font(egui::FontId::proportional(13.0))
-            .color(TEXT),
+            .color(TEXT()),
     )
-    .fill(GHOST)
-    .stroke(egui::Stroke::new(1.0, BORDER))
+    .fill(GHOST())
+    .stroke(egui::Stroke::new(1.0, BORDER()))
     .corner_radius(egui::CornerRadius::same(8))
     .min_size(Vec2::new(width, 34.0));
 
@@ -219,14 +220,10 @@ pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str, width: f32) -> 
     let hovered = response.hovered();
 
     let (fill, color, stroke) = match (selected, hovered) {
-        (true, true) => (ACCENT_HOVER, Color32::WHITE, egui::Stroke::NONE),
-        (true, false) => (ACCENT, Color32::WHITE, egui::Stroke::NONE),
-        (false, true) => (
-            Color32::from_rgb(0xF3, 0xF7, 0xFF),
-            ACCENT,
-            egui::Stroke::new(1.0, ACCENT),
-        ),
-        (false, false) => (GHOST, MUTED, egui::Stroke::new(1.0, BORDER)),
+        (true, true) => (ACCENT_HOVER(), ON_ACCENT(), egui::Stroke::NONE),
+        (true, false) => (ACCENT(), ON_ACCENT(), egui::Stroke::NONE),
+        (false, true) => (ACCENT_SOFT(), ACCENT(), egui::Stroke::new(1.0, ACCENT())),
+        (false, false) => (GHOST(), MUTED(), egui::Stroke::new(1.0, BORDER())),
     };
 
     if hovered {
@@ -256,7 +253,7 @@ pub fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .font(egui::FontId::proportional(12.0))
-            .color(MUTED),
+            .color(MUTED()),
     );
 }
 
@@ -275,9 +272,9 @@ pub fn field(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) 
 /// Плашка с сообщением: ошибка или пояснение.
 pub fn notice(ui: &mut egui::Ui, text: &str, danger: bool) {
     let (fill, color) = if danger {
-        (DANGER_BG, DANGER)
+        (DANGER_BG(), DANGER())
     } else {
-        (GHOST, MUTED)
+        (GHOST(), MUTED())
     };
 
     egui::Frame::NONE
@@ -299,22 +296,40 @@ pub fn footnote(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .font(egui::FontId::proportional(11.0))
-            .color(MUTED),
+            .color(MUTED()),
     );
 }
 
 /// Устойчивый цвет по имени: один и тот же человек всегда одного цвета.
 fn color_for(name: &str) -> Color32 {
-    const PALETTE: [Color32; 6] = [
+    // Цвета подобраны так, чтобы инициалы читались: на светлой теме они
+    // белые, на тёмной — тёмные, а в контрастной схеме берётся акцент.
+    const LIGHT: [Color32; 6] = [
         Color32::from_rgb(0x2F, 0x6F, 0xED),
-        Color32::from_rgb(0x1E, 0x9E, 0x62),
-        Color32::from_rgb(0xC2, 0x7B, 0x0E),
-        Color32::from_rgb(0x8B, 0x5C, 0xF6),
-        Color32::from_rgb(0xDE, 0x35, 0x35),
-        Color32::from_rgb(0x0E, 0x9A, 0xA8),
+        Color32::from_rgb(0x18, 0x7A, 0x50),
+        Color32::from_rgb(0x9A, 0x5A, 0x00),
+        Color32::from_rgb(0x6D, 0x46, 0xD9),
+        Color32::from_rgb(0xC0, 0x39, 0x39),
+        Color32::from_rgb(0x0B, 0x7A, 0x86),
     ];
+    const DARK: [Color32; 6] = [
+        Color32::from_rgb(0x79, 0xA6, 0xFF),
+        Color32::from_rgb(0x4C, 0xC3, 0x8A),
+        Color32::from_rgb(0xE0, 0xA3, 0x3A),
+        Color32::from_rgb(0xB7, 0x9C, 0xFF),
+        Color32::from_rgb(0xF0, 0x71, 0x71),
+        Color32::from_rgb(0x4C, 0xC9, 0xD4),
+    ];
+    if crate::theme::is_high_contrast() {
+        return ACCENT();
+    }
+    let palette = if crate::theme::is_dark() {
+        &DARK
+    } else {
+        &LIGHT
+    };
     let sum: u32 = name.bytes().map(u32::from).sum();
-    PALETTE[(sum as usize) % PALETTE.len()]
+    palette[(sum as usize) % palette.len()]
 }
 
 /// Кружок с аватаркой, а без неё — с инициалами.
@@ -323,6 +338,20 @@ fn color_for(name: &str) -> Color32 {
 /// чтобы карточка не ждала загрузку.
 pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32, texture: Option<&egui::TextureHandle>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_avatar(ui, rect, user, texture);
+}
+
+/// Рисует аватар в заданном прямоугольнике.
+///
+/// Отдельно от [`avatar`], чтобы кнопка аккаунта сама распоряжалась
+/// раскладкой и могла поставить круг в нужное место кнопки.
+pub fn paint_avatar(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    user: &User,
+    texture: Option<&egui::TextureHandle>,
+) {
+    let size = rect.width().min(rect.height());
 
     if let Some(texture) = texture {
         let image =
@@ -340,8 +369,124 @@ pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32, texture: Option<&egui::
         Align2::CENTER_CENTER,
         user.initials(),
         FontId::proportional(size * 0.42),
-        Color32::WHITE,
+        ON_ACCENT(),
     );
+}
+
+/// Заглушка аватарки, пока `myself` не загружен: силуэт человека.
+fn paint_account_placeholder(painter: &egui::Painter, rect: egui::Rect) {
+    let color = MUTED();
+    let center = rect.center();
+    painter.circle_filled(
+        egui::pos2(center.x, center.y - rect.height() * 0.12),
+        rect.width() * 0.15,
+        color,
+    );
+    let shoulders = egui::Rect::from_center_size(
+        egui::pos2(center.x, center.y + rect.height() * 0.17),
+        Vec2::new(rect.width() * 0.5, rect.height() * 0.22),
+    );
+    painter.rect_filled(shoulders, egui::CornerRadius::same(4), color);
+}
+
+/// Кнопка аккаунта в шапке: аватар, имя и шеврон.
+///
+/// Ответ нужен, чтобы привязать кнопке всплывающее меню (см. [`account_menu`]).
+/// Имя обрезается по ширине: длинная подпись не должна растягивать шапку.
+pub fn account_button(
+    ui: &mut egui::Ui,
+    user: Option<&User>,
+    texture: Option<&egui::TextureHandle>,
+) -> egui::Response {
+    const AVATAR: f32 = 24.0;
+    const MAX_NAME: f32 = 150.0;
+
+    let name = user.map_or("Аккаунт", |user| user.display.as_str());
+    let font = crate::theme::regular(12.5);
+    let mut galley = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font.clone(), TEXT());
+    if galley.size().x > MAX_NAME {
+        // Длинное имя обрезаем по буквам: многоточие лучше обрыва.
+        let mut shortened = String::new();
+        for character in name.chars() {
+            let mut candidate = shortened.clone();
+            candidate.push(character);
+            candidate.push('…');
+            let measured = ui.painter().layout_no_wrap(candidate, font.clone(), TEXT());
+            if measured.size().x > MAX_NAME {
+                break;
+            }
+            shortened.push(character);
+        }
+        shortened.push('…');
+        galley = ui.painter().layout_no_wrap(shortened, font, TEXT());
+    }
+
+    let padding = 6.0;
+    let gap = 6.0;
+    let chevron = 8.0;
+    let width = padding + AVATAR + gap + galley.size().x + 6.0 + chevron + padding;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hovered = response.hovered();
+
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(8), BG());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let avatar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + padding, rect.center().y - AVATAR / 2.0),
+        Vec2::splat(AVATAR),
+    );
+    match user {
+        Some(user) => paint_avatar(ui, avatar_rect, user, texture),
+        None => paint_account_placeholder(ui.painter(), avatar_rect),
+    }
+
+    ui.painter().galley(
+        egui::pos2(
+            avatar_rect.right() + gap,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        TEXT(),
+    );
+
+    // Шеврон рисуем линиями: символа стрелки может не быть в шрифте.
+    let chevron_center = egui::pos2(rect.right() - padding - chevron / 2.0, rect.center().y);
+    let stroke = egui::Stroke::new(1.2, MUTED());
+    ui.painter().line_segment(
+        [
+            egui::pos2(chevron_center.x - 3.0, chevron_center.y - 1.5),
+            egui::pos2(chevron_center.x, chevron_center.y + 1.5),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(chevron_center.x, chevron_center.y + 1.5),
+            egui::pos2(chevron_center.x + 3.0, chevron_center.y - 1.5),
+        ],
+        stroke,
+    );
+
+    response
+}
+
+/// Кнопка аккаунта с всплывающим меню.
+pub fn account_menu(
+    ui: &mut egui::Ui,
+    user: Option<&User>,
+    texture: Option<&egui::TextureHandle>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let response = account_button(ui, user, texture).on_hover_text("Меню аккаунта");
+    let _ = egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(230.0);
+        add_contents(ui);
+    });
 }
 
 /// Цвет приоритета по ключу Трекера.
@@ -350,10 +495,10 @@ pub fn avatar(ui: &mut egui::Ui, user: &User, size: f32, texture: Option<&egui::
 /// minimal, trivial.
 pub fn priority_color(key: &str) -> Color32 {
     match key {
-        "blocker" | "critical" => Color32::from_rgb(0xDE, 0x35, 0x35),
-        "important" => Color32::from_rgb(0xE8, 0x84, 0x1B),
-        "normal" => Color32::from_rgb(0x2F, 0x6F, 0xED),
-        _ => Color32::from_rgb(0x94, 0x9E, 0xAD),
+        "blocker" | "critical" => DANGER(),
+        "important" => WARNING(),
+        "normal" => ACCENT(),
+        _ => MUTED(),
     }
 }
 
@@ -368,6 +513,8 @@ pub enum Icon {
     Reload,
     /// Меню приложения: три горизонтальные полосы.
     Menu,
+    /// Уведомления: колокольчик.
+    Bell,
     /// Меню строки: три точки.
     Dots,
     /// Свернуть колонку: две стрелки внутрь.
@@ -379,6 +526,38 @@ pub enum Icon {
 /// Кнопка-значок размером со строку текста.
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
     icon_response(ui, icon).on_hover_text(tooltip).clicked()
+}
+
+/// Надпись на бейдже уведомлений: больше 99 показываем «99+», чтобы бейдж
+/// не растягивался.
+fn unread_badge(unread: usize) -> String {
+    if unread > 99 {
+        "99+".to_owned()
+    } else {
+        unread.to_string()
+    }
+}
+
+/// Кнопка уведомлений: колокольчик со счётчиком непрочитанных.
+///
+/// Счётчик — акцентный бейдж в правом верхнем углу; при нуле его нет.
+pub fn bell_button(ui: &mut egui::Ui, unread: usize, tooltip: &str) -> bool {
+    let response = icon_response(ui, Icon::Bell);
+    if unread > 0 {
+        let galley = ui.painter().layout_no_wrap(
+            unread_badge(unread),
+            FontId::proportional(9.5),
+            ON_ACCENT(),
+        );
+        let size = egui::vec2((galley.size().x + 6.0).max(14.0), 14.0);
+        let center = egui::pos2(response.rect.right() - 5.0, response.rect.top() + 5.0);
+        let badge = egui::Rect::from_center_size(center, size);
+        ui.painter()
+            .rect_filled(badge, egui::CornerRadius::same(7), ACCENT());
+        ui.painter()
+            .galley(badge.center() - galley.size() / 2.0, galley, ON_ACCENT());
+    }
+    response.on_hover_text(tooltip).clicked()
 }
 
 /// Кнопка с меню: значок рисуем сами, меню — стандартное всплывающее.
@@ -447,7 +626,7 @@ pub fn github_button(ui: &mut egui::Ui, label: &str) -> bool {
         texture.id(),
         Vec2::splat(18.0),
     ))
-    .tint(TEXT);
+    .tint(TEXT());
 
     ui.add(egui::Button::image_and_text(
         image,
@@ -463,11 +642,11 @@ fn icon_response(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
 
     if hovered {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), BG);
+            .rect_filled(rect, egui::CornerRadius::same(6), BG());
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let color = if hovered { ACCENT } else { MUTED };
+    let color = if hovered { ACCENT() } else { MUTED() };
     paint_icon(ui.painter(), icon, rect, color);
 
     response
@@ -491,6 +670,35 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: 
                     egui::Stroke::new(1.6, color),
                 );
             }
+        }
+        Icon::Bell => {
+            // Купол — верхняя половина окружности, бока опущены к основанию,
+            // снизу язычок. Совсем без заливки: на 12 пикселях контур читается
+            // лучше силуэта.
+            let center = inner.center();
+            let radius = inner.width() * 0.28;
+            let dome = egui::pos2(center.x, inner.top() + 1.5 + radius);
+            let base = inner.bottom() - 1.5;
+
+            let steps = 16;
+            let mut points: Vec<egui::Pos2> = (0..=steps)
+                .map(|step| {
+                    let angle =
+                        std::f32::consts::PI + std::f32::consts::PI * step as f32 / steps as f32;
+                    dome + egui::vec2(angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            points.push(egui::pos2(dome.x + radius, base));
+            points.push(egui::pos2(dome.x - radius, base));
+            painter.add(egui::Shape::closed_line(points, stroke));
+
+            // Основание с небольшим выступом и язычок снизу.
+            let lip = egui::Rect::from_min_max(
+                egui::pos2(center.x - radius - 1.5, base - 1.0),
+                egui::pos2(center.x + radius + 1.5, base + 0.6),
+            );
+            painter.rect_filled(lip, egui::CornerRadius::same(1), color);
+            painter.circle_filled(egui::pos2(center.x, base + 2.6), 1.4, color);
         }
         Icon::Dots => {
             for step in -1..=1 {
@@ -533,7 +741,7 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: 
             );
 
             let front = egui::Rect::from_min_size(inner.min, inner.size() - Vec2::splat(3.5));
-            painter.rect_filled(front, egui::CornerRadius::same(2), PANEL);
+            painter.rect_filled(front, egui::CornerRadius::same(2), PANEL());
             painter.rect_stroke(
                 front,
                 egui::CornerRadius::same(2),
@@ -633,11 +841,11 @@ pub fn mcp_button(ui: &mut egui::Ui, status: crate::mcp::McpStatus) -> egui::Res
     let painter = ui.painter();
 
     if hovered {
-        painter.rect_filled(rect, egui::CornerRadius::same(6), BG);
+        painter.rect_filled(rect, egui::CornerRadius::same(6), BG());
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let color = if hovered { ACCENT } else { MUTED };
+    let color = if hovered { ACCENT() } else { MUTED() };
     let stroke = egui::Stroke::new(1.2, color);
 
     // Корпус разъёма и два контакта сверху.
@@ -660,12 +868,12 @@ pub fn mcp_button(ui: &mut egui::Ui, status: crate::mcp::McpStatus) -> egui::Res
     }
 
     let dot_color = match status {
-        McpStatus::Off => Color32::from_rgb(196, 84, 74),
-        McpStatus::Running => Color32::from_rgb(72, 176, 104),
-        McpStatus::Failed => Color32::from_rgb(212, 166, 62),
+        McpStatus::Off => DANGER(),
+        McpStatus::Running => SUCCESS(),
+        McpStatus::Failed => WARNING(),
     };
     let dot = egui::pos2(rect.max.x - 4.0, rect.max.y - 4.0);
-    painter.circle_filled(dot, 3.6, BG);
+    painter.circle_filled(dot, 3.6, BG());
     painter.circle_filled(dot, 2.8, dot_color);
 
     response
@@ -673,12 +881,12 @@ pub fn mcp_button(ui: &mut egui::Ui, status: crate::mcp::McpStatus) -> egui::Res
 
 pub fn status_color(category: Option<&str>) -> Color32 {
     match category {
-        Some("inProgress") => ACCENT,
-        Some("paused") => Color32::from_rgb(0xB0, 0x7A, 0x00),
-        Some("done") => Color32::from_rgb(0x1E, 0x9E, 0x62),
-        Some("cancelled") => Color32::from_rgb(0xC0, 0x39, 0x39),
-        Some("new") | None => Color32::from_rgb(0x5C, 0x6B, 0x85),
-        Some(_) => MUTED,
+        Some("inProgress") => ACCENT(),
+        Some("paused") => WARNING(),
+        Some("done") => SUCCESS(),
+        Some("cancelled") => DANGER(),
+        Some("new") | None => MUTED(),
+        Some(_) => MUTED(),
     }
 }
 
@@ -720,7 +928,7 @@ mod tests {
         assert_ne!(status_color(Some("inProgress")), status_color(Some("done")));
         assert_ne!(status_color(Some("done")), status_color(Some("cancelled")));
         assert_eq!(status_color(Some("new")), status_color(None));
-        assert_eq!(status_color(Some("странное")), MUTED);
+        assert_eq!(status_color(Some("странное")), MUTED());
     }
 
     #[test]
@@ -743,5 +951,12 @@ mod tests {
     #[test]
     fn priority_colors_differ() {
         assert_ne!(priority_color("critical"), priority_color("normal"));
+    }
+
+    #[test]
+    fn unread_badge_caps_at_99() {
+        assert_eq!(unread_badge(1), "1");
+        assert_eq!(unread_badge(99), "99");
+        assert_eq!(unread_badge(100), "99+");
     }
 }

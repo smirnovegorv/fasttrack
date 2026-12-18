@@ -81,7 +81,7 @@ pub fn window(ctx: &egui::Context, open: &mut bool, items: &[Notification]) -> P
                                 ui.label(
                                     RichText::new("Пока ничего нового")
                                         .font(regular(12.5))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 return;
                             }
@@ -93,7 +93,7 @@ pub fn window(ctx: &egui::Context, open: &mut bool, items: &[Notification]) -> P
                                     egui::Button::new(RichText::new(text).font(regular(12.0)))
                                         .wrap()
                                         .min_size(egui::vec2(width, 0.0))
-                                        .fill(if item.unread { GHOST } else { PANEL }),
+                                        .fill(if item.unread { GHOST() } else { PANEL() }),
                                 );
                                 if response.on_hover_text("Открыть задачу").clicked() {
                                     picked.open = Some(index);

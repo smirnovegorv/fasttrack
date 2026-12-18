@@ -11,6 +11,12 @@ use crate::transport::{HttpRequest, HttpTransport, Method, RequestClass};
 
 pub const YANDEX_AUTHORIZE: &str = "https://oauth.yandex.ru/authorize";
 pub const YANDEX_TOKEN: &str = "https://oauth.yandex.ru/token";
+pub const YANDEX_CLOUD_AUTHORIZE: &str = "https://auth.yandex.cloud/oauth/authorize";
+pub const YANDEX_CLOUD_TOKEN: &str = "https://auth.yandex.cloud/oauth/token";
+/// Публичный клиент Yandex Cloud CLI: так `yc init` получает IAM-токен.
+pub const YANDEX_CLOUD_CLIENT_ID: &str = "yc.oauth.public-sdk";
+/// Адрес возврата, который Yandex Cloud CLI указывает при входе.
+pub const YANDEX_CLOUD_REDIRECT: &str = "http://127.0.0.1:42121/auth/callback";
 
 /// Адрес, на который Яндекс возвращает пользователя, показывая токен
 /// для ручного входа.
@@ -21,6 +27,9 @@ pub struct OauthConfig {
     pub client_id: String,
     pub authorize_url: String,
     pub token_url: String,
+    /// Права, которые запрашиваются у OAuth-сервера. `None` — права,
+    /// указанные при регистрации приложения.
+    pub scope: Option<String>,
 }
 
 impl OauthConfig {
@@ -30,6 +39,18 @@ impl OauthConfig {
             client_id: client_id.into(),
             authorize_url: YANDEX_AUTHORIZE.to_owned(),
             token_url: YANDEX_TOKEN.to_owned(),
+            scope: None,
+        }
+    }
+
+    /// Настройки входа в Yandex Cloud через тот же OAuth-сервер, который
+    /// использует `yc init`. Access token такого входа — IAM-токен.
+    pub fn yandex_cloud() -> Self {
+        Self {
+            client_id: YANDEX_CLOUD_CLIENT_ID.to_owned(),
+            authorize_url: YANDEX_CLOUD_AUTHORIZE.to_owned(),
+            token_url: YANDEX_CLOUD_TOKEN.to_owned(),
+            scope: Some("openid".to_owned()),
         }
     }
 }
@@ -61,14 +82,18 @@ impl<T: HttpTransport> OauthClient<T> {
     /// `state` и `challenge` подставляет вызывающая сторона: первый защищает
     /// от подмены ответа, второй — от перехвата кода (PKCE).
     pub fn authorize_url(&self, redirect_uri: &str, state: &str, challenge: &str) -> String {
-        let query = Serializer::new(String::new())
+        let mut serializer = Serializer::new(String::new());
+        serializer
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.config.client_id)
             .append_pair("redirect_uri", redirect_uri)
             .append_pair("state", state)
             .append_pair("code_challenge", challenge)
-            .append_pair("code_challenge_method", "S256")
-            .finish();
+            .append_pair("code_challenge_method", "S256");
+        if let Some(scope) = &self.config.scope {
+            serializer.append_pair("scope", scope);
+        }
+        let query = serializer.finish();
 
         format!("{}?{query}", self.config.authorize_url)
     }
@@ -78,11 +103,15 @@ impl<T: HttpTransport> OauthClient<T> {
     /// Резервный способ входа: пользователь копирует токен и вставляет его
     /// в приложение. Полезно, когда браузер открыть нельзя.
     pub fn token_page_url(&self) -> String {
-        let query = Serializer::new(String::new())
+        let mut serializer = Serializer::new(String::new());
+        serializer
             .append_pair("response_type", "token")
             .append_pair("client_id", &self.config.client_id)
-            .append_pair("redirect_uri", VERIFICATION_REDIRECT)
-            .finish();
+            .append_pair("redirect_uri", VERIFICATION_REDIRECT);
+        if let Some(scope) = &self.config.scope {
+            serializer.append_pair("scope", scope);
+        }
+        let query = serializer.finish();
 
         format!("{}?{query}", self.config.authorize_url)
     }
@@ -241,6 +270,42 @@ mod tests {
         assert!(pairs.contains(&("response_type".into(), "token".into())));
         assert!(pairs.contains(&("client_id".into(), "client-123".into())));
         assert!(pairs.contains(&("redirect_uri".into(), VERIFICATION_REDIRECT.into())));
+    }
+
+    #[test]
+    fn yandex_cloud_authorize_asks_for_openid() {
+        let client = OauthClient::new(FakeTransport::new(200, "{}"), OauthConfig::yandex_cloud());
+        let url = client.authorize_url(
+            "http://127.0.0.1:42121/auth/callback",
+            "state-1",
+            "challenge-1",
+        );
+        let pairs = params(&url);
+
+        assert!(url.starts_with(YANDEX_CLOUD_AUTHORIZE));
+        assert!(pairs.contains(&("client_id".into(), YANDEX_CLOUD_CLIENT_ID.into())));
+        assert!(pairs.contains(&("scope".into(), "openid".into())));
+        assert!(pairs.contains(&(
+            "redirect_uri".into(),
+            "http://127.0.0.1:42121/auth/callback".into()
+        )));
+    }
+
+    #[test]
+    fn yandex_cloud_exchanges_code_at_cloud_endpoint() {
+        let transport = FakeTransport::new(200, r#"{"access_token":"iam-1","expires_in":43200}"#);
+        let probe = transport.clone();
+        let token = OauthClient::new(transport, OauthConfig::yandex_cloud())
+            .exchange_code(
+                "code-1",
+                "verifier-1",
+                "http://127.0.0.1:42121/auth/callback",
+            )
+            .expect("IAM-токен получен");
+
+        assert_eq!(token.token.expose(), "iam-1");
+        assert_eq!(token.expires_in, Some(Duration::from_secs(43200)));
+        assert_eq!(probe.last().url, YANDEX_CLOUD_TOKEN);
     }
 
     #[test]

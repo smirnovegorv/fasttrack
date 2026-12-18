@@ -27,6 +27,7 @@ pub fn run() {
     // Хранилище учётных данных не лежит на диске в виде файлов каталога,
     // поэтому его чистим отдельно.
     crate::secret::clear();
+    crate::secret::clear_cloud_token();
     crate::secret::clear_mcp_token();
     ft_log::info("uninstall", "удаление: данные очищены");
 }

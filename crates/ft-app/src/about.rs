@@ -104,11 +104,11 @@ pub fn window(ctx: &egui::Context, open: &mut bool) -> Vec<AboutAction> {
         .show(ctx, |ui| {
             ui.set_width(440.0);
 
-            ui.label(RichText::new("FastTracker").font(bold(20.0)).color(TEXT));
+            ui.label(RichText::new("FastTracker").font(bold(20.0)).color(TEXT()));
             ui.label(
                 RichText::new("Нативный клиент Яндекс Трекера")
                     .font(regular(11.5))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
             ui.add_space(10.0);
 
@@ -117,23 +117,23 @@ pub fn window(ctx: &egui::Context, open: &mut bool) -> Vec<AboutAction> {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for (name, value) in rows() {
-                        ui.label(RichText::new(name).font(regular(11.5)).color(MUTED));
-                        ui.label(RichText::new(value).font(mono(11.5)).color(TEXT));
+                        ui.label(RichText::new(name).font(regular(11.5)).color(MUTED()));
+                        ui.label(RichText::new(value).font(mono(11.5)).color(TEXT()));
                         ui.end_row();
                     }
                 });
 
             ui.add_space(10.0);
             ui.separator();
-            ui.label(RichText::new("Папки").font(bold(12.0)).color(TEXT));
+            ui.label(RichText::new("Папки").font(bold(12.0)).color(TEXT()));
 
             for (name, path) in folders() {
                 let Some(path) = path else {
                     continue;
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).font(regular(11.5)).color(MUTED));
-                    ui.label(RichText::new(shorten(&path)).font(mono(10.5)).color(TEXT))
+                    ui.label(RichText::new(name).font(regular(11.5)).color(MUTED()));
+                    ui.label(RichText::new(shorten(&path)).font(mono(10.5)).color(TEXT()))
                         .on_hover_text(path.display().to_string());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui

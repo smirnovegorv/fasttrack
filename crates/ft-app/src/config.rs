@@ -135,6 +135,23 @@ pub enum SavedSortKey {
     Priority,
 }
 
+/// Выбранная тема оформления.
+///
+/// По умолчанию приложение следует теме Windows. Имена значений фиксированы
+/// в файле настроек: переименование сделает выбор неизвестным, и тема снова
+/// станет системной.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedTheme {
+    /// Как в Windows: светлая или тёмная; контрастная схема важнее выбора.
+    #[default]
+    System,
+    /// Всегда светлая.
+    Light,
+    /// Всегда тёмная.
+    Dark,
+}
+
 /// Состояние отображения доски: порядок карточек и свёрнутые колонки.
 ///
 /// Хранится для каждой доски отдельно: колонки у досок разные, и свернуть
@@ -205,6 +222,9 @@ pub struct Config {
     /// Включён ли MCP-сервер при запуске.
     #[serde(default)]
     pub mcp_enabled: bool,
+    /// Тема интерфейса: системная, светлая или тёмная.
+    #[serde(default)]
+    pub theme: SavedTheme,
     /// Порт MCP-сервера. `None` — порт по умолчанию.
     #[serde(default)]
     pub mcp_port: Option<u16>,
@@ -644,6 +664,33 @@ mod tests {
     }
 
     #[test]
+    fn theme_defaults_to_system_and_roundtrips() {
+        assert_eq!(Config::default().theme, SavedTheme::System);
+        assert_eq!(
+            serde_json::to_string(&SavedTheme::System).expect("сериализуется"),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SavedTheme::Light).expect("сериализуется"),
+            "\"light\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SavedTheme::Dark).expect("сериализуется"),
+            "\"dark\"",
+            "имя темы фиксировано в файле настроек"
+        );
+
+        let path = temp_path("theme");
+        let config = Config {
+            theme: SavedTheme::Dark,
+            ..Config::default()
+        };
+        config.save(&path).expect("сохранено");
+        assert_eq!(Config::load(&path).theme, SavedTheme::Dark);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn config_from_previous_version_still_loads() {
         let path = temp_path("old");
         std::fs::write(&path, r#"{"board":5,"board_name":"Доска"}"#).expect("файл записан");
@@ -656,6 +703,11 @@ mod tests {
         assert!(
             config.board_views.is_empty(),
             "состояние доски ещё не писали"
+        );
+        assert_eq!(
+            config.theme,
+            SavedTheme::System,
+            "без сохранённого выбора тема системная"
         );
         std::fs::remove_file(&path).ok();
     }

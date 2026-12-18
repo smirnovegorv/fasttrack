@@ -65,14 +65,15 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
         }
         Block::Quote(inner) => {
             return Frame::NONE
-                .fill(BG)
+                .fill(BG())
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let bar = Vec2::new(3.0, ui.available_height());
                         let (rect, _) = ui.allocate_exact_size(bar, Sense::hover());
-                        ui.painter().rect_filled(rect, CornerRadius::same(2), MUTED);
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(2), MUTED());
                         ui.vertical(|ui| blocks(ui, inner, context)).inner
                     })
                     .inner
@@ -81,11 +82,11 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
         }
         Block::Code(code) => {
             Frame::NONE
-                .fill(BG)
+                .fill(BG())
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(code).font(mono(12.0)).color(TEXT));
+                    ui.label(RichText::new(code).font(mono(12.0)).color(TEXT()));
                 });
         }
         Block::Rule => {
@@ -228,9 +229,9 @@ fn file_card(ui: &mut Ui, attachment: &Attachment, inline: &Inline) -> Option<u6
 
     let width = ui.available_width().min(460.0);
     let response = Frame::NONE
-        .fill(PANEL)
+        .fill(PANEL())
         .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, BORDER()))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width((width - 20.0).max(40.0));
@@ -239,7 +240,7 @@ fn file_card(ui: &mut Ui, attachment: &Attachment, inline: &Inline) -> Option<u6
                 crate::attachments::file_badge(ui, rect, &name);
                 ui.vertical(|ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(&name).font(regular(12.5)).color(TEXT))
+                        egui::Label::new(RichText::new(&name).font(regular(12.5)).color(TEXT()))
                             .truncate(),
                     );
                     ui.label(
@@ -249,7 +250,7 @@ fn file_card(ui: &mut Ui, attachment: &Attachment, inline: &Inline) -> Option<u6
                             crate::attachments::human_size(attachment.size)
                         ))
                         .font(regular(10.5))
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                 });
             });
@@ -299,7 +300,7 @@ fn list(
                 } else {
                     "•".to_owned()
                 };
-                ui.label(RichText::new(marker).font(regular(13.0)).color(MUTED));
+                ui.label(RichText::new(marker).font(regular(13.0)).color(MUTED()));
                 ui.vertical(|ui| inline(ui, &item.content, Style::body(), context))
                     .inner
             })
@@ -387,7 +388,7 @@ fn table(ui: &mut Ui, rows: &[Vec<Vec<Inline>>], context: &DescriptionContext<'_
         if row_index == 0 && rows.len() > 1 {
             ui.add_space(3.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(available, 1.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER());
             ui.add_space(3.0);
         }
     }
@@ -491,9 +492,9 @@ fn image(
 /// Заглушка на месте ещё не загруженной картинки.
 fn placeholder(ui: &mut Ui, alt: &str) {
     Frame::NONE
-        .fill(BG)
+        .fill(BG())
         .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, BORDER()))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -505,7 +506,7 @@ fn placeholder(ui: &mut Ui, alt: &str) {
                         alt
                     })
                     .font(regular(12.0))
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
             });
         });
@@ -535,7 +536,7 @@ impl Style {
             underline: false,
             strike: false,
             highlight: false,
-            color: TEXT,
+            color: TEXT(),
             code: false,
             file: false,
         }
@@ -568,7 +569,7 @@ impl Style {
         TextFormat {
             font_id: font,
             color: if self.code || self.file {
-                ACCENT
+                ACCENT()
             } else {
                 self.color
             },
@@ -584,11 +585,11 @@ impl Style {
                 Stroke::NONE
             },
             background: if self.code {
-                Color32::from_rgb(0xEC, 0xF0, 0xF7)
+                CODE_BG()
             } else if self.file {
-                Color32::from_rgb(0xEA, 0xEF, 0xF9)
+                FILE_BG()
             } else if self.highlight {
-                Color32::from_rgb(0xFF, 0xF3, 0xB8)
+                HIGHLIGHT_BG()
             } else {
                 Color32::TRANSPARENT
             },
@@ -627,7 +628,7 @@ fn inline(
     let galley = ui.painter().layout_job(job);
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::click());
 
-    ui.painter().galley(rect.min, galley.clone(), TEXT);
+    ui.painter().galley(rect.min, galley.clone(), TEXT());
 
     if response.hovered() && !(targets.links.is_empty() && targets.files.is_empty()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -687,7 +688,7 @@ fn append(
                         part,
                         0.0,
                         Style {
-                            color: ACCENT,
+                            color: ACCENT(),
                             underline: true,
                             ..style
                         }
@@ -787,7 +788,7 @@ fn append(
 
                 let start = *chars;
                 let link_style = Style {
-                    color: ACCENT,
+                    color: ACCENT(),
                     underline: true,
                     ..style
                 };
@@ -801,7 +802,7 @@ fn append(
                     // чтобы адрес не потерялся.
                     let start = *chars;
                     let link_style = Style {
-                        color: ACCENT,
+                        color: ACCENT(),
                         underline: true,
                         ..style
                     };

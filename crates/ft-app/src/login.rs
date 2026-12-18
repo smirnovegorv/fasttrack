@@ -16,6 +16,12 @@ use std::time::Duration;
 use ft_api::auth::{self, OauthClient, OauthConfig};
 use ft_api::{Token, UreqTransport};
 
+/// ClientID приложения, с которым FastTracker работает по умолчанию.
+///
+/// Пользователь видит его на экране входа и может заменить своим: чужому
+/// OAuth-приложению доверять не обязательно.
+pub const DEFAULT_CLIENT_ID: &str = "fa9d837afbeb4a02a2f511f781b0228c";
+
 /// Сколько ждём возврата браузера.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -60,8 +66,13 @@ pub struct ClientId {
 
 impl ClientId {
     /// Начальное состояние: в поле — значение из окружения, иначе из настроек.
+    /// Если не задано ни то, ни другое, подставляется ClientID приложения
+    /// FastTracker: при первом запуске вход работает без ручного ввода.
     pub fn new(saved: Option<String>, env: Option<String>) -> Self {
-        let draft = env.clone().or_else(|| saved.clone()).unwrap_or_default();
+        let draft = env
+            .clone()
+            .or_else(|| saved.clone())
+            .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_owned());
 
         Self {
             draft,
@@ -207,7 +218,8 @@ mod tests {
 
     #[test]
     fn blank_field_means_no_client_id() {
-        let client = ClientId::new(None, None);
+        let mut client = ClientId::new(None, None);
+        client.draft.clear();
         assert!(client.value().is_none());
 
         let mut client = ClientId::new(Some("старый".to_owned()), None);
@@ -223,6 +235,26 @@ mod tests {
         );
         assert_eq!(client.draft, "из-окружения");
         assert!(client.is_from_env());
+    }
+
+    #[test]
+    fn default_client_id_is_used_when_nothing_is_set() {
+        let client = ClientId::new(None, None);
+        assert_eq!(client.draft, DEFAULT_CLIENT_ID);
+        assert_eq!(client.value().as_deref(), Some(DEFAULT_CLIENT_ID));
+        assert!(!client.is_from_env());
+    }
+
+    #[test]
+    fn saved_or_env_client_id_wins_over_default() {
+        let saved = ClientId::new(Some("из-настроек".to_owned()), None);
+        assert_eq!(saved.value().as_deref(), Some("из-настроек"));
+
+        let env = ClientId::new(
+            Some("из-настроек".to_owned()),
+            Some("из-окружения".to_owned()),
+        );
+        assert_eq!(env.value().as_deref(), Some("из-окружения"));
     }
 
     #[test]

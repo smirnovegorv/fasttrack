@@ -15,6 +15,7 @@ const OPEN_MENU_ID: &str = "open";
 const JOURNAL_MENU_ID: &str = "journal";
 const ABOUT_MENU_ID: &str = "about";
 const SETTINGS_MENU_ID: &str = "settings";
+const SETTINGS_FOLDER_MENU_ID: &str = "settings_folder";
 const QUIT_MENU_ID: &str = "quit";
 const TOOLTIP: &str = "FastTracker";
 
@@ -36,6 +37,8 @@ pub enum TrayAction {
     Journal,
     /// Открыть окно «О программе».
     About,
+    /// Открыть окно настроек.
+    Settings,
     /// Открыть каталог настроек в проводнике.
     SettingsFolder,
     /// Закрыть приложение полностью.
@@ -84,7 +87,13 @@ impl Tray {
         let first_separator = PredefinedMenuItem::separator();
         let journal = MenuItem::with_id(JOURNAL_MENU_ID, "Журнал", true, None);
         let about = MenuItem::with_id(ABOUT_MENU_ID, "О программе", true, None);
-        let settings = MenuItem::with_id(SETTINGS_MENU_ID, "Открыть папку настроек", true, None);
+        let settings = MenuItem::with_id(SETTINGS_MENU_ID, "Настройки", true, None);
+        let settings_folder = MenuItem::with_id(
+            SETTINGS_FOLDER_MENU_ID,
+            "Открыть папку настроек",
+            true,
+            None,
+        );
         let second_separator = PredefinedMenuItem::separator();
         let quit = MenuItem::with_id(QUIT_MENU_ID, "Выход", true, None);
         menu.append_items(&[
@@ -93,6 +102,7 @@ impl Tray {
             &journal,
             &about,
             &settings,
+            &settings_folder,
             &second_separator,
             &quit,
         ])
@@ -132,6 +142,7 @@ impl Tray {
             journal,
             about,
             settings,
+            settings_folder,
             second_separator,
             quit,
         );
@@ -209,7 +220,8 @@ fn action_for_menu(id: &MenuId) -> Option<TrayAction> {
         OPEN_MENU_ID => Some(TrayAction::Open),
         JOURNAL_MENU_ID => Some(TrayAction::Journal),
         ABOUT_MENU_ID => Some(TrayAction::About),
-        SETTINGS_MENU_ID => Some(TrayAction::SettingsFolder),
+        SETTINGS_MENU_ID => Some(TrayAction::Settings),
+        SETTINGS_FOLDER_MENU_ID => Some(TrayAction::SettingsFolder),
         QUIT_MENU_ID => Some(TrayAction::Quit),
         _ => None,
     }
@@ -243,6 +255,10 @@ mod tests {
         );
         assert_eq!(
             action_for_menu(&MenuId(SETTINGS_MENU_ID.to_owned())),
+            Some(TrayAction::Settings)
+        );
+        assert_eq!(
+            action_for_menu(&MenuId(SETTINGS_FOLDER_MENU_ID.to_owned())),
             Some(TrayAction::SettingsFolder)
         );
         assert_eq!(

@@ -18,9 +18,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ft_api::auth::{self, OauthClient, OauthConfig, YANDEX_CLOUD_REDIRECT};
 use ft_api::{
-    Credentials, DirectoryClient, DirectoryOrganization, IssuePatch, IssueQuery, NewIssue, Token,
-    TrackerClient, TrackerWriter, UreqTransport, WriteAccess,
+    CloudClient, Credentials, DirectoryClient, FoundOrganization, IssuePatch, IssueQuery, NewIssue,
+    Token, TrackerClient, TrackerWriter, UreqTransport, WriteAccess,
 };
 use ft_core::{Attachment, Board, Comment, Issue, IssueKey, Link};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
@@ -269,6 +270,12 @@ const IMAGE_WORKERS: usize = 3;
 /// поток только конкурировал бы за лимитер с пользовательскими запросами.
 const EXTRAS_WORKERS: usize = 1;
 
+/// Сколько ждём подтверждения входа в Yandex Cloud.
+const CLOUD_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Если сервер не сообщил срок IAM-токена, считаем его максимальным.
+const CLOUD_TOKEN_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+
 /// Как часто фоновый поток просыпается, чтобы проверить флаг завершения.
 const BACKGROUND_TICK: Duration = Duration::from_secs(1);
 
@@ -279,6 +286,9 @@ pub enum Command {
     /// Спросить у Directory API, в каких организациях Яндекс 360 состоит
     /// пользователь. От выбранной организации не зависит.
     LoadOrganizations,
+    /// Найти облачные организации Yandex Cloud. Если сохранённого IAM-токена
+    /// нет или он истёк, сначала открывается браузерный вход в Yandex Cloud.
+    FindCloudOrganizations,
     LoadBoards,
     LoadBoard {
         board_id: u64,
@@ -454,8 +464,12 @@ pub enum Event {
     Myself(Box<ft_core::User>),
     /// Аватарка текущего пользователя из Яндекс ID.
     MyAvatar(Option<String>),
-    /// Организации Яндекс 360, в которых состоит пользователь.
-    Organizations(Vec<DirectoryOrganization>),
+    /// Организации Яндекс 360 и, если есть свежий IAM-токен, облачные.
+    Organizations(Vec<FoundOrganization>),
+    /// Облачные организации после отдельного входа в Yandex Cloud.
+    CloudOrganizations(Vec<FoundOrganization>),
+    /// Не удалось получить облачные организации или войти в Yandex Cloud.
+    CloudOrganizationsError(String),
     /// Список организаций не пришёл: чаще всего у приложения нет доступа
     /// `directory:read_organization`.
     OrganizationsError(String),
@@ -923,7 +937,8 @@ fn emit(runtime: &Runtime, epoch: u64, event: Event) {
     }
 }
 
-/// Спрашивает Directory API об организациях Яндекс 360.
+/// Спрашивает Directory API об организациях Яндекс 360 и, если есть свежий
+/// IAM-токен, добавляет облачные организации.
 ///
 /// Отдельный поток: ответ не нужен в этом же кадре, а диспетчер
 /// пользовательских команд не должен его ждать.
@@ -931,9 +946,31 @@ fn request_organizations(runtime: &Arc<Runtime>) {
     let runtime = Arc::clone(runtime);
     std::thread::spawn(move || {
         let client = DirectoryClient::new(UreqTransport::new(), runtime.token.clone());
-        let event = match client.organizations() {
-            Ok(organizations) => Event::Organizations(organizations),
-            Err(error) => Event::OrganizationsError(describe(&error)),
+        let directory = client.organizations();
+        let mut found = Vec::new();
+        let mut directory_error = None;
+        match directory {
+            Ok(organizations) => found.extend(organizations),
+            Err(error) => directory_error = Some(describe(&error)),
+        }
+
+        if let Some(token) = cached_cloud_token() {
+            match CloudClient::new(UreqTransport::new(), Token::new(token)).organizations() {
+                Ok(organizations) => found.extend(organizations),
+                Err(ft_api::ApiError::Unauthorized) => crate::secret::clear_cloud_token(),
+                Err(error) => {
+                    ft_log::debug("organizations", format!("облачные организации: {error}"))
+                }
+            }
+        }
+
+        let event = if found.is_empty() {
+            match directory_error {
+                Some(message) => Event::OrganizationsError(message),
+                None => Event::Organizations(found),
+            }
+        } else {
+            Event::Organizations(found)
         };
 
         // Список не зависит от выбранной организации, поэтому номер сессии
@@ -942,6 +979,79 @@ fn request_organizations(runtime: &Arc<Runtime>) {
             runtime.ctx.request_repaint();
         }
     });
+}
+
+/// Просит облачные организации, при необходимости открывая вход в Yandex Cloud.
+fn request_cloud_organizations(runtime: &Arc<Runtime>) {
+    let runtime = Arc::clone(runtime);
+    std::thread::spawn(move || {
+        let event = match find_cloud_organizations(&runtime) {
+            Ok(organizations) => Event::CloudOrganizations(organizations),
+            Err(message) => Event::CloudOrganizationsError(message),
+        };
+
+        if runtime.events.send(event).is_ok() {
+            runtime.ctx.request_repaint();
+        }
+    });
+}
+
+fn find_cloud_organizations(runtime: &Runtime) -> Result<Vec<FoundOrganization>, String> {
+    if let Some(token) = cached_cloud_token() {
+        match CloudClient::new(UreqTransport::new(), Token::new(token)).organizations() {
+            Ok(organizations) => return Ok(organizations),
+            Err(ft_api::ApiError::Unauthorized) => crate::secret::clear_cloud_token(),
+            Err(error) => return Err(describe(&error)),
+        }
+    }
+
+    let token = login_cloud(runtime)?;
+    CloudClient::new(UreqTransport::new(), token)
+        .organizations()
+        .map_err(|error| describe(&error))
+}
+
+/// Браузерный вход в Yandex Cloud; возвращает IAM-токен.
+fn login_cloud(runtime: &Runtime) -> Result<Token, String> {
+    let client = OauthClient::new(UreqTransport::new(), OauthConfig::yandex_cloud());
+    let ctx = runtime.ctx.clone();
+    let access = auth::login_via_browser(
+        &client,
+        Some(YANDEX_CLOUD_REDIRECT),
+        CLOUD_LOGIN_TIMEOUT,
+        runtime.shutdown.as_ref(),
+        |url| {
+            ctx.open_url(egui::OpenUrl::new_tab(url.to_owned()));
+        },
+    )
+    .map_err(|error| error.to_string())?;
+
+    let expires_at = cloud_expires_at(unix_now(), access.expires_in);
+    if let Err(error) = crate::secret::save_cloud_token(access.token.expose(), expires_at) {
+        ft_log::warn("cloud", format!("IAM-токен не сохранён: {error}"));
+    }
+    Ok(access.token)
+}
+
+fn cached_cloud_token() -> Option<String> {
+    let token = crate::secret::load_cloud_token()?;
+    if token.is_valid() {
+        Some(token.token)
+    } else {
+        crate::secret::clear_cloud_token();
+        None
+    }
+}
+
+fn cloud_expires_at(now: i64, lifetime: Option<Duration>) -> i64 {
+    now + lifetime.unwrap_or(CLOUD_TOKEN_LIFETIME).as_secs() as i64
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -1025,6 +1135,7 @@ fn run_dispatcher(
                 runtime.switch_organization(organization);
             }
             Command::LoadOrganizations => request_organizations(&runtime),
+            Command::FindCloudOrganizations => request_cloud_organizations(&runtime),
             Command::LoadImage { key, url } => {
                 let Some(snapshot) = runtime.snapshot() else {
                     continue;
@@ -1255,6 +1366,7 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
         Command::Shutdown
         | Command::SwitchOrganization(_)
         | Command::LoadOrganizations
+        | Command::FindCloudOrganizations
         | Command::LoadImage { .. }
         | Command::CheckUpdate
         | Command::InstallUpdate => {}
@@ -2299,6 +2411,18 @@ mod tests {
     fn errors_carry_a_hint() {
         let message = describe(&ft_api::ApiError::Unauthorized);
         assert!(message.contains("Войдите"));
+    }
+
+    #[test]
+    fn iam_token_lifetime_comes_from_the_server_or_default() {
+        assert_eq!(
+            cloud_expires_at(1_000, Some(Duration::from_secs(4_320))),
+            5_320
+        );
+        assert_eq!(
+            cloud_expires_at(1_000, None),
+            1_000 + CLOUD_TOKEN_LIFETIME.as_secs() as i64
+        );
     }
 
     /// Строка связи показывает статус и исполнителя связанной задачи,

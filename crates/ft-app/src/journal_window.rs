@@ -144,10 +144,10 @@ pub fn clipboard_text(entries: &[&ft_log::Entry]) -> String {
 
 fn level_color(level: ft_log::Level) -> egui::Color32 {
     match level {
-        ft_log::Level::Error => DANGER,
-        ft_log::Level::Warn => WARNING,
-        ft_log::Level::Info => TEXT,
-        ft_log::Level::Debug => MUTED,
+        ft_log::Level::Error => DANGER(),
+        ft_log::Level::Warn => WARNING(),
+        ft_log::Level::Info => TEXT(),
+        ft_log::Level::Debug => MUTED(),
     }
 }
 
@@ -188,7 +188,7 @@ pub fn window(
                         ui.label(
                             RichText::new("Показывать:")
                                 .font(regular(11.5))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                         let _ = egui::ComboBox::from_id_salt("journal_level")
                             .selected_text(
@@ -289,7 +289,7 @@ pub fn window(
                                         format!("показано {} из {}", shown.len(), state.entries.len())
                                     }
                                 };
-                                ui.label(RichText::new(text).font(regular(10.5)).color(MUTED));
+                                ui.label(RichText::new(text).font(regular(10.5)).color(MUTED()));
                             },
                         );
                     });
@@ -311,7 +311,7 @@ pub fn window(
                                         "Пока пусто. Ошибки сети, записи и сообщения появятся здесь.",
                                     )
                                     .font(regular(12.0))
-                                    .color(MUTED),
+                                    .color(MUTED()),
                                 );
                                 return;
                             }
@@ -319,7 +319,7 @@ pub fn window(
                                 ui.label(
                                     RichText::new("Под фильтр ничего не подходит")
                                         .font(regular(12.0))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 return;
                             }

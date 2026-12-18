@@ -86,17 +86,21 @@ pub fn show(
     let mut action = None;
 
     Frame::NONE
-        .fill(BG)
+        .fill(BG())
         .inner_margin(Margin::symmetric(16, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(open.key.as_str())
                         .font(mono(12.0))
-                        .color(ACCENT),
+                        .color(ACCENT()),
                 );
                 if open.validating {
-                    ui.label(RichText::new("обновляю…").font(regular(10.5)).color(MUTED));
+                    ui.label(
+                        RichText::new("обновляю…")
+                            .font(regular(10.5))
+                            .color(MUTED()),
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close =
@@ -121,7 +125,7 @@ pub fn show(
             ui.label(
                 RichText::new("Загружаю задачу…")
                     .font(regular(13.0))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         });
         return action;
@@ -177,7 +181,7 @@ pub fn show(
                         egui::Button::new(
                             RichText::new(format!("{arrow} Параметры задачи"))
                                 .font(bold(13.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         )
                         .frame(false),
                     );
@@ -187,7 +191,9 @@ pub fn show(
 
                     if open.parameters_open {
                         ui.add_space(10.0);
-                        if let Some(next) = fields_block(ui, open, dictionaries, statuses, active) {
+                        if let Some(next) =
+                            fields_block(ui, open, dictionaries, statuses, active, me)
+                        {
                             action = Some(next);
                         }
                     }
@@ -218,6 +224,7 @@ fn fields_block(
     dictionaries: &Dictionaries,
     statuses: &[EntityRef],
     active: &std::collections::HashSet<String>,
+    me: Option<&ft_core::User>,
 ) -> Option<PanelAction> {
     let Some(issue) = &open.issue else {
         return None;
@@ -235,6 +242,7 @@ fn fields_block(
         .as_ref()
         .and_then(|user| user.login.clone())
         .unwrap_or_default();
+    let my_login = me.and_then(|user| user.login.clone());
     let assignee_display = issue
         .assignee
         .as_ref()
@@ -260,7 +268,7 @@ fn fields_block(
         .num_columns(2)
         .spacing(egui::Vec2::new(12.0, 6.0))
         .show(ui, |ui| {
-            ui.label(RichText::new("Статус").font(regular(12.0)).color(MUTED));
+            ui.label(RichText::new("Статус").font(regular(12.0)).color(MUTED()));
             egui::ComboBox::from_id_salt("status_combo")
                 .selected_text(RichText::new(&status_display).font(regular(12.5)))
                 .width(240.0)
@@ -278,7 +286,7 @@ fn fields_block(
             ui.label(
                 RichText::new("Исполнитель")
                     .font(regular(12.0))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
             ui.horizontal(|ui| {
                 if let Some(choice) = assignee_combo(
@@ -291,13 +299,27 @@ fn fields_block(
                 ) {
                     action = Some(PanelAction::SetAssignee(choice));
                 }
+                if let Some(login) = &my_login {
+                    if *login != assignee_login
+                        && ui
+                            .small_button("назначить меня")
+                            .on_hover_text(format!("Назначить исполнителем {login}"))
+                            .clicked()
+                    {
+                        action = Some(PanelAction::SetAssignee(Some(login.clone())));
+                    }
+                }
                 if !assignee_login.is_empty() && ui.small_button("снять").clicked() {
                     action = Some(PanelAction::SetAssignee(None));
                 }
             });
             ui.end_row();
 
-            ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED));
+            ui.label(
+                RichText::new("Приоритет")
+                    .font(regular(12.0))
+                    .color(MUTED()),
+            );
             egui::ComboBox::from_id_salt("priority_combo")
                 .selected_text(RichText::new(&priority_display).font(regular(12.5)))
                 .width(240.0)
@@ -311,7 +333,7 @@ fn fields_block(
                 });
             ui.end_row();
 
-            ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED));
+            ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED()));
             egui::ComboBox::from_id_salt("type_combo")
                 .selected_text(RichText::new(&type_display).font(regular(12.5)))
                 .width(240.0)
@@ -325,7 +347,7 @@ fn fields_block(
                 });
             ui.end_row();
 
-            ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED));
+            ui.label(RichText::new("Срок").font(regular(12.0)).color(MUTED()));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut open.deadline_draft)
@@ -372,7 +394,7 @@ fn status_choices<'a>(statuses: &'a [EntityRef], current: &'a EntityRef) -> Vec<
 fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<PanelAction> {
     if !open.title_editing {
         let label = ui.add(
-            egui::Label::new(RichText::new(summary).font(bold(18.0)).color(TEXT))
+            egui::Label::new(RichText::new(summary).font(bold(18.0)).color(TEXT()))
                 .sense(Sense::click()),
         );
         if label.hovered() {
@@ -410,18 +432,22 @@ fn title(ui: &mut egui::Ui, open: &mut OpenIssue, summary: &str) -> Option<Panel
         }
         if saving {
             ui.spinner();
-            ui.label(RichText::new("Сохраняю…").font(regular(10.5)).color(MUTED));
+            ui.label(
+                RichText::new("Сохраняю…")
+                    .font(regular(10.5))
+                    .color(MUTED()),
+            );
         }
     });
 
     // Ошибка — у самого поля: правка не потеряна, но и не сохранена, и это
     // должно быть видно на месте, а не только в нижней строке окна.
     if let Some(error) = open.title_state.error() {
-        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+        ui.label(RichText::new(error).font(regular(11.0)).color(DANGER()));
         ui.label(
             RichText::new("Текст остался здесь: повторите, когда появится сеть")
                 .font(regular(10.5))
-                .color(MUTED),
+                .color(MUTED()),
         );
     }
 
@@ -451,15 +477,15 @@ fn chips(
 
 fn chip(ui: &mut egui::Ui, text: &str, kind: &str) {
     let color = match kind {
-        "closed" | "resolved" => egui::Color32::from_rgb(0x1E, 0x9E, 0x62),
-        "inProgress" => ACCENT,
-        _ => MUTED,
+        "closed" | "resolved" => SUCCESS(),
+        "inProgress" => ACCENT(),
+        _ => MUTED(),
     };
 
     Frame::NONE
-        .fill(BG)
+        .fill(BG())
         .corner_radius(CornerRadius::same(6))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, BORDER()))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             // Метка не переносится внутри рамки: иначе «Задача» ломается
@@ -495,7 +521,7 @@ fn description_section(
     let mut action = None;
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Описание").font(bold(13.0)).color(MUTED));
+        ui.label(RichText::new("Описание").font(bold(13.0)).color(MUTED()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !editing
                 && ui
@@ -543,14 +569,18 @@ fn description_section(
             }
             if saving {
                 ui.spinner();
-                ui.label(RichText::new("Сохраняю…").font(regular(10.5)).color(MUTED));
+                ui.label(
+                    RichText::new("Сохраняю…")
+                        .font(regular(10.5))
+                        .color(MUTED()),
+                );
             }
             if uploading {
                 ui.spinner();
                 ui.label(
                     RichText::new("Загружаю вложение…")
                         .font(regular(10.5))
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             }
         });
@@ -558,11 +588,11 @@ fn description_section(
         // Редактор описывает состояние правки сам: текст никуда не делся,
         // и повторять есть что.
         if let Some(error) = open.description_state.error() {
-            ui.label(RichText::new(error).font(regular(11.0)).color(DANGER));
+            ui.label(RichText::new(error).font(regular(11.0)).color(DANGER()));
             ui.label(
                 RichText::new("Текст остался здесь: повторите, когда появится сеть")
                     .font(regular(10.5))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         }
 
@@ -573,7 +603,7 @@ fn description_section(
         ui.label(
             RichText::new("Описание пустое")
                 .font(regular(12.0))
-                .color(MUTED),
+                .color(MUTED()),
         );
         return action;
     }
@@ -623,7 +653,7 @@ fn attachments(
         ui.label(
             RichText::new(format!("Вложения · {}", attachments.len()))
                 .font(bold(13.0))
-                .color(MUTED),
+                .color(MUTED()),
         );
         ui.add_space(6.0);
 
@@ -670,7 +700,7 @@ fn comments(
     ui.label(
         RichText::new(format!("Комментарии · {count}"))
             .font(bold(13.0))
-            .color(MUTED),
+            .color(MUTED()),
     );
     ui.add_space(6.0);
 
@@ -678,7 +708,7 @@ fn comments(
         ui.label(
             RichText::new("Комментариев нет")
                 .font(regular(12.0))
-                .color(MUTED),
+                .color(MUTED()),
         );
         ui.add_space(8.0);
     }
@@ -705,11 +735,11 @@ fn comments(
                 .unwrap_or_else(|| Arc::new(ft_wiki::parse(&comment.text)));
 
             Frame::NONE
-                .fill(PANEL)
+                .fill(PANEL())
                 .corner_radius(CornerRadius::same(8))
                 .stroke(Stroke::new(
                     if editing { 1.5 } else { 1.0 },
-                    if editing { ACCENT } else { BORDER },
+                    if editing { ACCENT() } else { BORDER() },
                 ))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -723,14 +753,18 @@ fn comments(
                     ui.horizontal(|ui| {
                         if let Some(author) = &comment.author {
                             avatar(ui, author, 20.0, avatar_texture);
-                            ui.label(RichText::new(&author.display).font(bold(12.5)).color(TEXT));
+                            ui.label(
+                                RichText::new(&author.display)
+                                    .font(bold(12.5))
+                                    .color(TEXT()),
+                            );
                         }
                         if let Some(at) = comment.created_at.as_ref() {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format_comment_date(Some(at)))
                                     .font(regular(10.5))
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                         }
 
@@ -804,7 +838,7 @@ fn comments(
                                 ui.label(
                                     RichText::new("Загружаю вложение…")
                                         .font(regular(10.5))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                             }
                         });
@@ -880,7 +914,7 @@ fn comments(
             ui.label(
                 RichText::new("Загружаю вложение…")
                     .font(regular(10.5))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         }
     });
@@ -1042,7 +1076,7 @@ fn comment_attachments(
         ui.label(
             RichText::new(format!("Вложения · {}", shown.len()))
                 .font(regular(11.0))
-                .color(MUTED),
+                .color(MUTED()),
         );
         ui.add_space(4.0);
 
@@ -1250,7 +1284,7 @@ fn link_column_header(ui: &mut egui::Ui) {
                         Vec2::new(width, 18.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.label(RichText::new(text).font(regular(10.5)).color(MUTED));
+                            ui.label(RichText::new(text).font(regular(10.5)).color(MUTED()));
                         },
                     );
                 };
@@ -1278,9 +1312,9 @@ fn link_row(
     let closed = link.is_closed();
 
     Frame::NONE
-        .fill(PANEL)
+        .fill(PANEL())
         .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, BORDER()))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1292,7 +1326,7 @@ fn link_row(
                             egui::Label::new(
                                 RichText::new(link.target_key.as_str())
                                     .font(mono(11.5))
-                                    .color(ACCENT),
+                                    .color(ACCENT()),
                             )
                             .sense(Sense::click()),
                         );
@@ -1312,7 +1346,7 @@ fn link_row(
                         if !link.target_summary.is_empty() {
                             let mut summary = RichText::new(&link.target_summary)
                                 .font(regular(12.0))
-                                .color(TEXT);
+                                .color(TEXT());
                             if closed {
                                 summary = summary.strikethrough();
                             }
@@ -1358,7 +1392,7 @@ fn link_row(
                         }
                     });
                     if ui
-                        .button(RichText::new("Удалить связь").color(DANGER))
+                        .button(RichText::new("Удалить связь").color(DANGER()))
                         .clicked()
                     {
                         *action = Some(PanelAction::RemoveLink(link.id.clone()));
@@ -1393,7 +1427,7 @@ fn links_section(
             format!("Связанные задачи · {}", links.len())
         })
         .font(bold(13.0))
-        .color(MUTED),
+        .color(MUTED()),
     );
     ui.add_space(6.0);
 
@@ -1414,7 +1448,7 @@ fn links_section(
 
     for group in group_links(links) {
         let title = format!("{} {}", group.title, group.links.len());
-        egui::CollapsingHeader::new(RichText::new(title).font(bold(12.5)).color(TEXT))
+        egui::CollapsingHeader::new(RichText::new(title).font(bold(12.5)).color(TEXT()))
             .id_salt(("link_group", issue_key.as_str(), group.key.as_str()))
             .default_open(true)
             .show_unindented(ui, |ui| {
@@ -1434,18 +1468,20 @@ fn links_section(
 /// Статус связанной задачи: цветная плашка, как в веб-клиенте.
 fn link_status_badge(ui: &mut egui::Ui, status: Option<&EntityRef>, category: Option<&str>) {
     let Some(status) = status else {
-        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED));
+        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED()));
         return;
     };
 
     let color = status_color(category);
+    let background = if crate::theme::is_high_contrast() {
+        // В контрастной схеме полупрозрачная подложка может слиться с фоном;
+        // берём системный цвет кнопок, который гарантированно отличим.
+        GHOST()
+    } else {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28)
+    };
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(
-            color.r(),
-            color.g(),
-            color.b(),
-            28,
-        ))
+        .fill(background)
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(7, 3))
         .show(ui, |ui| {
@@ -1472,7 +1508,7 @@ fn link_assignee(
     me: Option<&ft_core::User>,
 ) {
     let Some(assignee) = assignee else {
-        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED));
+        ui.label(RichText::new("—").font(regular(11.5)).color(MUTED()));
         return;
     };
 
@@ -1490,7 +1526,7 @@ fn link_assignee(
         egui::Label::new(
             RichText::new(&assignee.display)
                 .font(regular(11.5))
-                .color(TEXT),
+                .color(TEXT()),
         )
         .truncate(),
     );
@@ -1508,7 +1544,7 @@ fn loading(ui: &mut egui::Ui, what: &str) {
         ui.label(
             RichText::new(format!("{what}: загружаю…"))
                 .font(regular(11.5))
-                .color(MUTED),
+                .color(MUTED()),
         );
     });
 }

@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use ft_api::{DirectoryOrganization, IssuePatch, NewIssue, OrgKind};
+use ft_api::{FoundOrganization, IssuePatch, NewIssue};
 use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, Queue, User};
 
 use crate::config::{
@@ -747,6 +747,10 @@ pub struct BoardModel {
     /// Пусто, пока запрос не пришёл; ошибка не мешает работать с уже
     /// сохранёнными организациями.
     pub organizations_error: Option<String>,
+    /// Идёт поиск облачных организаций: браузерный вход или запрос списка.
+    pub cloud_searching: bool,
+    /// Чем закончился ручной поиск облачных организаций.
+    pub cloud_error: Option<String>,
     /// Что известно об обновлении приложения.
     pub update: UpdateState,
     /// Номер вставки из буфера: по нему ответ находит свой черновик.
@@ -787,6 +791,8 @@ impl BoardModel {
             notifications: Vec::new(),
             notifications_open: false,
             organizations_error: None,
+            cloud_searching: false,
+            cloud_error: None,
             update: UpdateState::Idle,
             paste_request: 0,
         }
@@ -853,12 +859,23 @@ impl BoardModel {
         vec![Effect::Persist]
     }
 
-    /// Дополняет список организаций тем, что нашлось в Яндекс 360.
+    /// Просит найти облачные организации; при необходимости worker сначала
+    /// откроет браузерный вход в Yandex Cloud.
+    pub fn find_cloud_organizations(&mut self) -> Vec<Effect> {
+        if self.cloud_searching {
+            return Vec::new();
+        }
+        self.cloud_searching = true;
+        self.cloud_error = None;
+        self.notice = Some("Открываю вход в Yandex Cloud…".to_owned());
+        vec![Effect::Worker(Command::FindCloudOrganizations)]
+    }
+
+    /// Дополняет список найденными организациями и обновляет их названия.
     ///
-    /// Directory API знает только организации Яндекс 360: Yandex Cloud
-    /// (`bpf…`) в нём нет и остаётся в ручном вводе. Названия обновляем —
-    /// организацию могли переименовать.
-    fn apply_organizations(&mut self, found: Vec<DirectoryOrganization>) -> Vec<Effect> {
+    /// Организация могли переименовать, а вид (`bpf…` или числовой id)
+    /// определяет заголовок для Трекера.
+    fn merge_organizations(&mut self, found: Vec<FoundOrganization>) -> bool {
         let mut changed = false;
 
         for organization in found {
@@ -873,8 +890,8 @@ impl BoardModel {
                 .iter_mut()
                 .find(|saved| saved.id == organization.id)
             {
-                Some(saved) if saved.kind != OrgKind::Yandex360 || saved.title != title => {
-                    saved.kind = OrgKind::Yandex360;
+                Some(saved) if saved.kind != organization.kind || saved.title != title => {
+                    saved.kind = organization.kind;
                     saved.title = title;
                     changed = true;
                 }
@@ -882,7 +899,7 @@ impl BoardModel {
                 None => {
                     self.config.organizations.push(SavedOrganization::new(
                         organization.id,
-                        OrgKind::Yandex360,
+                        organization.kind,
                         title,
                     ));
                     changed = true;
@@ -890,8 +907,10 @@ impl BoardModel {
             }
         }
 
-        self.organizations_error = None;
+        changed
+    }
 
+    fn after_organizations(&mut self, changed: bool) -> Vec<Effect> {
         // Выбор пользователя не трогаем, но если не выбрано ничего, берём
         // первую организацию: иначе экран останется пустым.
         if self.config.selected().is_none() {
@@ -905,6 +924,20 @@ impl BoardModel {
         }
 
         Vec::new()
+    }
+
+    fn apply_organizations(&mut self, found: Vec<FoundOrganization>) -> Vec<Effect> {
+        let changed = self.merge_organizations(found);
+        self.organizations_error = None;
+        self.after_organizations(changed)
+    }
+
+    fn apply_cloud_organizations(&mut self, found: Vec<FoundOrganization>) -> Vec<Effect> {
+        let changed = self.merge_organizations(found);
+        self.cloud_searching = false;
+        self.cloud_error = None;
+        self.notice = Some("Облачные организации обновлены".to_owned());
+        self.after_organizations(changed)
     }
 
     /// Реакция на событие фонового потока.
@@ -921,10 +954,19 @@ impl BoardModel {
                 self.avatar_effects()
             }
             Event::Organizations(organizations) => self.apply_organizations(organizations),
+            Event::CloudOrganizations(organizations) => {
+                self.apply_cloud_organizations(organizations)
+            }
             Event::OrganizationsError(message) => {
                 // Список организаций — удобство, а не условие работы: молча
                 // остаёмся при том, что уже сохранено, и ждём ручного ввода.
                 self.organizations_error = Some(message);
+                Vec::new()
+            }
+            Event::CloudOrganizationsError(message) => {
+                self.cloud_searching = false;
+                self.cloud_error = Some(message);
+                self.notice = Some("Облачные организации не получены".to_owned());
                 Vec::new()
             }
             Event::Boards(boards) => {
@@ -3166,6 +3208,7 @@ fn insert_block(text: &mut String, at: usize, block: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_api::OrgKind;
     use ft_core::{BoardColumn, Cover, EntityRef};
 
     fn key(text: &str) -> IssueKey {
@@ -3299,13 +3342,15 @@ mod tests {
         let mut model = BoardModel::new(config);
 
         let effects = model.on_event(Event::Organizations(vec![
-            DirectoryOrganization {
+            FoundOrganization {
                 id: "1".to_owned(),
                 title: "Первое имя".to_owned(),
+                kind: OrgKind::Yandex360,
             },
-            DirectoryOrganization {
+            FoundOrganization {
                 id: "2".to_owned(),
                 title: "Новая".to_owned(),
+                kind: OrgKind::Yandex360,
             },
         ]));
 
@@ -3324,9 +3369,10 @@ mod tests {
     fn first_directory_organization_is_selected_when_nothing_chosen() {
         let mut model = BoardModel::new(Config::default());
 
-        let effects = model.on_event(Event::Organizations(vec![DirectoryOrganization {
+        let effects = model.on_event(Event::Organizations(vec![FoundOrganization {
             id: "7730273".to_owned(),
             title: "Urban-ITMO".to_owned(),
+            kind: OrgKind::Yandex360,
         }]));
 
         assert!(matches!(
@@ -3362,6 +3408,68 @@ mod tests {
             "без списка организаций работа продолжается как раньше"
         );
         assert!(model.organizations_error.is_some());
+    }
+
+    #[test]
+    fn cloud_organizations_keep_their_kind_and_name() {
+        let mut model = BoardModel::new(Config::default());
+
+        assert_eq!(
+            model.find_cloud_organizations(),
+            vec![Effect::Worker(Command::FindCloudOrganizations)]
+        );
+        assert!(model.cloud_searching);
+        assert_eq!(
+            model.notice.as_deref(),
+            Some("Открываю вход в Yandex Cloud…")
+        );
+        assert!(
+            model.find_cloud_organizations().is_empty(),
+            "повторный запрос, пока идёт первый, не нужен"
+        );
+
+        model.on_event(Event::CloudOrganizations(vec![FoundOrganization {
+            id: "bpf1".to_owned(),
+            title: "Облачная".to_owned(),
+            kind: OrgKind::Cloud,
+        }]));
+
+        assert!(!model.cloud_searching);
+        assert!(model.cloud_error.is_none());
+        assert_eq!(
+            model.notice.as_deref(),
+            Some("Облачные организации обновлены")
+        );
+        let saved = model
+            .config()
+            .selected()
+            .expect("облачная организация выбрана");
+        assert_eq!(saved.id, "bpf1");
+        assert_eq!(saved.kind, OrgKind::Cloud);
+        assert_eq!(saved.title, "Облачная");
+    }
+
+    #[test]
+    fn cloud_search_error_stops_waiting_and_keeps_saved_list() {
+        let mut config = Config::default();
+        config.add_organization(SavedOrganization::new("1", OrgKind::Yandex360, "Первая"));
+        config.select("1");
+        let mut model = BoardModel::new(config);
+        model.find_cloud_organizations();
+
+        model.on_event(Event::CloudOrganizationsError("доступ не выдан".to_owned()));
+
+        assert!(!model.cloud_searching);
+        assert_eq!(model.cloud_error.as_deref(), Some("доступ не выдан"));
+        assert_eq!(
+            model.notice.as_deref(),
+            Some("Облачные организации не получены")
+        );
+        assert_eq!(model.config().organizations.len(), 1);
+        assert_eq!(
+            model.config().selected().map(|org| org.id.as_str()),
+            Some("1")
+        );
     }
 
     #[test]
@@ -6475,6 +6583,7 @@ mod sort_tests {
 #[cfg(test)]
 mod board_view_tests {
     use super::*;
+    use ft_api::OrgKind;
 
     fn config_with_views(views: Vec<SavedBoardView>) -> Config {
         let mut config = Config::default();

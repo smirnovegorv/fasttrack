@@ -5,7 +5,7 @@
 //! один раз, независимо от того, где она показана.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, TextureHandle, Ui, Vec2,
+    self, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, TextureHandle, Ui, Vec2,
 };
 use ft_core::{Attachment, IssueKey};
 
@@ -101,7 +101,7 @@ pub fn tile(ui: &mut Ui, attachment: &Attachment, texture: Option<&TextureHandle
     );
     let painter = ui.painter().clone();
 
-    painter.rect_filled(image, CornerRadius::same(10), BG);
+    painter.rect_filled(image, CornerRadius::same(10), BG());
 
     match texture {
         Some(texture) => {
@@ -126,7 +126,7 @@ pub fn tile(ui: &mut Ui, attachment: &Attachment, texture: Option<&TextureHandle
     painter.rect_stroke(
         image,
         CornerRadius::same(10),
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, BORDER()),
         egui::StrokeKind::Inside,
     );
 
@@ -135,7 +135,7 @@ pub fn tile(ui: &mut Ui, attachment: &Attachment, texture: Option<&TextureHandle
         egui::Align2::CENTER_TOP,
         truncate_name(&attachment.name, NAME_CHARS),
         regular(10.5),
-        MUTED,
+        MUTED(),
     );
 
     if response.hovered() {
@@ -281,23 +281,15 @@ fn action_button(ui: &mut Ui, rect: Rect, id: Id, glyph: Glyph, hint: &str) -> b
     let painter = ui.painter();
     let radius = CornerRadius::same(6);
 
-    painter.rect_filled(
-        rect,
-        radius,
-        if hovered {
-            Color32::from_rgb(0xF3, 0xF7, 0xFF)
-        } else {
-            PANEL
-        },
-    );
+    painter.rect_filled(rect, radius, if hovered { ACCENT_SOFT() } else { PANEL() });
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, if hovered { ACCENT } else { BORDER }),
+        Stroke::new(1.0, if hovered { ACCENT() } else { BORDER() }),
         egui::StrokeKind::Inside,
     );
 
-    let stroke = Stroke::new(1.4, if hovered { ACCENT } else { TEXT });
+    let stroke = Stroke::new(1.4, if hovered { ACCENT() } else { TEXT() });
     let center = rect.center();
 
     match glyph {
@@ -369,11 +361,11 @@ pub fn file_badge(ui: &Ui, rect: Rect, name: &str) {
     );
     let page = Rect::from_center_size(rect.center() - Vec2::new(0.0, page.y * 0.1), page);
 
-    painter.rect_filled(page, CornerRadius::same(3), CARD);
+    painter.rect_filled(page, CornerRadius::same(3), CARD());
     painter.rect_stroke(
         page,
         CornerRadius::same(3),
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, BORDER()),
         egui::StrokeKind::Inside,
     );
 
@@ -386,7 +378,7 @@ pub fn file_badge(ui: &Ui, rect: Rect, name: &str) {
                 egui::pos2(page.left() + inset, y),
                 egui::pos2(page.right() - inset, y),
             ],
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, MUTED()),
         );
     }
 
@@ -402,7 +394,7 @@ pub fn file_badge(ui: &Ui, rect: Rect, name: &str) {
             egui::Align2::CENTER_BOTTOM,
             extension,
             regular((page.height() * 0.24).clamp(7.0, 11.0)),
-            MUTED,
+            MUTED(),
         );
     }
 }

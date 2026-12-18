@@ -11,8 +11,9 @@
 use serde::Deserialize;
 use url::Url;
 
-use crate::credentials::Token;
+use crate::credentials::{OrgKind, Token};
 use crate::error::ApiError;
+use crate::organizations::FoundOrganization;
 use crate::transport::{HttpRequest, HttpTransport, Method, RequestClass};
 
 /// Адрес Directory API Яндекс 360.
@@ -26,15 +27,6 @@ const PAGE_LIMIT: usize = 10;
 
 /// Сколько символов тела ошибки показывать в тексте.
 const ERROR_BODY_LIMIT: usize = 300;
-
-/// Организация Яндекс 360 из справочника.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirectoryOrganization {
-    /// Числовой идентификатор организации — он же заголовок `X-Org-ID`.
-    pub id: String,
-    /// Название организации для списка выбора.
-    pub title: String,
-}
 
 /// Клиент Directory API: только список организаций.
 #[derive(Debug)]
@@ -65,7 +57,7 @@ impl<T: HttpTransport> DirectoryClient<T> {
     }
 
     /// Организации пользователя: читаем все страницы подряд.
-    pub fn organizations(&self) -> Result<Vec<DirectoryOrganization>, ApiError> {
+    pub fn organizations(&self) -> Result<Vec<FoundOrganization>, ApiError> {
         let mut found = Vec::new();
         let mut page_token: Option<String> = None;
 
@@ -76,12 +68,15 @@ impl<T: HttpTransport> DirectoryClient<T> {
             }
 
             let page: OrganizationsPage = self.decode(&self.send(&query)?)?;
-            found.extend(page.organizations.into_iter().map(|organization| {
-                DirectoryOrganization {
-                    id: organization.id.to_string(),
-                    title: organization.name,
-                }
-            }));
+            found.extend(
+                page.organizations
+                    .into_iter()
+                    .map(|organization| FoundOrganization {
+                        id: organization.id.to_string(),
+                        title: organization.name,
+                        kind: OrgKind::Yandex360,
+                    }),
+            );
 
             page_token = page.next_page_token.filter(|token| !token.is_empty());
             if page_token.is_none() {
@@ -242,6 +237,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].id, "7730273");
         assert_eq!(found[0].title, "Urban-ITMO");
+        assert_eq!(found[0].kind, OrgKind::Yandex360);
         assert_eq!(found[1].title, "Urban.ITMO");
 
         let requests = requests.lock().expect("запросы");

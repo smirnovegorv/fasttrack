@@ -326,7 +326,7 @@ fn drop_zone(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(8),
-            Stroke::new(1.5, ACCENT),
+            Stroke::new(1.5, ACCENT()),
             egui::StrokeKind::Inside,
         );
     }
@@ -366,7 +366,7 @@ fn column_view(
     let inner = ui.vertical(|ui| {
         ui.set_width(COLUMN_WIDTH_DEFAULT);
         Frame::NONE
-            .fill(COLUMN)
+            .fill(COLUMN())
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::same(COLUMN_PADDING as i8))
             .show(ui, |ui| {
@@ -375,12 +375,12 @@ fn column_view(
                 ui.set_min_height(min_height - 2.0 * COLUMN_PADDING);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT));
+                    ui.label(RichText::new(&column.name).font(bold(14.0)).color(TEXT()));
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(issues.len().to_string())
                             .font(mono(11.0))
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
 
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -405,7 +405,7 @@ fn column_view(
                         ui.label(
                             RichText::new(&status.display)
                                 .font(regular(11.0))
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                     }
 
@@ -483,7 +483,7 @@ fn collapsed_column(
     let hovered = response.hovered();
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(14), COLUMN);
+    painter.rect_filled(rect, CornerRadius::same(14), COLUMN());
 
     // Кнопка «развернуть» — стрелки наружу, как на заголовке колонки.
     let button = Rect::from_center_size(
@@ -491,13 +491,13 @@ fn collapsed_column(
         Vec2::splat(24.0),
     );
     if hovered {
-        painter.rect_filled(button, CornerRadius::same(6), BG);
+        painter.rect_filled(button, CornerRadius::same(6), BG());
     }
     paint_icon(
         painter,
         Icon::Expand,
         button,
-        if hovered { ACCENT } else { MUTED },
+        if hovered { ACCENT() } else { MUTED() },
     );
 
     // Счётчик под кнопкой: полоса высотой во всю доску, и низ у неё далеко
@@ -507,7 +507,7 @@ fn collapsed_column(
         Align2::CENTER_CENTER,
         count.to_string(),
         mono(11.0),
-        MUTED,
+        MUTED(),
     );
 
     // Название — от верха полосы вниз: полоса растёт вместе с самой длинной
@@ -538,7 +538,7 @@ fn paint_vertical_text(ui: &egui::Ui, rect: Rect, text: &str) {
     let available = rect.height() - 4.0;
     let mut galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT());
 
     if galley.size().x > available {
         // Длинное название обрезаем по буквам: многоточие лучше обрыва.
@@ -549,14 +549,14 @@ fn paint_vertical_text(ui: &egui::Ui, rect: Rect, text: &str) {
             candidate.push('…');
             let measured = ui
                 .painter()
-                .layout_no_wrap(candidate.clone(), font.clone(), TEXT);
+                .layout_no_wrap(candidate.clone(), font.clone(), TEXT());
             if measured.size().x > available {
                 break;
             }
             shortened.push(character);
         }
         shortened.push('…');
-        galley = ui.painter().layout_no_wrap(shortened, font, TEXT);
+        galley = ui.painter().layout_no_wrap(shortened, font, TEXT());
     }
 
     let size = galley.size();
@@ -565,7 +565,7 @@ fn paint_vertical_text(ui: &egui::Ui, rect: Rect, text: &str) {
     let angle = std::f32::consts::FRAC_PI_2;
     let position = egui::pos2(rect.center().x + size.y / 2.0, rect.top());
     ui.painter()
-        .add(egui::epaint::TextShape::new(position, galley, TEXT).with_angle(angle));
+        .add(egui::epaint::TextShape::new(position, galley, TEXT()).with_angle(angle));
 }
 
 /// Карточка на доске.
@@ -595,7 +595,7 @@ fn card(
                 .as_ref()
                 .map_or("", |parent| parent.key.as_str());
             let strip = Frame::NONE
-                .fill(PARENT)
+                .fill(PARENT())
                 .corner_radius(CornerRadius {
                     nw: 10,
                     ne: 10,
@@ -606,7 +606,7 @@ fn card(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
-                        egui::Label::new(RichText::new(caption).font(regular(11.5)).color(MUTED))
+                        egui::Label::new(RichText::new(caption).font(regular(11.5)).color(MUTED()))
                             .truncate(),
                     )
                     .on_hover_text(format!("Родительская задача: {parent_key}"));
@@ -629,11 +629,11 @@ fn card(
         };
 
         let frame = Frame::NONE
-            .fill(if selected { CARD_DRAGGED } else { CARD })
+            .fill(if selected { CARD_DRAGGED() } else { CARD() })
             .corner_radius(radius)
             .stroke(Stroke::new(
                 if selected { 1.5 } else { 1.0 },
-                if selected { ACCENT } else { BORDER },
+                if selected { ACCENT() } else { BORDER() },
             ))
             .inner_margin(Margin::same(0));
 
@@ -823,7 +823,7 @@ fn card_body(
             ui.label(
                 RichText::new(issue.key.as_str())
                     .font(mono(11.0))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -847,7 +847,7 @@ fn card_body(
     // закончена, не читая статус.
     let mut summary = RichText::new(&issue.summary)
         .font(regular(14.0))
-        .color(TEXT);
+        .color(TEXT());
     if issue.is_closed() {
         summary = summary.strikethrough();
     }
@@ -874,7 +874,7 @@ fn card_body(
             ui.label(
                 RichText::new(human_duration(seconds))
                     .font(regular(10.5))
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         }
 
@@ -886,7 +886,7 @@ fn card_body(
                 ui.label(
                     RichText::new(format!("{} комм.", issue.comments_count))
                         .font(regular(11.0))
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             }
         });
@@ -898,7 +898,7 @@ fn card_body(
 /// Значок с полосками: за него карточку удобно тянуть.
 fn drag_grip(ui: &mut egui::Ui) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-    let color = if response.hovered() { TEXT } else { MUTED };
+    let color = if response.hovered() { TEXT() } else { MUTED() };
 
     for index in 0..3 {
         let y = rect.center().y - 3.0 + index as f32 * 3.0;
@@ -927,11 +927,11 @@ fn drag_ghost(ui: &egui::Ui) {
     ));
     let rect = Rect::from_min_size(position + Vec2::new(14.0, 10.0), Vec2::new(200.0, 32.0));
 
-    painter.rect_filled(rect, CornerRadius::same(8), CARD);
+    painter.rect_filled(rect, CornerRadius::same(8), CARD());
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, ACCENT),
+        Stroke::new(1.0, ACCENT()),
         egui::StrokeKind::Outside,
     );
     painter.text(
@@ -939,7 +939,7 @@ fn drag_ghost(ui: &egui::Ui) {
         egui::Align2::CENTER_CENTER,
         payload.key.as_str(),
         mono(12.0),
-        TEXT,
+        TEXT(),
     );
 }
 

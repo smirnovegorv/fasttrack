@@ -102,6 +102,11 @@ fasttracker write-test --org <идентификатор> --queue ARCHGAN [--key
 `FastTracker` / `tracker-token`), файл — только запасной путь. Печатать
 токен в вывод и коммитить нельзя.
 
+Для списка облачных организаций используется отдельный IAM-токен Yandex Cloud
+(запись `FastTracker` / `cloud-token`): его выдаёт браузерный вход через
+`auth.yandex.cloud` с публичным клиентом Yandex Cloud CLI, и он живёт около
+12 часов. В запросах к Organization Manager он передаётся как `Bearer`.
+
 Рабочую доску менять нельзя — см. [api-notes.md](api-notes.md).
 
 ## Установщик и обновления
@@ -136,4 +141,3 @@ dotnet tool install -g vpk
 Приложение проверяет ленту при запуске и по пункту «Проверить обновления»
 в меню «⋯»; установка перезапускает его, после чего Velopack заменяет файлы.
 Подробности — в [docs/legal/PRIVACY.md](legal/PRIVACY.md).
-
