@@ -1,0 +1,61 @@
+[
+  {
+    "id": "openMeta",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/openMeta",
+    "display": "Открыт",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/1",
+      "id": "1",
+      "key": "open",
+      "display": "Открыт"
+    }
+  },
+  {
+    "id": "needInfoMeta",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/needInfoMeta",
+    "display": "Требуется информация",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/2",
+      "id": "2",
+      "key": "needInfo",
+      "display": "Требуется информация"
+    },
+    "screen": {
+      "self": "https://api.tracker.yandex.net/v3/screens/533",
+      "id": "533",
+      "display": "533"
+    }
+  },
+  {
+    "id": "readyForTest1",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/readyForTest1",
+    "display": "Можно тестировать",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/4",
+      "id": "4",
+      "key": "readyForTest",
+      "display": "Можно тестировать"
+    },
+    "screen": {
+      "self": "https://api.tracker.yandex.net/v3/screens/532",
+      "id": "532",
+      "display": "532"
+    }
+  },
+  {
+    "id": "closedMeta",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions/closedMeta",
+    "display": "Закрыт",
+    "to": {
+      "self": "https://api.tracker.yandex.net/v3/statuses/8",
+      "id": "8",
+      "key": "closed",
+      "display": "Закрыт"
+    },
+    "screen": {
+      "self": "https://api.tracker.yandex.net/v3/screens/534",
+      "id": "534",
+      "display": "534"
+    }
+  }
+]

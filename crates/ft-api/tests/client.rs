@@ -3,13 +3,14 @@
 //! Сеть не используется: вместо неё заглушка [`FakeTransport`], которая
 //! возвращает фикстуры из `tests/fixtures` и запоминает отправленные запросы.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use ft_api::{
     ApiError, Credentials, HttpRequest, HttpResponse, HttpTransport, IssueQuery, Organization,
     Token, TrackerClient, TransportError,
 };
-use ft_core::{Cover, IssueKey};
+use ft_core::{Cover, IssueKey, TransitionField, TransitionFieldKind};
 
 #[derive(Debug, Clone)]
 struct FakeTransport {
@@ -80,12 +81,89 @@ impl HttpTransport for FakeTransport {
     }
 }
 
+/// Заглушка с несколькими адресами: каждый запрос получает свою фикстуру.
+///
+/// Нужна там, где клиент делает несколько разных запросов подряд: например,
+/// переход, экран перехода и описание обязательного поля.
+#[derive(Debug, Clone)]
+struct RouteTransport {
+    routes: Vec<(String, String)>,
+    sent: Arc<Mutex<Vec<HttpRequest>>>,
+}
+
+impl RouteTransport {
+    fn new(routes: &[(&str, &str)]) -> Self {
+        Self {
+            routes: routes
+                .iter()
+                .map(|(path, name)| ((*path).to_owned(), fixture(name)))
+                .collect(),
+            sent: Arc::default(),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.sent.lock().expect("журнал не отравлен").clone()
+    }
+}
+
+impl HttpTransport for RouteTransport {
+    fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.sent
+            .lock()
+            .expect("журнал запросов не отравлен")
+            .push(request.clone());
+        let body = self
+            .routes
+            .iter()
+            .find(|(path, _)| request.url.ends_with(path))
+            .map(|(_, body)| body.clone())
+            .ok_or_else(|| TransportError::Network(format!("нет ответа для {}", request.url)))?;
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        })
+    }
+}
+
+/// Заглушка с заранее заданной последовательностью ответов: нужна для
+/// проверки постраничной истории.
+#[derive(Debug, Clone)]
+struct SequenceTransport {
+    responses: Arc<Mutex<VecDeque<HttpResponse>>>,
+    sent: Arc<Mutex<Vec<HttpRequest>>>,
+}
+
+impl SequenceTransport {
+    fn new(responses: Vec<HttpResponse>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(responses.into())),
+            sent: Arc::default(),
+        }
+    }
+}
+
+impl HttpTransport for SequenceTransport {
+    fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.sent
+            .lock()
+            .expect("журнал запросов не отравлен")
+            .push(request);
+        self.responses
+            .lock()
+            .expect("очередь ответов не отравлена")
+            .pop_front()
+            .ok_or_else(|| TransportError::Network("заглушка закончилась".to_owned()))
+    }
+}
+
 fn fixture(name: &str) -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_owned() + name;
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("фикстура {path}: {error}"))
 }
 
-fn cloud_client(transport: FakeTransport) -> TrackerClient<FakeTransport> {
+fn cloud_client<T: HttpTransport>(transport: T) -> TrackerClient<T> {
     let credentials = Credentials::new(
         Token::new("secret-token"),
         Organization::cloud("bpf0000000000000000"),
@@ -426,6 +504,11 @@ fn comments_come_with_authors() {
     assert_eq!(comments.len(), 2);
     assert_eq!(comments[0].id, "9530");
     assert_eq!(
+        comments[0].long_id.as_deref(),
+        Some("6ae84cb4b2a09a570423ebcd")
+    );
+    assert_eq!(comments[1].long_id.as_deref(), Some("9531"));
+    assert_eq!(
         comments[0]
             .author
             .as_ref()
@@ -445,6 +528,146 @@ fn transitions_expose_target_status() {
     assert_eq!(transitions[1].id, "closedMeta");
     assert_eq!(transitions[1].to_status_key, "closed");
     assert_eq!(transitions[1].to_status_display, "Закрыто");
+}
+
+#[test]
+fn transition_carries_its_screen_without_extra_requests() {
+    let transitions = cloud_client(FakeTransport::ok("transitions_with_screens.json"))
+        .transitions(&issue_key())
+        .expect("ответ разбирается");
+
+    assert_eq!(
+        transitions[0].screen_id, None,
+        "у обычного перехода экрана нет"
+    );
+    assert_eq!(transitions[1].screen_id.as_deref(), Some("533"));
+    assert_eq!(transitions[2].screen_id.as_deref(), Some("532"));
+}
+
+#[test]
+fn required_user_field_is_read_from_screen_and_field_metadata() {
+    let transport = RouteTransport::new(&[
+        (
+            "/issues/TEAM-42/transitions",
+            "transitions_with_screens.json",
+        ),
+        ("/screens/533", "screen_need_info.json"),
+        ("/fields/pendingReplyFrom", "field_pending_reply_from.json"),
+    ]);
+    let client = cloud_client(transport.clone());
+    let transitions = client.transitions(&issue_key()).expect("переходы");
+    let fields = client
+        .transition_fields(&transitions[1])
+        .expect("поля формы");
+
+    assert_eq!(
+        fields,
+        vec![TransitionField {
+            key: "pendingReplyFrom".to_owned(),
+            label: "Нужен ответ пользователя".to_owned(),
+            kind: TransitionFieldKind::Users,
+        }]
+    );
+    let requested: Vec<String> = transport
+        .requests()
+        .into_iter()
+        .map(|request| request.url)
+        .collect();
+    assert_eq!(
+        requested,
+        [
+            "https://api.tracker.yandex.net/v3/issues/TEAM-42/transitions",
+            "https://api.tracker.yandex.net/v3/screens/533",
+            "https://api.tracker.yandex.net/v3/fields/pendingReplyFrom",
+        ]
+    );
+}
+
+#[test]
+fn fixed_list_field_offers_choices_and_optional_fields_are_skipped() {
+    let transport = RouteTransport::new(&[
+        (
+            "/issues/TEAM-42/transitions",
+            "transitions_with_screens.json",
+        ),
+        ("/screens/532", "screen_test_stand.json"),
+        ("/fields/testStand", "field_test_stand.json"),
+    ]);
+    let client = cloud_client(transport.clone());
+    let transitions = client.transitions(&issue_key()).expect("переходы");
+    let fields = client
+        .transition_fields(&transitions[2])
+        .expect("поля формы");
+
+    assert_eq!(
+        fields,
+        vec![TransitionField {
+            key: "testStand".to_owned(),
+            label: "Стенд для тестирования".to_owned(),
+            kind: TransitionFieldKind::Choice(vec!["exp2".to_owned(), "dev".to_owned()]),
+        }],
+        "необязательный исполнитель в форму не попадает"
+    );
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|request| !request.url.ends_with("/fields/assignee")),
+        "описание необязательного поля даже не запрашивается"
+    );
+}
+
+#[test]
+fn screen_without_required_fields_needs_no_field_requests() {
+    let transport = RouteTransport::new(&[
+        (
+            "/issues/TEAM-42/transitions",
+            "transitions_with_screens.json",
+        ),
+        ("/screens/534", "screen_close_optional.json"),
+    ]);
+    let client = cloud_client(transport.clone());
+    let transitions = client.transitions(&issue_key()).expect("переходы");
+    let fields = client
+        .transition_fields(&transitions[3])
+        .expect("поля формы");
+
+    assert!(fields.is_empty(), "у закрытия резолюция необязательна");
+    assert_eq!(
+        transport.requests().len(),
+        2,
+        "кроме экрана ничего не читали"
+    );
+}
+
+#[test]
+fn transition_without_screen_does_not_read_anything() {
+    let transport = RouteTransport::new(&[]);
+    let client = cloud_client(transport.clone());
+    let plain = ft_core::Transition {
+        id: "openMeta".to_owned(),
+        display: "Открыт".to_owned(),
+        to_status_key: "open".to_owned(),
+        to_status_display: "Открыт".to_owned(),
+        screen_id: None,
+    };
+
+    assert!(client
+        .transition_fields(&plain)
+        .expect("поля формы")
+        .is_empty());
+    assert!(transport.requests().is_empty());
+}
+
+#[test]
+fn user_id_prefers_tracker_uid_over_uid() {
+    let client = cloud_client(FakeTransport::raw(
+        200,
+        r#"[{"uid":1001,"trackerUid":2001,"login":"active.user","display":"Активный Сотрудник"}]"#,
+    ));
+    let users = client.users().expect("список получен");
+
+    assert_eq!(users[0].id, "2001");
 }
 
 #[test]
@@ -473,6 +696,14 @@ fn attachments_come_with_thumbnails_for_images() {
     assert!(image.is_image());
     assert_eq!(image.dimensions(), Some((747, 492)));
     assert!(image.preview_url().contains("/thumbnails/1638"));
+    assert_eq!(
+        image.comment_id.as_deref(),
+        Some("6ae84cb4b2a09a570423ebcd")
+    );
+    assert!(
+        !image.is_task_level(),
+        "вложение с commentId принадлежит комментарию, а не задаче"
+    );
 
     let archive = attachments
         .iter()
@@ -481,6 +712,141 @@ fn attachments_come_with_thumbnails_for_images() {
     assert!(!archive.is_image());
     assert!(archive.thumbnail_url.is_none());
     assert!(archive.preview_url().contains("/attachments/"));
+    assert!(archive.is_task_level());
+}
+
+#[test]
+fn changelog_is_parsed_into_human_readable_events() {
+    let transport = FakeTransport::ok("changelog.json");
+    let probe = transport.clone();
+    let entries = cloud_client(transport)
+        .changelog(&issue_key())
+        .expect("история разбирается");
+
+    assert_eq!(entries.len(), 10);
+    let request = probe.last_request();
+    assert!(request.url.contains("/issues/TEAM-42/changelog?"));
+    assert!(request.url.contains("perPage=100"));
+    assert!(request.url.contains("sort=asc"));
+
+    let created = &entries[0];
+    assert_eq!(created.author.as_ref().unwrap().display, "Егор Смирнов");
+    assert!(created.at.is_some());
+    assert_eq!(created.kind.label(), "задача создана");
+    assert_eq!(created.changes.len(), 1);
+    assert_eq!(created.changes[0].title, "Статус");
+    assert_eq!(created.changes[0].before, None);
+    assert_eq!(created.changes[0].after.as_deref(), Some("Новый"));
+
+    let boards = &entries[1];
+    assert_eq!(
+        boards.author.as_ref().unwrap().display,
+        "Робот Яндекс Трекера"
+    );
+    assert_eq!(boards.changes[0].title, "Доски");
+    assert_eq!(boards.changes[0].after.as_deref(), Some("63"));
+
+    let linked = &entries[2];
+    assert_eq!(linked.kind.label(), "создана связь");
+    assert_eq!(linked.changes[0].title, "Связи");
+    assert_eq!(
+        linked.changes[0].after.as_deref(),
+        Some("TEAM-42 Родительская задача BACKEND-774")
+    );
+    assert!(!linked.changes[0].removed);
+
+    let unlinked = &entries[3];
+    assert_eq!(unlinked.kind.label(), "удалена связь");
+    assert_eq!(
+        unlinked.changes[0].before.as_deref(),
+        Some("TEAM-42 Связана BACKEND-1391")
+    );
+    assert_eq!(unlinked.changes[0].after, None);
+    assert!(unlinked.changes[0].removed);
+
+    let workflow = &entries[4];
+    assert_eq!(workflow.kind.label(), "изменён статус");
+    assert_eq!(
+        workflow.changes.len(),
+        1,
+        "служебные поля статуса не засоряют историю"
+    );
+    assert_eq!(workflow.changes[0].before.as_deref(), Some("Новый"));
+    assert_eq!(workflow.changes[0].after.as_deref(), Some("В работе"));
+
+    let described = &entries[5];
+    assert_eq!(described.changes[0].title, "Описание");
+    assert_eq!(
+        described.changes[0].before.as_deref(),
+        Some("Старое описание задачи.")
+    );
+    assert_eq!(
+        described.changes[0].after.as_deref(),
+        Some("Новое описание задачи.")
+    );
+
+    let with_comment = &entries[6];
+    assert_eq!(with_comment.kind.label(), "задача обновлена");
+    assert_eq!(with_comment.changes.len(), 2);
+    assert_eq!(with_comment.changes[0].title, "Вложения");
+    assert_eq!(with_comment.changes[0].after.as_deref(), Some("image.png"));
+    assert_eq!(with_comment.changes[1].title, "Комментарий");
+    assert_eq!(
+        with_comment.changes[1].after.as_deref(),
+        Some("Надо покрыть тестами новый алгоритм.")
+    );
+
+    let edited = &entries[7];
+    assert_eq!(edited.kind.label(), "изменён комментарий");
+    assert_eq!(
+        edited.changes[0].before.as_deref(),
+        Some("Старый текст комментария.")
+    );
+    assert_eq!(
+        edited.changes[0].after.as_deref(),
+        Some("Новый текст комментария.")
+    );
+
+    let removed_file = &entries[8];
+    assert_eq!(removed_file.kind.label(), "удалено вложение");
+    assert_eq!(removed_file.changes[0].before.as_deref(), Some("old.log"));
+    assert!(removed_file.changes[0].removed);
+
+    let removed_comment = &entries[9];
+    assert_eq!(removed_comment.kind.label(), "удалён комментарий");
+    assert_eq!(
+        removed_comment.changes[0].before.as_deref(),
+        Some("Устаревший комментарий.")
+    );
+    assert!(removed_comment.changes[0].removed);
+}
+
+#[test]
+fn changelog_follows_the_next_link_cursor() {
+    let first = HttpResponse {
+        status: 200,
+        headers: vec![(
+            "Link".to_owned(),
+            "<https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog?perPage=100&id=cursor-1>; rel=\"next\"".to_owned(),
+        )],
+        body: fixture("changelog.json").into_bytes(),
+    };
+    let second = HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: b"[]".to_vec(),
+    };
+    let transport = SequenceTransport::new(vec![first, second]);
+    let probe = transport.clone();
+    let entries = cloud_client(transport)
+        .changelog(&issue_key())
+        .expect("обе страницы читаются");
+
+    assert_eq!(entries.len(), 10);
+    let sent = probe.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2, "курсор следующей страницы отработан");
+    assert!(sent[1].url.contains("id=cursor-1"));
+    assert!(sent[1].url.contains("sort=asc"));
 }
 
 #[test]

@@ -135,11 +135,19 @@ pub fn task(view: &TaskView<'_>) -> String {
         );
     }
 
-    text.push_str(&format!("\n## Вложения ({})\n", view.attachments.len()));
-    if view.attachments.is_empty() {
+    // API отдаёт в общем списке и файлы комментариев. В карточке задачи
+    // показываем только её собственные вложения: остальные уже видны в
+    // тексте своих комментариев.
+    let attachments: Vec<&Attachment> = view
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.is_task_level())
+        .collect();
+    text.push_str(&format!("\n## Вложения ({})\n", attachments.len()));
+    if attachments.is_empty() {
         text.push_str("Вложений нет.\n");
     }
-    for attachment in view.attachments {
+    for attachment in attachments {
         text.push_str(&format!(
             "att-{}  {}  {}  {}{}{}\n",
             attachment.id,

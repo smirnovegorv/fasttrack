@@ -1,0 +1,19 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/screens/534",
+  "id": 534,
+  "version": 1,
+  "type": "workflow",
+  "comment": "",
+  "elements": [
+    {
+      "self": "https://api.tracker.yandex.net/v3/screens/534/elements/resolution",
+      "field": {
+        "self": "https://api.tracker.yandex.net/v3/fields/resolution",
+        "id": "resolution",
+        "display": "Резолюция"
+      },
+      "required": false
+    }
+  ],
+  "title": "Резолюция"
+}

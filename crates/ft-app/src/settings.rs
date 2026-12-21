@@ -1,9 +1,9 @@
-//! Окно настроек: тема оформления и сведения о системных возможностях.
+//! Окно настроек: тема оформления, автозапуск и сведения о системе.
 //!
-//! Выбор темы сохраняется сразу: окно настроек не имеет кнопки «Применить»,
-//! как и остальные переключатели приложения. Размер текста и контрастную
-//! схему Windows приложение читает само, поэтому здесь только показывает, что
-//! учтено.
+//! Выбор темы и автозапуска применяется сразу: окно настроек не имеет кнопки
+//! «Применить», как и остальные переключатели приложения. Размер текста и
+//! контрастную схему Windows приложение читает само, поэтому здесь только
+//! показывает, что учтено.
 
 use eframe::egui::{self, RichText};
 
@@ -17,6 +17,8 @@ use crate::widgets::footnote;
 pub enum SettingsAction {
     /// Открыть каталог с `config.json` в проводнике.
     OpenFolder,
+    /// Включить или выключить запуск при входе в Windows.
+    SetAutostart(bool),
 }
 
 /// Рисует окно настроек. `open` сбрасывается при закрытии крестиком.
@@ -24,6 +26,8 @@ pub fn window(
     ctx: &egui::Context,
     open: &mut bool,
     theme: &mut SavedTheme,
+    autostart: bool,
+    autostart_error: Option<&str>,
     system: &SystemSettings,
 ) -> Vec<SettingsAction> {
     if !*open {
@@ -93,7 +97,41 @@ pub fn window(
                 ui.add_space(4.0);
             }
 
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(6.0);
+
+            ui.label(RichText::new("Запуск").font(bold(13.0)).color(TEXT()));
+            ui.add_space(2.0);
+            let mut run_at_startup = autostart;
+            if ui
+                .checkbox(
+                    &mut run_at_startup,
+                    RichText::new("Запускать при входе в Windows").font(regular(13.0)),
+                )
+                .on_hover_text("Добавить FastTracker в автозагрузку текущего пользователя")
+                .changed()
+            {
+                actions.push(SettingsAction::SetAutostart(run_at_startup));
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "FastTracker будет открываться после входа в вашу учётную запись Windows.",
+                )
+                .font(regular(11.5))
+                .color(MUTED()),
+            );
+            if let Some(error) = autostart_error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Не удалось изменить автозапуск: {error}"))
+                        .font(regular(11.5))
+                        .color(DANGER()),
+                );
+            }
+
+            ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
 
@@ -175,7 +213,14 @@ mod tests {
 
         let mut actions = Vec::new();
         let mut output = ctx.run_pass(input, |ctx| {
-            actions = window(ctx, &mut open, &mut theme, &system);
+            actions = window(
+                ctx,
+                &mut open,
+                &mut theme,
+                true,
+                Some("нет доступа к реестру"),
+                &system,
+            );
         });
         output.textures_delta.clear();
 

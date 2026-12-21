@@ -1,0 +1,27 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/screens/532",
+  "id": 532,
+  "version": 1,
+  "type": "workflow",
+  "elements": [
+    {
+      "self": "https://api.tracker.yandex.net/v3/screens/532/elements/testStand",
+      "field": {
+        "self": "https://api.tracker.yandex.net/v3/fields/testStand",
+        "id": "testStand",
+        "display": "Стенд для тестирования"
+      },
+      "required": true
+    },
+    {
+      "self": "https://api.tracker.yandex.net/v3/screens/532/elements/assignee",
+      "field": {
+        "self": "https://api.tracker.yandex.net/v3/fields/assignee",
+        "id": "assignee",
+        "display": "Исполнитель"
+      },
+      "required": false
+    }
+  ],
+  "title": "Стенд для тестирования"
+}

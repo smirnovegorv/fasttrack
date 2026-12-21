@@ -152,6 +152,7 @@ mod tests {
             display: to.to_owned(),
             to_status_key: to.to_owned(),
             to_status_display: to.to_owned(),
+            screen_id: None,
         }
     }
 

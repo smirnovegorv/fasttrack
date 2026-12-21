@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ft_api::{FoundOrganization, IssuePatch, NewIssue};
-use ft_core::{Attachment, Board, Comment, EntityRef, Issue, IssueKey, Link, Queue, User};
+use ft_core::{
+    Attachment, Board, Comment, EntityRef, HistoryEntry, Issue, IssueKey, Link, Queue,
+    TransitionField, TransitionFieldKind, User,
+};
 
 use crate::config::{
     Config, SavedBoardView, SavedOrganization, SavedSortKey, WatchedIssue, WATCH_SNAPSHOT_VERSION,
@@ -123,6 +126,16 @@ pub struct ReplyTarget {
     pub author_id: String,
 }
 
+/// Какая вкладка открыта в нижней части карточки.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IssueTab {
+    /// Обсуждение задачи: открыто по умолчанию, как в веб-клиенте.
+    #[default]
+    Comments,
+    /// История изменений карточки.
+    History,
+}
+
 /// Открытая задача в панели.
 ///
 /// Поля приходят по мере загрузки: сначала карточка с доски (она уже есть),
@@ -140,6 +153,12 @@ pub struct OpenIssue {
     pub validating: bool,
     pub comments: Option<Vec<Comment>>,
     pub attachments: Option<Vec<Attachment>>,
+    /// История изменений: `None` — ещё грузится, `Some(Err(..))` — запрос
+    /// не удался. Успешная история хранится рядом с комментариями и не
+    /// пропадает при переключении вкладок.
+    pub history: Option<Result<Vec<HistoryEntry>, String>>,
+    /// Открытая вкладка внизу карточки.
+    pub bottom_tab: IssueTab,
     /// Связи с другими задачами.
     pub links: Option<Vec<Link>>,
     pub title_editing: bool,
@@ -192,6 +211,8 @@ impl OpenIssue {
             validating: true,
             comments: None,
             attachments: None,
+            history: None,
+            bottom_tab: IssueTab::Comments,
             links: None,
             title_editing: false,
             title_draft: String::new(),
@@ -448,6 +469,146 @@ impl Dictionaries {
                 known.issue_types.as_slice()
             })
     }
+}
+
+/// Форма обязательных полей, которую показывает переход между статусами.
+///
+/// Трекер возвращает экран перехода только когда у него есть поля; без
+/// заполнения обязательных полей он отвечает 422. Форма живёт в модели, а не
+/// в окне: так её заполнение, отмена и повторная отправка проверяются тестами
+/// без egui.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveForm {
+    pub key: IssueKey,
+    /// Статус, в который переводится задача.
+    pub target: EntityRef,
+    /// Статус до оптимистичного переноса: куда вернуть карточку при отмене.
+    pub previous: EntityRef,
+    pub fields: Vec<MoveFieldDraft>,
+    /// Ошибка последней попытки перевести задачу.
+    pub error: Option<String>,
+    /// Запрос перехода уже в пути: повторно не отправляем.
+    pub busy: bool,
+}
+
+impl MoveForm {
+    fn new(
+        key: IssueKey,
+        target: EntityRef,
+        previous: EntityRef,
+        fields: &[TransitionField],
+    ) -> Self {
+        Self {
+            key,
+            target,
+            previous,
+            fields: fields.iter().cloned().map(MoveFieldDraft::new).collect(),
+            error: None,
+            busy: false,
+        }
+    }
+
+    /// Можно ли отправлять переход: все обязательные поля заполнены.
+    pub fn is_complete(&self) -> bool {
+        self.fields.iter().all(MoveFieldDraft::is_filled)
+    }
+
+    fn payload(&self) -> Option<serde_json::Value> {
+        if !self.is_complete() {
+            return None;
+        }
+        let mut object = serde_json::Map::new();
+        for draft in &self.fields {
+            object.insert(draft.field.key.clone(), draft.json_value());
+        }
+        Some(serde_json::Value::Object(object))
+    }
+}
+
+/// Черновик одного поля на экране перехода.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveFieldDraft {
+    pub field: TransitionField,
+    pub value: MoveFieldValue,
+}
+
+impl MoveFieldDraft {
+    pub fn new(field: TransitionField) -> Self {
+        let value = match &field.kind {
+            TransitionFieldKind::Text => MoveFieldValue::Text(String::new()),
+            TransitionFieldKind::Choice(_) => MoveFieldValue::Choice(None),
+            TransitionFieldKind::User | TransitionFieldKind::Users => {
+                MoveFieldValue::Users(Vec::new())
+            }
+        };
+        Self { field, value }
+    }
+
+    pub fn is_filled(&self) -> bool {
+        match &self.value {
+            MoveFieldValue::Text(text) => !text.trim().is_empty(),
+            MoveFieldValue::Choice(choice) => choice
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()),
+            MoveFieldValue::Users(users) => !users.is_empty(),
+        }
+    }
+
+    /// Значение в том виде, в каком его ждёт тело выполнения перехода.
+    ///
+    /// Пользовательские поля принимают идентификатор (`trackerUid` или
+    /// `cloudUid`); массив пользователей — массив таких идентификаторов.
+    pub fn json_value(&self) -> serde_json::Value {
+        use serde_json::Value;
+        match &self.value {
+            MoveFieldValue::Text(text) => Value::String(text.clone()),
+            MoveFieldValue::Choice(Some(choice)) => Value::String(choice.clone()),
+            MoveFieldValue::Choice(None) => Value::Null,
+            MoveFieldValue::Users(ids) => {
+                if self.field.kind == TransitionFieldKind::User {
+                    ids.first()
+                        .map(|id| Value::String(id.clone()))
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Array(ids.iter().cloned().map(Value::String).collect())
+                }
+            }
+        }
+    }
+
+    /// Выбирает или снимает пользователя. Одиночное поле хранит одного,
+    /// множественное — добавляет и убирает по одному.
+    pub fn toggle_user(&mut self, id: &str) {
+        let MoveFieldValue::Users(selected) = &mut self.value else {
+            return;
+        };
+        match self.field.kind {
+            TransitionFieldKind::User => {
+                if selected.first().is_some_and(|current| current == id) {
+                    selected.clear();
+                } else {
+                    *selected = vec![id.to_owned()];
+                }
+            }
+            TransitionFieldKind::Users => {
+                if let Some(position) = selected.iter().position(|current| current == id) {
+                    selected.remove(position);
+                } else {
+                    selected.push(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Что пользователь уже ввёл в поле формы перехода.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveFieldValue {
+    Text(String),
+    Choice(Option<String>),
+    /// Выбранные идентификаторы пользователей: один или несколько.
+    Users(Vec<String>),
 }
 
 /// Сравнение моментов с учётом направления: задачи без даты всегда в конце.
@@ -722,6 +883,8 @@ pub struct BoardModel {
     /// Перемещения, которые сервер ещё не подтвердил: помним прежний статус,
     /// чтобы вернуть карточку на место при отказе.
     pending_moves: std::collections::HashMap<IssueKey, EntityRef>,
+    /// Открытая форма обязательных полей перехода между статусами.
+    pub move_form: Option<MoveForm>,
     /// Черновики закрытых задач: набранный текст не должен пропадать
     /// от нажатия на «×» или от переключения задачи.
     drafts: HashMap<IssueKey, Draft>,
@@ -782,6 +945,7 @@ impl BoardModel {
             notice: None,
             requested_images: std::collections::HashSet::new(),
             pending_moves: std::collections::HashMap::new(),
+            move_form: None,
             drafts: HashMap::new(),
             link_dialog: LinkDialog::default(),
             preview: None,
@@ -1007,6 +1171,10 @@ impl BoardModel {
                     self.remember_drafts();
                     self.open = None;
                     self.selected = None;
+                    // Форма перехода принадлежит прежней доске: её статусов
+                    // и задачи в новой уже нет.
+                    self.move_form = None;
+                    self.pending_moves.clear();
                     // У каждой доски свой порядок карточек и свой набор
                     // свёрнутых колонок: берём их из настроек.
                     if let Some(organization) = self.config.selected.clone() {
@@ -1221,6 +1389,21 @@ impl BoardModel {
                 if self.board.as_ref().map(|board| board.id) != Some(board_id) {
                     return Vec::new();
                 }
+                // Фоновый снимок мог успеть прочитать старый статус, пока
+                // переход ждёт заполнения формы. Не даём ему вернуть карточку
+                // назад: её место определяет незавершённое перемещение.
+                let mut issues = issues;
+                let optimistic: Vec<(IssueKey, EntityRef)> = self
+                    .pending_moves
+                    .keys()
+                    .filter_map(|key| self.known_status(key).map(|status| (key.clone(), status)))
+                    .collect();
+                for issue in &mut issues {
+                    if let Some((_, status)) = optimistic.iter().find(|(key, _)| key == &issue.key)
+                    {
+                        issue.status = status.clone();
+                    }
+                }
                 // Колонки, открытая задача и прокрутка не трогаются.
                 if self.searching {
                     self.board_issues = issues;
@@ -1259,6 +1442,12 @@ impl BoardModel {
                 }
                 self.inline_image_effects()
             }
+            Event::IssueHistory { key, history } => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
+                    open.history = Some(history);
+                }
+                Vec::new()
+            }
             Event::Saved { key, field, issue } => {
                 self.apply_issue(*issue, false);
                 self.save_confirmed(&key, field);
@@ -1277,6 +1466,34 @@ impl BoardModel {
             Event::Cover { .. } => Vec::new(),
             Event::IssueMoved { key } => {
                 self.pending_moves.remove(&key);
+                if let Some(form) = self.move_form.take().filter(|form| form.key == key) {
+                    self.notice = Some(format!(
+                        "Задача {} переведена в «{}»",
+                        form.key, form.target.display
+                    ));
+                }
+                Vec::new()
+            }
+            Event::MoveNeedsFields {
+                key,
+                to_status,
+                fields,
+            } => {
+                // Пока шёл запрос, пользователь мог отменить перенос или
+                // утащить карточку в другой статус: старая форма не нужна.
+                let still_pending = self.pending_moves.contains_key(&key);
+                let target_is_current = self
+                    .known_status(&key)
+                    .is_some_and(|status| status.key == to_status);
+                if !still_pending || !target_is_current {
+                    return Vec::new();
+                }
+                if let (Some(previous), Some(target)) = (
+                    self.pending_moves.get(&key).cloned(),
+                    self.known_status(&key),
+                ) {
+                    self.move_form = Some(MoveForm::new(key, target, previous, &fields));
+                }
                 Vec::new()
             }
             Event::IssueCreated(issue) => {
@@ -1322,6 +1539,13 @@ impl BoardModel {
                 // Возвращаем карточку туда, откуда её взяли.
                 if let Some(previous) = self.pending_moves.remove(&key) {
                     self.set_status(&key, previous);
+                }
+                // Если ошибка пришла из формы обязательных полей, не теряем
+                // введённое: остаёмся в форме и показываем причину рядом.
+                // Следующая отправка снова займёт место в pending_moves.
+                if let Some(form) = self.move_form.as_mut().filter(|form| form.key == key) {
+                    form.busy = false;
+                    form.error = Some(message.clone());
                 }
                 self.status = Status::Failed(message);
                 Vec::new()
@@ -1483,6 +1707,7 @@ impl BoardModel {
 
     /// Переключение доски из шапки.
     pub fn switch_board(&mut self, board_id: u64, name: String) -> Vec<Effect> {
+        self.cancel_move_form();
         self.config.board = Some(board_id);
         self.config.board_name = Some(name.clone());
         self.search_text.clear();
@@ -1615,6 +1840,8 @@ impl BoardModel {
         self.issues.clear();
         self.open = None;
         self.selected = None;
+        self.move_form = None;
+        self.pending_moves.clear();
         self.search_text.clear();
         self.searching = false;
         self.search_request = self.search_request.wrapping_add(1);
@@ -1922,6 +2149,21 @@ impl BoardModel {
         statuses
     }
 
+    /// Известный статус задачи: из карточки на доске или из открытой панели.
+    fn known_status(&self, key: &IssueKey) -> Option<EntityRef> {
+        self.issues
+            .iter()
+            .find(|issue| &issue.key == key)
+            .map(|issue| issue.status.clone())
+            .or_else(|| {
+                self.open
+                    .as_ref()
+                    .filter(|open| &open.key == key)
+                    .and_then(|open| open.issue.as_ref())
+                    .map(|issue| issue.status.clone())
+            })
+    }
+
     /// Перетаскивание карточки в зону статуса или выбор статуса в панели.
     ///
     /// Карточка переезжает сразу, не дожидаясь ответа сервера: иначе
@@ -1947,18 +2189,7 @@ impl BoardModel {
             return Vec::new();
         };
 
-        let current_status = self
-            .issues
-            .iter()
-            .find(|issue| &issue.key == key)
-            .map(|issue| issue.status.clone())
-            .or_else(|| {
-                self.open
-                    .as_ref()
-                    .filter(|open| &open.key == key)
-                    .and_then(|open| open.issue.as_ref())
-                    .map(|issue| issue.status.clone())
-            });
+        let current_status = self.known_status(key);
 
         let Some(current_status) = current_status else {
             return Vec::new();
@@ -1969,13 +2200,72 @@ impl BoardModel {
             return Vec::new();
         }
 
-        self.pending_moves
-            .insert(key.clone(), EntityRef::new("", &current_status.key, ""));
+        self.pending_moves.insert(key.clone(), current_status);
         self.set_status(key, target.clone());
 
         vec![Effect::Worker(Command::MoveIssue {
             key: key.clone(),
             to_status: target.key,
+            fields: None,
+        })]
+    }
+
+    /// Закрывает форму обязательных полей и возвращает карточку на место.
+    ///
+    /// Пока запрос перехода в пути, отменять нечего: результат всё равно
+    /// придёт, и форма должна дождаться его.
+    pub fn cancel_move_form(&mut self) {
+        let Some(form) = self.move_form.take() else {
+            return;
+        };
+        if form.busy {
+            self.move_form = Some(form);
+            return;
+        }
+        self.pending_moves.remove(&form.key);
+        self.set_status(&form.key, form.previous);
+    }
+
+    /// Отправляет переход с заполненными обязательными полями.
+    ///
+    /// Пока обязательные поля пусты, запрос не уходит: иначе Трекер снова
+    /// ответит 422. Повторное нажатие во время запроса тоже ничего не шлёт.
+    pub fn submit_move_form(&mut self) -> Vec<Effect> {
+        let (key, target, previous, fields) = {
+            let Some(form) = self.move_form.as_mut() else {
+                return Vec::new();
+            };
+            if form.busy {
+                return Vec::new();
+            }
+            let Some(fields) = form.payload() else {
+                form.error = Some("Заполните обязательные поля".to_owned());
+                return Vec::new();
+            };
+            form.busy = true;
+            form.error = None;
+            (
+                form.key.clone(),
+                form.target.clone(),
+                form.previous.clone(),
+                fields,
+            )
+        };
+
+        // После неудачной попытки форма осталась открытой, а карточка уже
+        // вернулась на место. Повторная отправка снова делает её целевой,
+        // чтобы подтверждение или новая ошибка обработались одинаково.
+        self.pending_moves.insert(key.clone(), previous);
+        self.set_status(&key, target);
+        self.status = Status::Ready;
+        let to_status = self
+            .known_status(&key)
+            .map(|status| status.key)
+            .unwrap_or_default();
+        vec![Effect::Worker(Command::MoveIssue {
+            key,
+            to_status,
+            fields: Some(fields),
         })]
     }
 
@@ -4214,6 +4504,219 @@ mod tests {
         );
     }
 
+    fn need_info_field() -> TransitionField {
+        TransitionField {
+            key: "pendingReplyFrom".to_owned(),
+            label: "Нужен ответ пользователя".to_owned(),
+            kind: TransitionFieldKind::Users,
+        }
+    }
+
+    fn stand_field() -> TransitionField {
+        TransitionField {
+            key: "testStand".to_owned(),
+            label: "Стенд для тестирования".to_owned(),
+            kind: TransitionFieldKind::Choice(vec!["exp2".to_owned(), "dev".to_owned()]),
+        }
+    }
+
+    fn move_waiting_for_fields(fields: Vec<TransitionField>) -> BoardModel {
+        let mut model = board_with_issue();
+        model.move_issue_to_status(&key("A-1"), "inProgress");
+        model.on_event(Event::MoveNeedsFields {
+            key: key("A-1"),
+            to_status: "inProgress".to_owned(),
+            fields,
+        });
+        model
+    }
+
+    #[test]
+    fn transition_with_required_fields_opens_form_and_keeps_target_pending() {
+        let model = move_waiting_for_fields(vec![need_info_field()]);
+        let form = model.move_form.as_ref().expect("форма открыта");
+
+        assert_eq!(form.key.as_str(), "A-1");
+        assert_eq!(form.target.key, "inProgress");
+        assert_eq!(form.target.display, "В работе");
+        assert_eq!(form.previous.key, "open");
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.fields[0].field.key, "pendingReplyFrom");
+        assert!(!form.is_complete());
+        assert_eq!(
+            model.issues[0].status.key, "inProgress",
+            "карточка ждёт заполнения в целевой колонке"
+        );
+        assert!(model.pending_moves.contains_key(&key("A-1")));
+    }
+
+    #[test]
+    fn cancelling_move_form_restores_previous_status_and_display() {
+        let mut model = move_waiting_for_fields(vec![need_info_field()]);
+
+        model.cancel_move_form();
+
+        assert!(model.move_form.is_none());
+        assert!(model.pending_moves.is_empty());
+        assert_eq!(model.issues[0].status.key, "open");
+        assert_eq!(
+            model.issues[0].status.display, "Открыт",
+            "возвращается не только ключ, но и название статуса"
+        );
+    }
+
+    #[test]
+    fn stale_fields_event_does_not_reopen_cancelled_form() {
+        let mut model = move_waiting_for_fields(vec![need_info_field()]);
+        model.cancel_move_form();
+
+        model.on_event(Event::MoveNeedsFields {
+            key: key("A-1"),
+            to_status: "inProgress".to_owned(),
+            fields: vec![need_info_field()],
+        });
+
+        assert!(model.move_form.is_none());
+        assert_eq!(model.issues[0].status.key, "open");
+    }
+
+    #[test]
+    fn background_refresh_does_not_undo_a_move_waiting_for_fields() {
+        let mut model = board_with_issue();
+        model.move_issue_to_status(&key("A-1"), "inProgress");
+
+        // Снимок доски, прочитанный до выполнения перехода, приносит старый
+        // статус, но карточка уже ждёт форму в целевой колонке.
+        model.on_event(Event::BoardRefreshed {
+            board_id: 5,
+            issues: vec![issue("A-1")],
+        });
+        assert_eq!(model.issues[0].status.key, "inProgress");
+
+        model.on_event(Event::MoveNeedsFields {
+            key: key("A-1"),
+            to_status: "inProgress".to_owned(),
+            fields: vec![need_info_field()],
+        });
+        assert!(
+            model.move_form.is_some(),
+            "форма всё равно открывается после фонового обновления"
+        );
+    }
+
+    #[test]
+    fn empty_required_fields_do_not_send_a_move() {
+        let mut model = move_waiting_for_fields(vec![need_info_field()]);
+
+        let effects = model.submit_move_form();
+
+        assert!(effects.is_empty());
+        let form = model.move_form.as_ref().expect("форма осталась");
+        assert!(!form.busy);
+        assert_eq!(form.error.as_deref(), Some("Заполните обязательные поля"));
+    }
+
+    #[test]
+    fn submitting_user_field_sends_identifier_array_and_closes_on_success() {
+        let mut model = move_waiting_for_fields(vec![need_info_field()]);
+        let form = model.move_form.as_mut().expect("форма открыта");
+        form.fields[0].toggle_user("8000000000000008");
+        assert!(form.is_complete());
+
+        let effects = model.submit_move_form();
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Worker(Command::MoveIssue { to_status, fields: Some(fields), .. })]
+                    if to_status == "inProgress"
+                        && fields == &serde_json::json!({
+                            "pendingReplyFrom": ["8000000000000008"]
+                        })
+            ),
+            "переход уходит с массивом идентификаторов пользователей: {effects:?}"
+        );
+        assert!(model.move_form.as_ref().expect("форма открыта").busy);
+        assert!(
+            model.submit_move_form().is_empty(),
+            "повторное нажатие, пока запрос в пути, второй переход не шлёт"
+        );
+
+        model.on_event(Event::IssueMoved { key: key("A-1") });
+        assert!(model.move_form.is_none());
+        assert!(model.pending_moves.is_empty());
+        assert_eq!(model.issues[0].status.key, "inProgress");
+    }
+
+    #[test]
+    fn choice_field_is_sent_as_the_selected_string() {
+        let mut model = move_waiting_for_fields(vec![stand_field()]);
+        let form = model.move_form.as_mut().expect("форма открыта");
+        form.fields[0].value = MoveFieldValue::Choice(Some("exp2".to_owned()));
+
+        let effects = model.submit_move_form();
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Worker(Command::MoveIssue { fields: Some(fields), .. })]
+                    if fields == &serde_json::json!({ "testStand": "exp2" })
+            ),
+            "выбор стенда уходит строкой: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn failed_form_submit_keeps_entered_value_and_lets_user_retry() {
+        let mut model = move_waiting_for_fields(vec![need_info_field()]);
+        let form = model.move_form.as_mut().expect("форма открыта");
+        form.fields[0].toggle_user("8000000000000008");
+        model.submit_move_form();
+
+        model.on_event(Event::MoveFailed {
+            key: key("A-1"),
+            message: "Трекер отклонил запрос".to_owned(),
+        });
+
+        let form = model.move_form.as_ref().expect("форма не теряется");
+        assert!(!form.busy);
+        assert_eq!(form.error.as_deref(), Some("Трекер отклонил запрос"));
+        assert_eq!(
+            form.fields[0].value,
+            MoveFieldValue::Users(vec!["8000000000000008".to_owned()]),
+            "введённый пользователь остаётся в форме"
+        );
+        assert_eq!(model.issues[0].status.key, "open");
+        assert!(model.pending_moves.is_empty());
+
+        let retry = model.submit_move_form();
+        assert!(matches!(
+            retry.as_slice(),
+            [Effect::Worker(Command::MoveIssue {
+                fields: Some(_),
+                ..
+            })]
+        ));
+        assert_eq!(model.issues[0].status.key, "inProgress");
+        assert!(model.pending_moves.contains_key(&key("A-1")));
+    }
+
+    #[test]
+    fn single_user_field_replaces_selection_and_sends_a_string() {
+        let mut draft = MoveFieldDraft::new(TransitionField {
+            key: "assignee".to_owned(),
+            label: "Исполнитель".to_owned(),
+            kind: TransitionFieldKind::User,
+        });
+        draft.toggle_user("1");
+        draft.toggle_user("2");
+        assert_eq!(draft.value, MoveFieldValue::Users(vec!["2".to_owned()]));
+        assert_eq!(draft.json_value(), serde_json::json!("2"));
+
+        draft.toggle_user("2");
+        assert!(!draft.is_filled());
+    }
+
     #[test]
     fn drag_updates_open_panel_status() {
         let mut model = board_with_issue();
@@ -4552,6 +5055,7 @@ mod write_tests {
             key: key("A-1"),
             comment: Comment {
                 id: "1".to_owned(),
+                long_id: None,
                 text: "Текст".to_owned(),
                 author: None,
                 created_at: None,
@@ -4617,6 +5121,7 @@ mod write_tests {
             ),
             width: None,
             height: None,
+            comment_id: None,
         }]);
 
         let text = "![схема](/ajax/v2/attachments/11?inline=true)";
@@ -5329,6 +5834,7 @@ mod search_tests {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+    use ft_core::{HistoryChange, HistoryKind};
 
     fn key(value: &str) -> IssueKey {
         IssueKey::parse(value).expect("ключ корректен")
@@ -5337,6 +5843,7 @@ mod panel_tests {
     fn comment(id: &str, text: &str) -> Comment {
         Comment {
             id: id.to_owned(),
+            long_id: None,
             text: text.to_owned(),
             author: Some(User::new("1", "Иван Петров")),
             created_at: None,
@@ -5427,6 +5934,99 @@ mod panel_tests {
             open.comment_docs.contains_key("7"),
             "комментарий разобран при загрузке"
         );
+    }
+
+    fn history_event() -> HistoryEntry {
+        HistoryEntry {
+            id: "event-1".to_owned(),
+            author: Some(User::new("1", "Егор Смирнов")),
+            at: None,
+            kind: HistoryKind::Updated,
+            changes: vec![HistoryChange {
+                title: "Статус".to_owned(),
+                before: Some("Новый".to_owned()),
+                after: Some("В работе".to_owned()),
+                removed: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn bottom_tab_defaults_to_comments_and_resets_on_reopen() {
+        let mut model = model();
+        assert_eq!(
+            model.open.as_ref().expect("задача открыта").bottom_tab,
+            IssueTab::Comments
+        );
+
+        model.open.as_mut().expect("задача открыта").bottom_tab = IssueTab::History;
+        model.open_issue(key("A-2"));
+
+        assert_eq!(
+            model.open.as_ref().expect("задача открыта").bottom_tab,
+            IssueTab::Comments,
+            "при открытии другой задачи снова показываются комментарии"
+        );
+    }
+
+    #[test]
+    fn history_event_populates_only_the_matching_open_issue() {
+        let mut model = model();
+        assert!(model
+            .open
+            .as_ref()
+            .expect("задача открыта")
+            .history
+            .is_none());
+
+        let effects = model.on_event(Event::IssueHistory {
+            key: key("A-1"),
+            history: Ok(vec![history_event()]),
+        });
+        assert!(effects.is_empty());
+        let stored = model
+            .open
+            .as_ref()
+            .expect("задача открыта")
+            .history
+            .as_ref()
+            .expect("история пришла")
+            .as_ref()
+            .expect("история разобрана");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind.label(), "задача обновлена");
+
+        model.on_event(Event::IssueHistory {
+            key: key("A-2"),
+            history: Ok(Vec::new()),
+        });
+        assert_eq!(
+            model
+                .open
+                .as_ref()
+                .expect("задача открыта")
+                .history
+                .as_ref()
+                .expect("история на месте")
+                .as_ref()
+                .expect("успешная история")
+                .len(),
+            1,
+            "запоздавший ответ другой задачи не затирает открытую"
+        );
+    }
+
+    #[test]
+    fn history_load_error_is_available_to_the_tab() {
+        let mut model = model();
+        model.on_event(Event::IssueHistory {
+            key: key("A-1"),
+            history: Err("нет доступа к истории".to_owned()),
+        });
+
+        let open = model.open.as_ref().expect("задача открыта");
+        assert_eq!(open.history, Some(Err("нет доступа к истории".to_owned())));
+        assert_eq!(open.bottom_tab, IssueTab::Comments);
     }
 
     #[test]
@@ -5563,6 +6163,7 @@ mod panel_tests {
             thumbnail_url: Some(format!("https://api/tracker/attachments/{id}/thumb")),
             width: Some(800),
             height: Some(600),
+            comment_id: None,
         }
     }
 
@@ -6955,6 +7556,7 @@ mod paste_tests {
             thumbnail_url: None,
             width: None,
             height: None,
+            comment_id: None,
         }
     }
 
@@ -7205,6 +7807,7 @@ mod reply_tests {
     fn comment(id: &str, text: &str, author: Option<User>) -> Comment {
         Comment {
             id: id.to_owned(),
+            long_id: None,
             text: text.to_owned(),
             author,
             created_at: None,

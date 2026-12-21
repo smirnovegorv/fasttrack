@@ -24,6 +24,12 @@ pub fn run() {
         remove_tree(&path);
     }
 
+    // Иначе после удаления Windows при следующем входе пыталась бы запустить
+    // уже несуществующий файл.
+    if let Err(error) = crate::autostart::remove() {
+        ft_log::warn("uninstall", format!("автозапуск не удалён: {error}"));
+    }
+
     // Хранилище учётных данных не лежит на диске в виде файлов каталога,
     // поэтому его чистим отдельно.
     crate::secret::clear();

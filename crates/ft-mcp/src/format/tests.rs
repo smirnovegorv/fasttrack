@@ -93,6 +93,7 @@ fn attachment() -> Attachment {
         thumbnail_url: None,
         width: Some(747),
         height: Some(492),
+        comment_id: None,
     }
 }
 
@@ -160,6 +161,7 @@ fn task_shows_fields_transitions_and_attachments() {
     let issue = issue();
     let comments = vec![Comment {
         id: "1".into(),
+        long_id: None,
         text: "Приложила скриншот".into(),
         author: None,
         created_at: None,
@@ -170,6 +172,7 @@ fn task_shows_fields_transitions_and_attachments() {
         display: "На проверку".into(),
         to_status_key: "review".into(),
         to_status_display: "На проверке".into(),
+        screen_id: None,
     }];
     let links = vec![Link {
         id: "5".into(),
@@ -234,12 +237,14 @@ fn duplicate_transition_targets_are_printed_once() {
             display: "Закрыть".into(),
             to_status_key: "closed".into(),
             to_status_display: "Закрыт".into(),
+            screen_id: None,
         },
         Transition {
             id: "closed".into(),
             display: "Закрыть".into(),
             to_status_key: "closed".into(),
             to_status_display: "Закрыт".into(),
+            screen_id: None,
         },
     ];
     let text = task(&TaskView {
@@ -391,6 +396,7 @@ fn comment_header_carries_its_id() {
     let issue = issue();
     let comments = vec![Comment {
         id: "1791".into(),
+        long_id: None,
         text: "Готово".into(),
         author: None,
         created_at: None,
@@ -406,6 +412,32 @@ fn comment_header_carries_its_id() {
         files: &[],
     });
     assert!(text.contains("### [1] id 1791"));
+}
+
+#[test]
+fn task_attachments_exclude_files_attached_to_comments() {
+    let issue = issue();
+    let mut comment_file = attachment();
+    comment_file.id = "1639".into();
+    comment_file.name = "comment.png".into();
+    comment_file.comment_id = Some("6b24190a76b8c36be4acd5fe".into());
+    let attachments = vec![attachment(), comment_file];
+
+    let text = task(&TaskView {
+        issue: &issue,
+        board: None,
+        comments: &[],
+        attachments: &attachments,
+        transitions: &[],
+        links: &[],
+        images: &[],
+        files: &[],
+    });
+
+    assert!(text.contains("## Вложения (1)"));
+    assert!(text.contains("att-1638"));
+    assert!(!text.contains("att-1639"));
+    assert!(!text.contains("comment.png"));
 }
 
 #[test]

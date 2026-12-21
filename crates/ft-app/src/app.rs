@@ -93,6 +93,8 @@ pub struct FastTrackerApp {
     about_open: bool,
     /// Открыто окно настроек.
     settings_open: bool,
+    /// Почему не удалось изменить автозапуск: показывается в окне настроек.
+    autostart_error: Option<String>,
     /// Последние прочитанные системные настройки Windows.
     system: crate::system::SystemSettings,
     /// Что уже применено к окну: чтобы не пересобирать стили каждый кадр.
@@ -141,6 +143,7 @@ impl FastTrackerApp {
         // Геометрию прошлого запуска помним с первого кадра: если приложение
         // закроют раньше, чем окно нарисуется, сохранять всё равно будет что.
         let window_geometry = config.window.filter(|window| window.is_usable());
+        let autostart_error = sync_autostart(&config);
 
         let mut app = Self {
             model: BoardModel::new(config),
@@ -174,6 +177,7 @@ impl FastTrackerApp {
             journal: JournalUi::default(),
             about_open: false,
             settings_open: false,
+            autostart_error,
             system: crate::system::SystemSettings::default(),
             applied_appearance: None,
             applied_text_scale: None,
@@ -1039,6 +1043,27 @@ impl FastTrackerApp {
     fn new_issue_window(&mut self, ctx: &egui::Context) {
         let effects = new_issue_dialog(ctx, &mut self.model);
         self.apply(effects);
+    }
+
+    /// Форма обязательных полей перехода между статусами.
+    fn move_form_window(&mut self, ctx: &egui::Context) {
+        if self.model.move_form.is_none() {
+            return;
+        }
+        let users = self.model.dictionaries.users.clone();
+        let action = self
+            .model
+            .move_form
+            .as_mut()
+            .and_then(|form| crate::move_form::show(ctx, form, &users));
+        match action {
+            Some(crate::move_form::MoveFormAction::Submit) => {
+                let effects = self.model.submit_move_form();
+                self.apply(effects);
+            }
+            Some(crate::move_form::MoveFormAction::Cancel) => self.model.cancel_move_form(),
+            None => {}
+        }
     }
 
     fn board_area(&mut self, ui: &mut egui::Ui) {
@@ -1986,11 +2011,19 @@ impl FastTrackerApp {
         ctx.request_repaint();
     }
 
-    /// Окно настроек: выбор темы и сведения о системе.
+    /// Окно настроек: тема, автозапуск и сведения о системе.
     fn settings_window(&mut self, ctx: &egui::Context) {
         let before = self.model.config().theme;
         let mut theme = before;
-        let actions = settings::window(ctx, &mut self.settings_open, &mut theme, &self.system);
+        let autostart = self.model.config().autostart;
+        let actions = settings::window(
+            ctx,
+            &mut self.settings_open,
+            &mut theme,
+            autostart,
+            self.autostart_error.as_deref(),
+            &self.system,
+        );
 
         if theme != before {
             self.model.config_mut().theme = theme;
@@ -2004,6 +2037,28 @@ impl FastTrackerApp {
         for action in actions {
             match action {
                 SettingsAction::OpenFolder => open_settings_folder(),
+                SettingsAction::SetAutostart(enabled) => {
+                    match crate::autostart::set_enabled(enabled) {
+                        Ok(()) => {
+                            self.model.config_mut().autostart = enabled;
+                            self.autostart_error = None;
+                            self.persist();
+                            ft_log::info(
+                                "autostart",
+                                if enabled {
+                                    "автозапуск при входе в Windows включён"
+                                } else {
+                                    "автозапуск при входе в Windows выключен"
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            ft_log::warn("autostart", format!("автозапуск не изменён: {error}"));
+                            self.autostart_error = Some(error);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -2802,6 +2857,34 @@ fn take_shortcuts(ctx: &egui::Context) -> Shortcuts {
     Shortcuts { journal, about }
 }
 
+/// Приводит запись автозапуска в реестре к сохранённой настройке.
+///
+/// Включённый автозапуск обновляет путь к исполняемому файлу после переноса
+/// или обновления приложения; выключенный убирает нашу запись. Ошибку не
+/// роняем в журнал молча: окно настроек покажет её рядом с переключателем.
+fn sync_autostart(config: &Config) -> Option<String> {
+    match crate::autostart::set_enabled(config.autostart) {
+        Ok(()) => {
+            ft_log::debug(
+                "autostart",
+                if config.autostart {
+                    "автозапуск при входе в Windows включён"
+                } else {
+                    "автозапуск при входе в Windows выключен"
+                },
+            );
+            None
+        }
+        Err(error) => {
+            ft_log::warn(
+                "autostart",
+                format!("автозапуск не приведён к настройке: {error}"),
+            );
+            Some(error)
+        }
+    }
+}
+
 /// Открывает каталог настроек: там config.json и запасной файл токена, если
 /// хранилище учётных данных недоступно.
 fn open_settings_folder() {
@@ -2908,6 +2991,7 @@ impl eframe::App for FastTrackerApp {
         self.journal_window(ui.ctx());
         self.about_window(ui.ctx());
         self.settings_window(ui.ctx());
+        self.move_form_window(ui.ctx());
     }
 
     /// Штатное закрытие: сохраняем сеанс и снимаем отметку о запуске, иначе

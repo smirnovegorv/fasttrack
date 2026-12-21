@@ -117,6 +117,11 @@ impl QueueDto {
 pub struct UserDto {
     #[serde(default)]
     pub id: Option<IdValue>,
+    /// Идентификатор пользователя в Трекере. Именно он подходит для записи
+    /// полей-пользователей; `uid` в ответе `/users` обычно совпадает с ним,
+    /// но полагаться на это не стоит.
+    #[serde(default)]
+    pub tracker_uid: Option<IdValue>,
     #[serde(default)]
     pub uid: Option<IdValue>,
     #[serde(default)]
@@ -138,6 +143,7 @@ impl UserDto {
     pub fn user_id(&self) -> String {
         self.id
             .clone()
+            .or_else(|| self.tracker_uid.clone())
             .or_else(|| self.uid.clone())
             .map(IdValue::into_string)
             .unwrap_or_default()
@@ -280,6 +286,9 @@ pub struct BoardColumnDto {
 #[serde(rename_all = "camelCase")]
 pub struct CommentDto {
     pub id: IdValue,
+    /// Длинный идентификатор: на него ссылается `commentId` вложений.
+    #[serde(default)]
+    pub long_id: Option<String>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -295,6 +304,55 @@ pub struct TransitionDto {
     pub display: String,
     #[serde(default)]
     pub to: Option<EntityDto>,
+    /// Экран перехода. В ответе о переходах у него только ссылка и id.
+    #[serde(default)]
+    pub screen: Option<EntityDto>,
+}
+
+/// Экран перехода со списком полей.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScreenDto {
+    #[serde(default)]
+    pub elements: Vec<ScreenElementDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScreenElementDto {
+    #[serde(default)]
+    pub field: Option<EntityDto>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Описание поля задачи: что это за значение и из чего его выбирать.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldDto {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub schema: Option<FieldSchemaDto>,
+    #[serde(default)]
+    pub options_provider: Option<FieldOptionsProviderDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FieldSchemaDto {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    /// У массива здесь имя типа элементов: `user`, `string` и т. п.
+    #[serde(default)]
+    pub items: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FieldOptionsProviderDto {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    /// Готовые варианты фиксированного списка. У остальных провайдеров
+    /// значения приходят отдельным запросом или подсказкой, а не здесь.
+    #[serde(default)]
+    pub values: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -355,6 +413,110 @@ pub struct AttachmentDto {
     pub thumbnail: Option<String>,
     #[serde(default)]
     pub metadata: Option<AttachmentMetadataDto>,
+    /// Длинный идентификатор комментария, к которому приложен файл.
+    /// У вложения самой задачи поле отсутствует.
+    #[serde(default, rename = "commentId")]
+    pub comment_id: Option<String>,
+}
+
+/// Событие истории изменений задачи.
+///
+/// Кроме описанных в документации полей и комментариев Трекер присылает
+/// `links` и `attachments`: по ним видно, какую именно связь или файл
+/// добавили либо удалили.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogEntryDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub updated_by: Option<UserDto>,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub fields: Vec<HistoryFieldDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub links: Vec<HistoryLinkChangeDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub attachments: HistoryAttachmentsDto,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub comments: HistoryCommentsDto,
+}
+
+/// Изменение одного поля задачи.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryFieldDto {
+    #[serde(default)]
+    pub field: Option<EntityDto>,
+    /// Значение до и после изменения бывает строкой, объектом, массивом или
+    /// `null`: форма зависит от поля.
+    #[serde(default)]
+    pub from: Option<serde_json::Value>,
+    #[serde(default)]
+    pub to: Option<serde_json::Value>,
+}
+
+/// Одно изменение в списке связей: добавление, удаление или замена.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryLinkChangeDto {
+    #[serde(default)]
+    pub from: Option<HistoryLinkDto>,
+    #[serde(default)]
+    pub to: Option<HistoryLinkDto>,
+}
+
+/// Связь в событии истории.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryLinkDto {
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default, rename = "type")]
+    pub link_type: Option<LinkTypeDto>,
+    #[serde(default)]
+    pub object: Option<EntityDto>,
+}
+
+/// Добавленные или удалённые вложения.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryAttachmentsDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub added: Vec<HistoryItemDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub removed: Vec<HistoryItemDto>,
+}
+
+/// Добавленные, удалённые или изменённые комментарии.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryCommentsDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub added: Vec<HistoryItemDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub removed: Vec<HistoryItemDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated: Vec<HistoryCommentUpdateDto>,
+}
+
+/// Краткое описание комментария или файла в событии истории.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItemDto {
+    #[serde(default)]
+    pub id: Option<IdValue>,
+    #[serde(default)]
+    pub display: String,
+}
+
+/// Изменение текста комментария.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HistoryCommentUpdateDto {
+    #[serde(default)]
+    pub comment: Option<HistoryItemDto>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 /// Разбирает «747x492» в пару чисел.

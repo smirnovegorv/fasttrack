@@ -16,11 +16,22 @@ pub struct Attachment {
     pub thumbnail_url: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Идентификатор комментария, к которому приложен файл.
+    ///
+    /// Трекер отдаёт в этом поле длинный идентификатор комментария (`longId`),
+    /// а не его номер. `None` означает вложение самой задачи: именно такие
+    /// файлы показываются в блоке вложений карточки.
+    pub comment_id: Option<String>,
 }
 
 impl Attachment {
     pub fn is_image(&self) -> bool {
         self.mime_type.starts_with("image/")
+    }
+
+    /// Приложен ли файл к самой задаче, а не к одному из комментариев.
+    pub fn is_task_level(&self) -> bool {
+        self.comment_id.is_none()
     }
 
     /// Адрес для предпросмотра: миниатюра, если Трекер её отдал.
@@ -118,6 +129,7 @@ mod tests {
             ),
             width: Some(747),
             height: Some(492),
+            comment_id: None,
         }
     }
 
@@ -131,6 +143,18 @@ mod tests {
         let mut file = image();
         file.mime_type = "application/zip".into();
         assert!(!file.is_image());
+    }
+
+    #[test]
+    fn attachment_with_a_comment_owner_is_not_task_level() {
+        let mut file = image();
+        assert!(file.is_task_level());
+
+        file.comment_id = Some("6b24190a76b8c36be4acd5fe".into());
+        assert!(
+            !file.is_task_level(),
+            "вложение комментария не должно попадать в блок вложений задачи"
+        );
     }
 
     #[test]

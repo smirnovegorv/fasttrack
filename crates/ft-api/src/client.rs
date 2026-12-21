@@ -4,8 +4,8 @@
 //! [`HttpTransport`], поэтому в тестах вместо сети подставляется заглушка.
 
 use ft_core::{
-    Attachment, Board, BoardColumn, Comment, EntityRef, Issue, IssueKey, Link, LinkType, Queue,
-    Transition, User,
+    Attachment, Board, BoardColumn, Comment, EntityRef, HistoryEntry, Issue, IssueKey, Link,
+    LinkType, Queue, Transition, TransitionField, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,6 +28,12 @@ const PAGE_SIZE: u32 = 100;
 /// Защита от бесконечного цикла, если API перестанет уменьшать страницу:
 /// 500 сотрудников или очередей для инструмента достаточно.
 const MAX_REFERENCE_PAGES: u32 = 5;
+
+/// Сколько страниц истории читаем максимум.
+///
+/// История бывает длинной, но бесконечной прокрутки в карточке нет: на
+/// двух тысячах событий останавливаемся, чтобы не занять очередь запросов.
+const MAX_HISTORY_PAGES: usize = 20;
 
 /// Сколько символов ответа показывать в тексте ошибки.
 const ERROR_BODY_LIMIT: usize = 300;
@@ -185,6 +191,40 @@ impl<T: HttpTransport> TrackerClient<T> {
         Ok(dtos.into_iter().map(convert::transition).collect())
     }
 
+    /// Обязательные поля экрана перехода.
+    ///
+    /// Если у перехода нет экрана, список пуст. Экран может содержать и
+    /// необязательные поля — они не нужны для выполнения перехода и в форму
+    /// не попадают. Вид каждого обязательного поля уточняется отдельным
+    /// запросом к `/fields/{key}`: там лежит тип значения и готовые варианты
+    /// фиксированного списка.
+    pub fn transition_fields(
+        &self,
+        transition: &Transition,
+    ) -> Result<Vec<TransitionField>, ApiError> {
+        let Some(screen_id) = transition.screen_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let screen: dto::ScreenDto = self.get(&format!("/screens/{screen_id}"), &[])?;
+        let mut fields = Vec::new();
+        for element in screen.elements.iter().filter(|element| element.required) {
+            let Some(field) = element.field.as_ref() else {
+                continue;
+            };
+            let key = field.key_or_id();
+            if key.trim().is_empty() {
+                continue;
+            }
+            let definition: dto::FieldDto = self.get(&format!("/fields/{key}"), &[])?;
+            fields.push(convert::transition_field(
+                &key,
+                &field.display_name(),
+                &definition,
+            ));
+        }
+        Ok(fields)
+    }
+
     /// Справочник приоритетов организации.
     pub fn priorities(&self) -> Result<Vec<EntityRef>, ApiError> {
         let dtos: Vec<dto::EntityDto> = self.get("/priorities", &page_query())?;
@@ -285,6 +325,45 @@ impl<T: HttpTransport> TrackerClient<T> {
     pub fn attachments(&self, key: &IssueKey) -> Result<Vec<Attachment>, ApiError> {
         let dtos: Vec<dto::AttachmentDto> = self.get(&format!("/issues/{key}/attachments"), &[])?;
         Ok(dtos.into_iter().filter_map(convert::attachment).collect())
+    }
+
+    /// История изменений задачи: кто, когда и что изменил.
+    ///
+    /// Трекер отдаёт её постранично и в заголовке `Link` кладёт курсор
+    /// следующей страницы (`id=…`). Читаем страницы подряд, пока сервер
+    /// предлагает продолжение.
+    pub fn changelog(&self, key: &IssueKey) -> Result<Vec<HistoryEntry>, ApiError> {
+        let path = format!("/issues/{key}/changelog");
+        let mut query = vec![
+            ("perPage".to_owned(), PAGE_SIZE.to_string()),
+            ("sort".to_owned(), "asc".to_owned()),
+        ];
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+
+        for _ in 0..MAX_HISTORY_PAGES {
+            let response =
+                self.send_response(Method::Get, &path, &query, None, RequestClass::General)?;
+            let next_id = next_changelog_id(&response.headers);
+            let dtos: Vec<dto::ChangelogEntryDto> = self.decode(&response.body)?;
+            let count = dtos.len();
+            entries.extend(dtos.into_iter().map(|dto| convert::history_entry(dto, key)));
+
+            let Some(id) = next_id else {
+                break;
+            };
+            // Защита от зацикленного курсора: повторный id не должен
+            // заставлять вечно перечитывать одну и ту же страницу.
+            if count == 0 || !seen_ids.insert(id.clone()) {
+                break;
+            }
+            query = vec![
+                ("perPage".to_owned(), PAGE_SIZE.to_string()),
+                ("sort".to_owned(), "asc".to_owned()),
+                ("id".to_owned(), id),
+            ];
+        }
+        Ok(entries)
     }
 
     /// Скачивает картинку по публичному адресу без токена.
@@ -510,6 +589,51 @@ fn truncate(text: &str) -> String {
         result.push('…');
     }
     result
+}
+
+/// Достаёт курсор следующей страницы истории из заголовка `Link`.
+fn next_changelog_id(headers: &[(String, String)]) -> Option<String> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("Link") {
+            continue;
+        }
+        for part in value.split(',') {
+            let Some((target, parameters)) = part.split_once(';') else {
+                continue;
+            };
+            let is_next = parameters.split(';').any(|parameter| {
+                let parameter = parameter.trim();
+                parameter
+                    .strip_prefix("rel=")
+                    .is_some_and(|relation| relation.trim().trim_matches('"') == "next")
+            });
+            if !is_next {
+                continue;
+            }
+            let target = target.trim();
+            let Some(target) = target
+                .strip_prefix('<')
+                .and_then(|target| target.strip_suffix('>'))
+            else {
+                continue;
+            };
+            let absolute = if target.contains("://") {
+                target.to_owned()
+            } else {
+                format!(
+                    "https://api.tracker.yandex.net/{}",
+                    target.trim_start_matches('/')
+                )
+            };
+            let Ok(url) = Url::parse(&absolute) else {
+                continue;
+            };
+            if let Some((_, id)) = url.query_pairs().find(|(name, _)| name == "id") {
+                return Some(id.into_owned());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

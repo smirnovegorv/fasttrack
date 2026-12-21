@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::{Cover, DomainError, EntityRef, User};
+use crate::{Attachment, Cover, DomainError, EntityRef, User};
 
 /// Ключ задачи вида `BACKEND-1302`.
 ///
@@ -136,9 +136,25 @@ impl Issue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
     pub id: String,
+    /// Длинный идентификатор комментария: на него ссылается поле `commentId`
+    /// у вложений. В ответах API может отсутствовать.
+    pub long_id: Option<String>,
     pub text: String,
     pub author: Option<User>,
     pub created_at: Option<DateTime<FixedOffset>>,
+}
+
+impl Comment {
+    /// Принадлежит ли вложение этому комментарию.
+    ///
+    /// Трекер хранит у вложения `longId` комментария, но в разных ответах
+    /// встречается и обычный номер, поэтому проверяем оба варианта.
+    pub fn owns_attachment(&self, attachment: &Attachment) -> bool {
+        let Some(owner) = attachment.comment_id.as_deref() else {
+            return false;
+        };
+        owner == self.id || self.long_id.as_deref() == Some(owner)
+    }
 }
 
 /// Доступный переход между статусами.
@@ -149,6 +165,39 @@ pub struct Transition {
     pub display: String,
     pub to_status_key: String,
     pub to_status_display: String,
+    /// Экран перехода, если его настроили в рабочем процессе очереди.
+    ///
+    /// Сам экран с полями запрашивается отдельно: в ответе о переходах
+    /// приходит только ссылка на него.
+    pub screen_id: Option<String>,
+}
+
+/// Обязательное поле на экране перехода между статусами.
+///
+/// Трекер отдаёт экран как список элементов, у каждого из которых есть
+/// признак `required`. В форму попадают только обязательные: без них
+/// переход всё равно отклонится.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitionField {
+    /// Ключ поля в теле запроса выполнения перехода.
+    pub key: String,
+    /// Название, которое показывает Трекер.
+    pub label: String,
+    /// Как поле заполняется и в каком виде уходит на сервер.
+    pub kind: TransitionFieldKind,
+}
+
+/// Вид значения обязательного поля перехода.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransitionFieldKind {
+    /// Один пользователь: в запросе его идентификатор строкой.
+    User,
+    /// Несколько пользователей: в запросе массив идентификаторов.
+    Users,
+    /// Выбор из фиксированного списка значений, например стенда.
+    Choice(Vec<String>),
+    /// Строка, число или дата: вводится текстом и уходит строкой.
+    Text,
 }
 
 /// Направление связи между задачами.
@@ -389,5 +438,41 @@ mod tests {
         assert!(link.is_closed());
         link.target_status_category = Some("cancelled".into());
         assert!(!link.is_closed());
+    }
+
+    #[test]
+    fn comment_owns_attachment_by_long_or_numeric_id() {
+        let comment = Comment {
+            id: "9819".into(),
+            long_id: Some("6b24190a76b8c36be4acd5fe".into()),
+            text: "Скриншот во вложении".into(),
+            author: None,
+            created_at: None,
+        };
+        let mut file = Attachment {
+            id: "6976".into(),
+            name: "image.png".into(),
+            mime_type: "image/png".into(),
+            size: 10,
+            content_url: "https://example/attachments/6976".into(),
+            thumbnail_url: None,
+            width: None,
+            height: None,
+            comment_id: Some("6b24190a76b8c36be4acd5fe".into()),
+        };
+
+        assert!(
+            comment.owns_attachment(&file),
+            "сервер хранит у вложения longId комментария"
+        );
+        file.comment_id = Some("9819".into());
+        assert!(comment.owns_attachment(&file), "обычный id тоже подходит");
+        file.comment_id = Some("другой".into());
+        assert!(!comment.owns_attachment(&file));
+        file.comment_id = None;
+        assert!(
+            !comment.owns_attachment(&file),
+            "вложение задачи не принадлежит комментарию"
+        );
     }
 }

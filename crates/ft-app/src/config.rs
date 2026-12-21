@@ -225,6 +225,9 @@ pub struct Config {
     /// Тема интерфейса: системная, светлая или тёмная.
     #[serde(default)]
     pub theme: SavedTheme,
+    /// Запускать ли приложение при входе в Windows.
+    #[serde(default)]
+    pub autostart: bool,
     /// Порт MCP-сервера. `None` — порт по умолчанию.
     #[serde(default)]
     pub mcp_port: Option<u16>,
@@ -691,6 +694,20 @@ mod tests {
     }
 
     #[test]
+    fn autostart_is_off_by_default_and_survives_restart() {
+        assert!(!Config::default().autostart);
+
+        let path = temp_path("autostart");
+        let config = Config {
+            autostart: true,
+            ..Config::default()
+        };
+        config.save(&path).expect("сохранено");
+        assert!(Config::load(&path).autostart);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn config_from_previous_version_still_loads() {
         let path = temp_path("old");
         std::fs::write(&path, r#"{"board":5,"board_name":"Доска"}"#).expect("файл записан");
@@ -709,6 +726,7 @@ mod tests {
             SavedTheme::System,
             "без сохранённого выбора тема системная"
         );
+        assert!(!config.autostart, "автозапуск по умолчанию выключен");
         std::fs::remove_file(&path).ok();
     }
 

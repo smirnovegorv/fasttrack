@@ -23,7 +23,7 @@ use ft_api::{
     CloudClient, Credentials, DirectoryClient, FoundOrganization, IssuePatch, IssueQuery, NewIssue,
     Token, TrackerClient, TrackerWriter, UreqTransport, WriteAccess,
 };
-use ft_core::{Attachment, Board, Comment, Issue, IssueKey, Link};
+use ft_core::{Attachment, Board, Comment, HistoryEntry, Issue, IssueKey, Link, TransitionField};
 use ft_images::{CacheConfig, DecodedImage, FetchError, ImageCache, ImageFetcher};
 
 use crate::config::SavedOrganization;
@@ -422,6 +422,9 @@ pub enum Command {
     MoveIssue {
         key: IssueKey,
         to_status: String,
+        /// Заполненные обязательные поля экрана перехода. `None` — первый
+        /// шаг: сначала узнать у Трекера, нужны ли они.
+        fields: Option<serde_json::Value>,
     },
     LoadImage {
         key: String,
@@ -576,9 +579,20 @@ pub enum Event {
         attachments: Vec<Attachment>,
         cached: bool,
     },
+    /// Пришла история изменений задачи.
+    IssueHistory {
+        key: IssueKey,
+        history: Result<Vec<HistoryEntry>, String>,
+    },
     /// Переход выполнен.
     IssueMoved {
         key: IssueKey,
+    },
+    /// Перед переходом нужно заполнить обязательные поля его экрана.
+    MoveNeedsFields {
+        key: IssueKey,
+        to_status: String,
+        fields: Vec<TransitionField>,
     },
     /// Задача создана. `None` — запрос прошёл, но ответ не разобрался:
     /// задачу всё равно нужно показать на доске.
@@ -1903,7 +1917,11 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             }
         }
 
-        Command::MoveIssue { key, to_status } => {
+        Command::MoveIssue {
+            key,
+            to_status,
+            fields,
+        } => {
             let transitions = match client.transitions(&key) {
                 Ok(transitions) => transitions,
                 Err(error) => {
@@ -1935,6 +1953,53 @@ fn execute(command: Command, runtime: &Runtime, background: &Sender<BackgroundJo
             };
 
             let writer = TrackerWriter::new(client, WriteAccess::allow());
+
+            // Поля уже заполнены в форме: выполняем переход как есть.
+            if let Some(fields) = fields {
+                match writer.execute_transition_with(&key, &transition.id, &fields) {
+                    Ok(()) => emit(runtime, snapshot.epoch, Event::IssueMoved { key }),
+                    Err(error) => emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::MoveFailed {
+                            key,
+                            message: describe(&error),
+                        },
+                    ),
+                }
+                return;
+            }
+
+            // Первый шаг: у перехода может быть экран с обязательными
+            // полями. Спрашиваем только обязательные — без них Трекер
+            // выполнить переход не даст. Если их нет, действуем как раньше.
+            let required = match client.transition_fields(transition) {
+                Ok(fields) => fields,
+                Err(error) => {
+                    emit(
+                        runtime,
+                        snapshot.epoch,
+                        Event::MoveFailed {
+                            key,
+                            message: describe(&error),
+                        },
+                    );
+                    return;
+                }
+            };
+            if !required.is_empty() {
+                emit(
+                    runtime,
+                    snapshot.epoch,
+                    Event::MoveNeedsFields {
+                        key,
+                        to_status,
+                        fields: required,
+                    },
+                );
+                return;
+            }
+
             match ft_api::write::execute_transition(&writer, &key, &transition.id) {
                 Ok(()) => emit(runtime, snapshot.epoch, Event::IssueMoved { key }),
                 Err(error) => emit(
@@ -1979,6 +2044,16 @@ fn load_issue(runtime: &Runtime, snapshot: &Snapshot, key: IssueKey) {
                     comments: comments.clone(),
                     attachments: attachments.clone(),
                     cached: true,
+                },
+            );
+        }
+        if let Some(history) = &cached.history {
+            emit(
+                runtime,
+                snapshot.epoch,
+                Event::IssueHistory {
+                    key: key.clone(),
+                    history: Ok(history.clone()),
                 },
             );
         }
@@ -2046,12 +2121,18 @@ fn load_extras(runtime: &Runtime, epoch: u64, key: &IssueKey) {
         return;
     }
 
-    // Комментарии, вложения и связи независимы: грузим одновременно.
-    let (comments, attachments, links) = std::thread::scope(|scope| {
+    // Комментарии, вложения, связи и история независимы: грузим одновременно.
+    let (comments, attachments, links, history) = std::thread::scope(|scope| {
         let comments = scope.spawn(|| snapshot.client.comments(key));
         let attachments = scope.spawn(|| snapshot.client.attachments(key));
         let links = scope.spawn(|| snapshot.client.links(key));
-        (comments.join(), attachments.join(), links.join())
+        let history = scope.spawn(|| snapshot.client.changelog(key));
+        (
+            comments.join(),
+            attachments.join(),
+            links.join(),
+            history.join(),
+        )
     });
 
     if !runtime.is_current(epoch) {
@@ -2092,12 +2173,16 @@ fn load_extras(runtime: &Runtime, epoch: u64, key: &IssueKey) {
 
     // Если в кеше уже были комментарии, ошибка обновления не должна стереть
     // их с экрана: пустой список показали бы как «комментариев нет».
-    let had_cached_extras = {
+    let (had_cached_extras, had_cached_history) = {
         let mut cache = snapshot
             .issues
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.get(key).is_some_and(|entry| entry.extras.is_some())
+        let entry = cache.get(key);
+        (
+            entry.is_some_and(|entry| entry.extras.is_some()),
+            entry.is_some_and(|entry| entry.history.is_some()),
+        )
     };
 
     match (comments, attachments) {
@@ -2134,6 +2219,57 @@ fn load_extras(runtime: &Runtime, epoch: u64, key: &IssueKey) {
                     cached: false,
                 },
             );
+        }
+    }
+
+    match history {
+        Ok(Ok(history)) => {
+            {
+                let mut cache = snapshot
+                    .issues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.set_history(key, history.clone());
+            }
+            emit(
+                runtime,
+                epoch,
+                Event::IssueHistory {
+                    key: key.clone(),
+                    history: Ok(history),
+                },
+            );
+        }
+        Ok(Err(error)) => {
+            let message = describe(&error);
+            emit(runtime, epoch, Event::Failed(message.clone()));
+            // Если история уже была показана из кеша, ошибка обновления не
+            // должна подменять её пустым экраном: причина видна в строке
+            // состояния, а старые события остаются на месте.
+            if !had_cached_history {
+                emit(
+                    runtime,
+                    epoch,
+                    Event::IssueHistory {
+                        key: key.clone(),
+                        history: Err(message),
+                    },
+                );
+            }
+        }
+        Err(_) => {
+            let message = "загрузка истории прервана".to_owned();
+            emit(runtime, epoch, Event::Failed(message.clone()));
+            if !had_cached_history {
+                emit(
+                    runtime,
+                    epoch,
+                    Event::IssueHistory {
+                        key: key.clone(),
+                        history: Err(message),
+                    },
+                );
+            }
         }
     }
 
@@ -2555,6 +2691,7 @@ mod tests {
         assert!(is_write(&Command::MoveIssue {
             key: key(),
             to_status: "open".to_owned(),
+            fields: None,
         }));
         assert!(!is_write(&Command::LoadIssue { key: key() }));
     }

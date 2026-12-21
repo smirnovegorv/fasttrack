@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use ft_core::{Attachment, Comment, Issue, IssueKey};
+use ft_core::{Attachment, Comment, HistoryEntry, Issue, IssueKey};
 
 /// Задача вместе с тем, что к ней уже подгружено.
 #[derive(Clone, Debug)]
@@ -15,6 +15,9 @@ pub struct CachedIssue {
     /// Комментарии и вложения. `None` — их ещё не загружали: предзагрузка
     /// тянет только текст задачи, чтобы не тратить запросы зря.
     pub extras: Option<(Vec<Comment>, Vec<Attachment>)>,
+    /// Загруженная история изменений. Живёт отдельно от комментариев:
+    /// ошибка одного запроса не должна стирать другой.
+    pub history: Option<Vec<HistoryEntry>>,
 }
 
 impl CachedIssue {
@@ -22,6 +25,7 @@ impl CachedIssue {
         Self {
             issue,
             extras: None,
+            history: None,
         }
     }
 
@@ -29,6 +33,7 @@ impl CachedIssue {
         Self {
             issue,
             extras: Some((comments, attachments)),
+            history: None,
         }
     }
 }
@@ -102,13 +107,17 @@ impl IssueCache {
             .entries
             .get(&key)
             .and_then(|entry| entry.extras.clone());
+        let history = self
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.history.clone());
 
-        match extras {
-            Some((comments, attachments)) => {
-                self.put(key, CachedIssue::full(issue, comments, attachments));
-            }
-            None => self.put(key, CachedIssue::text_only(issue)),
-        }
+        let mut entry = match extras {
+            Some((comments, attachments)) => CachedIssue::full(issue, comments, attachments),
+            None => CachedIssue::text_only(issue),
+        };
+        entry.history = history;
+        self.put(key, entry);
     }
 
     /// Дополняет уже открытую задачу комментариями и вложениями.
@@ -130,6 +139,19 @@ impl IssueCache {
         true
     }
 
+    /// Сохраняет загруженную историю задачи.
+    ///
+    /// `false` — задачи в кеше уже нет: пользователь успел её закрыть или
+    /// открыть другую.
+    pub fn set_history(&mut self, key: &IssueKey, history: Vec<HistoryEntry>) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        entry.history = Some(history);
+        self.touch(key);
+        true
+    }
+
     fn touch(&mut self, key: &IssueKey) {
         if let Some(position) = self.order.iter().position(|known| known == key) {
             self.order.remove(position);
@@ -141,7 +163,7 @@ impl IssueCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::{EntityRef, User};
+    use ft_core::{EntityRef, HistoryChange, HistoryKind, User};
 
     fn key(text: &str) -> IssueKey {
         IssueKey::parse(text).expect("ключ корректен")
@@ -271,6 +293,51 @@ mod tests {
     fn prefetched_entry_has_no_extras() {
         let entry = CachedIssue::text_only(issue("A-1"));
         assert!(entry.extras.is_none());
+    }
+
+    fn history() -> Vec<HistoryEntry> {
+        vec![HistoryEntry {
+            id: "event-1".to_owned(),
+            author: None,
+            at: None,
+            kind: HistoryKind::Updated,
+            changes: vec![HistoryChange {
+                title: "Статус".to_owned(),
+                before: Some("Новый".to_owned()),
+                after: Some("В работе".to_owned()),
+                removed: false,
+            }],
+        }]
+    }
+
+    #[test]
+    fn history_is_stored_and_preserved_by_text_updates_and_extras() {
+        let mut cache = IssueCache::new(4);
+        cache.put(key("A-1"), CachedIssue::text_only(issue("A-1")));
+
+        assert!(cache.set_history(&key("A-1"), history()));
+        assert_eq!(
+            cache
+                .get(&key("A-1"))
+                .and_then(|entry| entry.history.as_ref())
+                .map(Vec::len),
+            Some(1)
+        );
+
+        cache.put_text(issue("A-1"));
+        assert!(cache.set_extras(&key("A-1"), Vec::new(), Vec::new()));
+        let entry = cache.get(&key("A-1")).expect("задача в кеше");
+        assert!(
+            entry.history.is_some(),
+            "свежий текст и комментарии не затирают историю"
+        );
+    }
+
+    #[test]
+    fn history_for_an_unknown_issue_is_not_stored() {
+        let mut cache = IssueCache::new(4);
+        assert!(!cache.set_history(&key("A-1"), history()));
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

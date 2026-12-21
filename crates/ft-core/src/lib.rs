@@ -9,6 +9,7 @@ mod board;
 mod cover;
 mod entity;
 mod error;
+mod history;
 mod issue;
 pub mod mention;
 mod queue;
@@ -19,7 +20,11 @@ pub use board::{Board, BoardColumn, BoardGrouping, ColumnGroup};
 pub use cover::Cover;
 pub use entity::EntityRef;
 pub use error::DomainError;
-pub use issue::{Comment, Issue, IssueKey, Link, LinkDirection, LinkType, Transition};
+pub use history::{HistoryChange, HistoryEntry, HistoryKind};
+pub use issue::{
+    Comment, Issue, IssueKey, Link, LinkDirection, LinkType, Transition, TransitionField,
+    TransitionFieldKind,
+};
 pub use mention::logins;
 pub use queue::Queue;
 pub use user::User;

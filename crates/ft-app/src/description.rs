@@ -940,6 +940,7 @@ mod tests {
             thumbnail_url: None,
             width: None,
             height: None,
+            comment_id: None,
         }
     }
 

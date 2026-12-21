@@ -10,10 +10,10 @@ use eframe::egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea,
     Sense, Stroke, TextEdit, Vec2,
 };
-use ft_core::{Attachment, EntityRef, IssueKey, Link, LinkDirection, User};
+use ft_core::{Attachment, Comment, EntityRef, HistoryChange, IssueKey, Link, LinkDirection, User};
 
 use crate::description::{self, DescriptionContext};
-use crate::model::{Dictionaries, OpenIssue};
+use crate::model::{Dictionaries, IssueTab, OpenIssue};
 use crate::theme::*;
 use crate::widgets::{assignee_combo, avatar, dots_menu_button, icon_button, status_color, Icon};
 use crate::worker::DraftTarget;
@@ -207,8 +207,18 @@ pub fn show(
                         action = Some(next);
                     }
                     ui.add_space(16.0);
-                    if let Some(next) = comments(ui, open, images, me, &dictionaries.users) {
-                        action = Some(next);
+                    if let Some(tab) = issue_tabs(ui, open) {
+                        open.bottom_tab = tab;
+                    }
+                    ui.add_space(8.0);
+                    match open.bottom_tab {
+                        IssueTab::Comments => {
+                            if let Some(next) = comments(ui, open, images, me, &dictionaries.users)
+                            {
+                                action = Some(next);
+                            }
+                        }
+                        IssueTab::History => history(ui, open, images, me),
                     }
                 });
         });
@@ -610,10 +620,19 @@ fn description_section(
 
     // В обычном режиме текст рисуется как есть, без рамки: рамка — признак
     // того, что поле можно править, и появляется только в редакторе.
-    let attachments = open.attachments.as_deref().unwrap_or(&[]);
+    // В описании задачи имеют смысл только её собственные вложения: файлы
+    // комментариев показываются под своими комментариями.
+    let attachments: Vec<Attachment> = open
+        .attachments
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|attachment| attachment.is_task_level())
+        .cloned()
+        .collect();
     let context = DescriptionContext {
         issue: &key,
-        attachments,
+        attachments: &attachments,
         images,
     };
 
@@ -634,10 +653,17 @@ fn attachments(
     open: &OpenIssue,
     images: &HashMap<String, egui::TextureHandle>,
 ) -> Option<PanelAction> {
-    let Some(attachments) = &open.attachments else {
+    let Some(all_attachments) = &open.attachments else {
         loading(ui, "Вложения");
         return None;
     };
+    // `GET /issues/{key}/attachments` отдаёт и файлы комментариев. В блоке
+    // вложений самой задачи им не место: у каждого комментария свой ряд.
+    let attachments: Vec<Attachment> = all_attachments
+        .iter()
+        .filter(|attachment| attachment.is_task_level())
+        .cloned()
+        .collect();
     if attachments.is_empty() {
         return None;
     }
@@ -657,7 +683,7 @@ fn attachments(
         );
         ui.add_space(6.0);
 
-        for attachment in attachments {
+        for attachment in &attachments {
             let texture = images.get(&crate::attachments::image_key(&key, &attachment.id));
             let (rect, clicked) = crate::attachments::tile(ui, attachment, texture);
             if clicked {
@@ -696,13 +722,6 @@ fn comments(
         loading(ui, "Комментарии");
         return None;
     };
-
-    ui.label(
-        RichText::new(format!("Комментарии · {count}"))
-            .font(bold(13.0))
-            .color(MUTED()),
-    );
-    ui.add_space(6.0);
 
     if count == 0 {
         ui.label(
@@ -858,14 +877,9 @@ fn comments(
             // Вложения комментария — тот же ряд плиток, что и у задачи:
             // по клику превью, при наведении — «скачать».
             if !editing {
-                if let Some(next) = comment_attachments(
-                    ui,
-                    &comment.id,
-                    &comment.text,
-                    &attachment_list,
-                    &open.key,
-                    images,
-                ) {
+                if let Some(next) =
+                    comment_attachments(ui, comment, &attachment_list, &open.key, images)
+                {
                     action = Some(next);
                 }
             }
@@ -920,6 +934,156 @@ fn comments(
     });
 
     action
+}
+
+/// Вкладки в нижней части карточки: обсуждение и история изменений.
+///
+/// Возвращает выбранную вкладку, только если пользователь переключил её.
+fn issue_tabs(ui: &mut egui::Ui, open: &OpenIssue) -> Option<IssueTab> {
+    let comments = match &open.comments {
+        Some(comments) => format!("Комментарии · {}", comments.len()),
+        None => "Комментарии".to_owned(),
+    };
+    let history = match &open.history {
+        Some(Ok(entries)) => format!("История · {}", entries.len()),
+        _ => "История".to_owned(),
+    };
+
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+        for (tab, label) in [(IssueTab::Comments, comments), (IssueTab::History, history)] {
+            let selected = open.bottom_tab == tab;
+            let color = if selected { ACCENT() } else { MUTED() };
+            let font = if selected { bold(13.0) } else { regular(13.0) };
+            let response = ui
+                .add(egui::Button::new(RichText::new(label).font(font).color(color)).frame(false))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if selected {
+                let rect = response.rect;
+                let y = rect.bottom() + 2.0;
+                ui.painter().line_segment(
+                    [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                    Stroke::new(2.0, ACCENT()),
+                );
+            }
+            if response.clicked() && !selected {
+                picked = Some(tab);
+            }
+        }
+    });
+    picked
+}
+
+/// История изменений карточки: автор, действие, время и подробности.
+fn history(
+    ui: &mut egui::Ui,
+    open: &OpenIssue,
+    images: &HashMap<String, egui::TextureHandle>,
+    me: Option<&ft_core::User>,
+) {
+    let entries = match &open.history {
+        None => {
+            loading(ui, "История");
+            return;
+        }
+        Some(Err(message)) => {
+            ui.label(
+                RichText::new("Не удалось загрузить историю")
+                    .font(bold(12.0))
+                    .color(DANGER()),
+            );
+            ui.label(RichText::new(message).font(regular(11.5)).color(MUTED()));
+            return;
+        }
+        Some(Ok(entries)) => entries,
+    };
+
+    if entries.is_empty() {
+        ui.label(
+            RichText::new("Событий пока нет")
+                .font(regular(12.0))
+                .color(MUTED()),
+        );
+        return;
+    }
+
+    for entry in entries {
+        ui.horizontal(|ui| {
+            if let Some(author) = &entry.author {
+                let texture = author
+                    .avatar_url
+                    .as_ref()
+                    .or_else(|| {
+                        me.filter(|me| me.id == author.id)
+                            .and_then(|me| me.avatar_url.as_ref())
+                    })
+                    .and_then(|url| images.get(&crate::attachments::avatar_key(url)));
+                avatar(ui, author, 22.0, texture);
+            } else {
+                ui.add_space(22.0);
+            }
+
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(author) = &entry.author {
+                        ui.label(
+                            RichText::new(&author.display)
+                                .font(bold(12.5))
+                                .color(TEXT()),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Автор не указан")
+                                .font(bold(12.5))
+                                .color(MUTED()),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(entry.kind.label())
+                            .font(regular(12.0))
+                            .color(TEXT()),
+                    );
+                    if let Some(at) = entry.at.as_ref() {
+                        ui.label(
+                            RichText::new(format!("· {}", format_comment_date(Some(at))))
+                                .font(regular(11.0))
+                                .color(MUTED()),
+                        );
+                    }
+                });
+                for change in &entry.changes {
+                    history_change(ui, change);
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+}
+
+/// Одна строка «что изменилось» внутри события истории.
+fn history_change(ui: &mut egui::Ui, change: &HistoryChange) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{}:", change.title))
+                .font(regular(11.5))
+                .color(MUTED()),
+        );
+        if let Some(before) = &change.before {
+            let text = RichText::new(before).font(regular(11.5)).color(MUTED());
+            ui.label(if change.removed && change.after.is_none() {
+                text.strikethrough()
+            } else {
+                text
+            });
+        }
+        if change.before.is_some() && change.after.is_some() {
+            ui.label(RichText::new("→").font(regular(11.5)).color(MUTED()));
+        }
+        if let Some(after) = &change.after {
+            ui.label(RichText::new(after).font(regular(11.5)).color(TEXT()));
+        }
+    });
 }
 
 /// Поле Markdown, общее для описания и комментариев.
@@ -1051,26 +1215,22 @@ fn apply_mention(ui: &mut egui::Ui, id: egui::Id, text: &mut String, pick: Menti
 /// это сделало бы текст битым, поэтому кнопки удаления здесь нет.
 fn comment_attachments(
     ui: &mut egui::Ui,
-    comment_id: &str,
-    text: &str,
+    comment: &Comment,
     attachments: &[Attachment],
     issue: &IssueKey,
     images: &HashMap<String, egui::TextureHandle>,
 ) -> Option<PanelAction> {
-    let ids = crate::attachments::ids_in_text(text);
-    let shown: Vec<&Attachment> = ids
+    // Владелец файла указан сервером: вложение с `commentId` этого
+    // комментария и есть его вложение, даже если в тексте на него не сослались.
+    let shown: Vec<&Attachment> = attachments
         .iter()
-        .filter_map(|id| {
-            attachments
-                .iter()
-                .find(|attachment| attachment.id == id.to_string())
-        })
+        .filter(|attachment| comment.owns_attachment(attachment))
         .collect();
     if shown.is_empty() {
         return None;
     }
 
-    let salt = format!("comment:{comment_id}");
+    let salt = format!("comment:{}", comment.id);
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -1532,10 +1692,17 @@ fn link_assignee(
     );
 }
 
-/// Дата комментария в заголовке его карточки.
+/// Дата события в заголовке комментария или истории.
+///
+/// Трекер присылает время со смещением `+0000`, а человек ждёт привычные
+/// часы своего компьютера — как в веб-клиенте.
 fn format_comment_date(at: Option<&chrono::DateTime<chrono::FixedOffset>>) -> String {
-    at.map(|at| at.format("%d.%m.%Y %H:%M").to_string())
-        .unwrap_or_default()
+    at.map(|at| {
+        at.with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M")
+            .to_string()
+    })
+    .unwrap_or_default()
 }
 
 fn loading(ui: &mut egui::Ui, what: &str) {
@@ -1565,7 +1732,11 @@ mod tests {
         )
         .expect("дата разбирается");
 
-        assert_eq!(format_comment_date(Some(&at)), "08.12.2026 19:35");
+        let local = at
+            .with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M")
+            .to_string();
+        assert_eq!(format_comment_date(Some(&at)), local);
         assert_eq!(format_comment_date(None), "");
     }
 

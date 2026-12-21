@@ -88,6 +88,7 @@ fn file_attachment(id: &str, name: &str) -> Attachment {
         thumbnail_url: None,
         width: None,
         height: None,
+        comment_id: None,
     }
 }
 
@@ -283,6 +284,7 @@ impl Api for FakeApi {
             thumbnail_url: None,
             width: None,
             height: None,
+            comment_id: None,
         })
     }
 
@@ -359,6 +361,7 @@ impl Api for FakeApi {
             .push(text.to_owned());
         Ok(Comment {
             id: "77".into(),
+            long_id: None,
             text: text.to_owned(),
             author: None,
             created_at: None,
@@ -380,6 +383,7 @@ impl Api for FakeApi {
             .push((comment_id.to_owned(), text.to_owned()));
         Ok(Comment {
             id: comment_id.to_owned(),
+            long_id: None,
             text: text.to_owned(),
             author: None,
             created_at: None,
@@ -517,6 +521,7 @@ fn task_lists_images_and_transitions() {
         issue: Some(issue()),
         comments: vec![Comment {
             id: "1".into(),
+            long_id: None,
             text: "текст".into(),
             author: None,
             created_at: None,
@@ -577,6 +582,7 @@ fn file_returns_text_for_text_attachment() {
             thumbnail_url: None,
             width: None,
             height: None,
+            comment_id: None,
         }],
         file: b"stroka\nvtoraya".to_vec(),
         ..FakeApi::default()
@@ -600,12 +606,14 @@ fn move_runs_transition_for_target_column() {
                 display: "На проверку".into(),
                 to_status_key: "review".into(),
                 to_status_display: "На проверке".into(),
+                screen_id: None,
             },
             Transition {
                 id: "close".into(),
                 display: "Закрыть".into(),
                 to_status_key: "closed".into(),
                 to_status_display: "Закрыт".into(),
+                screen_id: None,
             },
         ],
         ..FakeApi::default()
@@ -650,6 +658,7 @@ fn move_lists_available_transitions_when_blocked() {
             display: "Закрыть".into(),
             to_status_key: "closed".into(),
             to_status_display: "Закрыт".into(),
+            screen_id: None,
         }],
         ..FakeApi::default()
     };
@@ -1448,6 +1457,7 @@ fn attach_adds_file_to_existing_comment() {
         issue: Some(issue()),
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: "Готово".into(),
             author: None,
             created_at: None,
@@ -1478,6 +1488,7 @@ fn attach_rejects_unknown_comment_and_empty_files() {
         issue: Some(issue()),
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: "Готово".into(),
             author: None,
             created_at: None,
@@ -1512,6 +1523,7 @@ fn attach_rolls_back_upload_when_comment_cannot_be_edited() {
         issue: Some(issue()),
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: "Готово".into(),
             author: None,
             created_at: None,
@@ -1566,6 +1578,7 @@ fn remove_attachment_cleans_description_and_comments() {
         attachments: vec![attachment],
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: format!("Смотрите:\n\n{reference}"),
             author: None,
             created_at: None,
@@ -1619,6 +1632,7 @@ fn replace_attachment_updates_references_and_deletes_old() {
         attachments: vec![old],
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: format!("Файл: {reference}"),
             author: None,
             created_at: None,
@@ -1662,6 +1676,7 @@ fn replace_attachment_keeps_old_when_comment_cannot_be_edited() {
         attachments: vec![old],
         comments: vec![Comment {
             id: "1791".into(),
+            long_id: None,
             text: format!("Файл: {reference}"),
             author: None,
             created_at: None,
@@ -1902,6 +1917,7 @@ fn reference_escapes_brackets_in_name() {
         thumbnail_url: None,
         width: None,
         height: None,
+        comment_id: None,
     };
 
     let reference = attachment_reference(&attachment);

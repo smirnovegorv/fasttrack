@@ -1,0 +1,15 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/fields/pendingReplyFrom",
+  "id": "pendingReplyFrom",
+  "name": "Нужен ответ пользователя",
+  "key": "pendingReplyFrom",
+  "version": 0,
+  "schema": { "type": "array", "items": "user" },
+  "readonly": false,
+  "options": false,
+  "suggest": true,
+  "suggestProvider": { "type": "UserSuggestProvider" },
+  "queryProvider": { "type": "UserOptionalQueryProvider" },
+  "order": 58,
+  "type": "standard"
+}

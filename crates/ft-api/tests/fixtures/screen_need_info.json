@@ -1,0 +1,19 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/screens/533",
+  "id": 533,
+  "version": 1,
+  "type": "workflow",
+  "comment": "",
+  "elements": [
+    {
+      "self": "https://api.tracker.yandex.net/v3/screens/533/elements/pendingReplyFrom",
+      "field": {
+        "self": "https://api.tracker.yandex.net/v3/fields/pendingReplyFrom",
+        "id": "pendingReplyFrom",
+        "display": "Нужен ответ пользователя"
+      },
+      "required": true
+    }
+  ],
+  "title": "От кого требуется информация?"
+}

@@ -1,0 +1,19 @@
+{
+  "self": "https://api.tracker.yandex.net/v3/fields/testStand",
+  "id": "testStand",
+  "name": "Стенд для тестирования",
+  "key": "testStand",
+  "version": 1,
+  "schema": { "type": "string", "required": false },
+  "readonly": false,
+  "options": true,
+  "suggest": false,
+  "optionsProvider": {
+    "type": "FixedListOptionsProvider",
+    "needValidation": true,
+    "values": ["exp2", "dev"]
+  },
+  "queryProvider": { "type": "StringOptionalQueryProvider" },
+  "order": 4,
+  "type": "standard"
+}

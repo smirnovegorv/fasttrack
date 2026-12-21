@@ -1,0 +1,347 @@
+[
+  {
+    "id": "6b241333e9cc315a71e68c65",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b241333e9cc315a71e68c65",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T16:58:49.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueCreated",
+    "transport": "apiV2",
+    "fields": [
+      {
+        "field": {
+          "self": "https://api.tracker.yandex.net/v3/fields/status",
+          "id": "status",
+          "display": "Статус"
+        },
+        "from": null,
+        "to": {
+          "self": "https://api.tracker.yandex.net/v3/statuses/20",
+          "id": "20",
+          "key": "new",
+          "display": "Новый"
+        }
+      }
+    ]
+  },
+  {
+    "id": "6b24133494d8df79e74fe0c3",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24133494d8df79e74fe0c3",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T16:58:50.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000002",
+      "id": "8000000000000002",
+      "display": "Робот Яндекс Трекера"
+    },
+    "type": "IssueUpdated",
+    "transport": "back",
+    "fields": [
+      {
+        "field": {
+          "self": "https://api.tracker.yandex.net/v3/fields/boards",
+          "id": "boards",
+          "display": "Доски"
+        },
+        "from": null,
+        "to": [
+          {
+            "id": 63
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "6b24135e0dcc1651875498e2",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24135e0dcc1651875498e2",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T16:59:33.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueLinked",
+    "transport": "apiV2",
+    "links": [
+      {
+        "from": null,
+        "to": {
+          "type": {
+            "self": "https://api.tracker.yandex.net/v3/linktypes/subtask",
+            "id": "subtask",
+            "inward": "Подзадача",
+            "outward": "Родительская задача"
+          },
+          "direction": "outward",
+          "object": {
+            "self": "https://api.tracker.yandex.net/v3/issues/BACKEND-774",
+            "id": "6889cf16e9e3b006bf64f649",
+            "key": "BACKEND-774",
+            "display": "Баг-репорт"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "6b2413deffdff73cac0b0db5",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b2413deffdff73cac0b0db5",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T16:59:54.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueUnlinked",
+    "transport": "apiV2",
+    "links": [
+      {
+        "from": {
+          "type": {
+            "self": "https://api.tracker.yandex.net/v3/linktypes/relates",
+            "id": "relates",
+            "inward": "Связана",
+            "outward": "Связана"
+          },
+          "direction": "inward",
+          "object": {
+            "self": "https://api.tracker.yandex.net/v3/issues/BACKEND-1391",
+            "id": "6b2413d876b8c36be4aaf819",
+            "key": "BACKEND-1391",
+            "display": "Обновление зависимостей"
+          }
+        },
+        "to": null
+      }
+    ]
+  },
+  {
+    "id": "6b2413df77bf862737a9c9f6",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b2413df77bf862737a9c9f6",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:00:00.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueWorkflow",
+    "transport": "apiV2",
+    "fields": [
+      {
+        "field": {
+          "self": "https://api.tracker.yandex.net/v3/fields/status",
+          "id": "status",
+          "display": "Статус"
+        },
+        "from": {
+          "id": "20",
+          "key": "new",
+          "display": "Новый"
+        },
+        "to": {
+          "id": "21",
+          "key": "inProgress",
+          "display": "В работе"
+        }
+      },
+      {
+        "field": {
+          "id": "statusStartTime",
+          "display": "Статус изменен"
+        },
+        "from": "2026-12-17T16:58:49.000+0000",
+        "to": "2026-12-17T17:00:00.000+0000"
+      },
+      {
+        "field": {
+          "id": "statusType",
+          "display": "Тип статуса"
+        },
+        "from": null,
+        "to": null
+      }
+    ]
+  },
+  {
+    "id": "6b2415ebffdff73cac0b921c",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b2415ebffdff73cac0b921c",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:10:05.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueUpdated",
+    "transport": "front",
+    "fields": [
+      {
+        "field": {
+          "id": "description",
+          "display": "Описание"
+        },
+        "from": "Старое описание задачи.",
+        "to": "Новое описание задачи."
+      }
+    ]
+  },
+  {
+    "id": "6b24190a76b8c36be4acd612",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24190a76b8c36be4acd612",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:16:58.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueUpdated",
+    "transport": "front",
+    "attachments": {
+      "added": [
+        {
+          "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/attachments/6976",
+          "id": "6976",
+          "display": "image.png"
+        }
+      ]
+    },
+    "comments": {
+      "added": [
+        {
+          "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/comments/9819",
+          "id": "9819",
+          "objectId": "6b24190a76b8c36be4acd5fe",
+          "display": "Надо покрыть тестами новый алгоритм."
+        }
+      ]
+    }
+  },
+  {
+    "id": "6b24190a76b8c36be4acd613",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24190a76b8c36be4acd613",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:20:00.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueCommentUpdated",
+    "transport": "front",
+    "comments": {
+      "updated": [
+        {
+          "comment": {
+            "id": "9819",
+            "objectId": "6b24190a76b8c36be4acd5fe",
+            "display": "Новый текст комментария."
+          },
+          "from": "Старый текст комментария.",
+          "to": "Новый текст комментария."
+        }
+      ]
+    }
+  },
+  {
+    "id": "6b24190a76b8c36be4acd614",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24190a76b8c36be4acd614",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:22:00.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueAttachmentRemoved",
+    "transport": "front",
+    "attachments": {
+      "removed": [
+        {
+          "id": "6977",
+          "display": "old.log"
+        }
+      ]
+    }
+  },
+  {
+    "id": "6b24190a76b8c36be4acd615",
+    "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42/changelog/6b24190a76b8c36be4acd615",
+    "issue": {
+      "self": "https://api.tracker.yandex.net/v3/issues/TEAM-42",
+      "id": "6b241333e9cc315a71e68c5a",
+      "key": "TEAM-42",
+      "display": "Наведение порядка в коде"
+    },
+    "updatedAt": "2026-12-17T17:24:00.000+0000",
+    "updatedBy": {
+      "self": "https://api.tracker.yandex.net/v3/users/8000000000000013",
+      "id": "8000000000000013",
+      "display": "Егор Смирнов"
+    },
+    "type": "IssueCommentRemoved",
+    "transport": "front",
+    "comments": {
+      "removed": [
+        {
+          "id": "9820",
+          "objectId": "6b24190a76b8c36be4acd5ff",
+          "display": "Устаревший комментарий."
+        }
+      ]
+    }
+  }
+]

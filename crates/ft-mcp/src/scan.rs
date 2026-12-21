@@ -156,6 +156,7 @@ mod tests {
     fn comment(number: u32, text: &str) -> Comment {
         Comment {
             id: number.to_string(),
+            long_id: None,
             text: text.to_owned(),
             author: Some(User {
                 id: "1".into(),

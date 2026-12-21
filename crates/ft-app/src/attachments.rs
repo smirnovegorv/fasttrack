@@ -56,27 +56,6 @@ pub fn attachment_id_from_source(source: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Номера вложений, на которые ссылается текст.
-///
-/// Ищем адреса `attachments/{id}` в тексте: так находятся и картинки, и роли
-/// `:file`, и обычные markdown-ссылки. Повторные номера не дублируются.
-pub fn ids_in_text(text: &str) -> Vec<u64> {
-    let mut ids = Vec::new();
-    let mut from = 0;
-
-    while let Some(found) = text[from..].find("attachments/") {
-        let start = from + found;
-        if let Some(id) = attachment_id_from_source(&text[start..]) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        from = start + "attachments/".len();
-    }
-
-    ids
-}
-
 /// Что пользователь сделал с плиткой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentAction {
@@ -431,23 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_collected_from_the_whole_text() {
-        let text = "До ![a](/ajax/v2/attachments/7?inline=true) и \
-                    :file[b](/ajax/v2/attachments/9?inline=true){type=\"text/plain\"} \
-                    ещё раз ![a](/ajax/v2/attachments/7?inline=true)";
-        assert_eq!(ids_in_text(text), vec![7, 9]);
-        assert!(ids_in_text("без вложений").is_empty());
-    }
-
-    #[test]
-    fn a_longer_id_does_not_produce_a_short_one() {
-        assert_eq!(
-            ids_in_text("![a](/ajax/v2/attachments/29370?inline=true)"),
-            vec![29370]
-        );
-    }
-
-    #[test]
     fn sizes_are_short() {
         assert_eq!(human_size(512), "512 Б");
         assert_eq!(human_size(2048), "2 КБ");
@@ -542,6 +504,7 @@ mod tests {
             thumbnail_url: None,
             width: None,
             height: None,
+            comment_id: None,
         };
 
         egui::__run_test_ui(|ui| {
