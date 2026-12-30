@@ -70,22 +70,10 @@ pub fn window(
                     "Системная (по умолчанию)",
                     "Светлая или тёмная — как выбрано в Windows.",
                 ),
-                (
-                    SavedTheme::Light,
-                    "Светлая",
-                    "Всегда светлое оформление.",
-                ),
-                (
-                    SavedTheme::Dark,
-                    "Тёмная",
-                    "Всегда тёмное оформление.",
-                ),
+                (SavedTheme::Light, "Светлая", "Всегда светлое оформление."),
+                (SavedTheme::Dark, "Тёмная", "Всегда тёмное оформление."),
             ] {
-                ui.radio_value(
-                    theme,
-                    value,
-                    RichText::new(title).font(regular(13.0)),
-                );
+                ui.radio_value(theme, value, RichText::new(title).font(regular(13.0)));
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     ui.label(
@@ -159,15 +147,16 @@ pub fn window(
             }
 
             ui.add_space(10.0);
-            ui.label(RichText::new("Размер текста Windows").font(bold(12.5)).color(TEXT()));
+            ui.label(
+                RichText::new("Размер текста Windows")
+                    .font(bold(12.5))
+                    .color(TEXT()),
+            );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(format!(
-                    "Учтён размер {}%.",
-                    system.text_scale_percent
-                ))
-                .font(regular(12.0))
-                .color(TEXT()),
+                RichText::new(format!("Учтён размер {}%.", system.text_scale_percent))
+                    .font(regular(12.0))
+                    .color(TEXT()),
             );
             ui.add_space(2.0);
             footnote(

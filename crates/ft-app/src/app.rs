@@ -1469,11 +1469,7 @@ impl FastTrackerApp {
 
                 if image {
                     ui.separator();
-                    if ui
-                        .small_button("−")
-                        .on_hover_text("Уменьшить")
-                        .clicked()
-                    {
+                    if ui.small_button("−").on_hover_text("Уменьшить").clicked() {
                         zoom = (zoom / 1.25).clamp(0.1, 8.0);
                     }
                     if ui.small_button("+").on_hover_text("Увеличить").clicked() {
@@ -1524,8 +1520,7 @@ impl FastTrackerApp {
                             })
                             .show(ui, |ui| {
                                 let response = ui.add(
-                                    egui::Image::new(texture)
-                                        .fit_to_exact_size(native * zoom),
+                                    egui::Image::new(texture).fit_to_exact_size(native * zoom),
                                 );
                                 if response.hovered() {
                                     let delta = ui.input(|input| input.zoom_delta());
@@ -3069,8 +3064,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
 
                         ui.add_space(12.0);
                         ui.label(RichText::new("Тип").font(regular(12.0)).color(MUTED()));
-                        let issue_types =
-                            dictionaries.issue_types_for_queue(&model.form.queue);
+                        let issue_types = dictionaries.issue_types_for_queue(&model.form.queue);
                         let selected = issue_types
                             .iter()
                             .find(|kind| kind.key == model.form.issue_type)
@@ -3101,7 +3095,11 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Приоритет").font(regular(12.0)).color(MUTED()));
+                        ui.label(
+                            RichText::new("Приоритет")
+                                .font(regular(12.0))
+                                .color(MUTED()),
+                        );
                         let selected = dictionaries
                             .priorities
                             .iter()
@@ -3114,10 +3112,7 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                             .width(160.0)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(
-                                        model.form.priority.is_empty(),
-                                        "обычный",
-                                    )
+                                    .selectable_label(model.form.priority.is_empty(), "обычный")
                                     .clicked()
                                 {
                                     model.form.priority.clear();
@@ -3142,7 +3137,9 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                             .find(|user| {
                                 model.form.assignee == user.login.clone().unwrap_or_default()
                             })
-                            .map_or("не назначен".to_owned(), |user| user.display.clone());
+                            .map_or("не назначен".to_owned(), |user| {
+                                user.display.clone()
+                            });
                         let active = model.active_users();
                         if let Some(choice) = crate::widgets::assignee_combo(
                             ui,
@@ -3172,7 +3169,11 @@ fn new_issue_dialog(ctx: &egui::Context, model: &mut BoardModel) -> Vec<Effect> 
                     });
                     ui.add_space(6.0);
 
-                    ui.label(RichText::new("Заголовок").font(regular(12.0)).color(MUTED()));
+                    ui.label(
+                        RichText::new("Заголовок")
+                            .font(regular(12.0))
+                            .color(MUTED()),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut model.form.summary)
                             .desired_width(ui.available_width())
