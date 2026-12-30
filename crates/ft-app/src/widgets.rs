@@ -67,18 +67,32 @@ pub fn assignee_combo(
     active: &std::collections::HashSet<String>,
 ) -> Option<Option<String>> {
     let mut choice = None;
+    // ComboBox строит id кнопки из IdSalt и scope_id. Держим поиск при той
+    // же кнопке, чтобы у каждого списка исполнителей было своё состояние.
+    let button_id = ui.make_persistent_id(egui::IdSalt::new(id));
+    let search_id = button_id.with("assignee_query");
+    // Каждое открытие начинается с полного списка: иначе после выбора
+    // сотрудника в другой задаче оставался бы прошлый запрос.
+    if !egui::ComboBox::is_open(ui.ctx(), button_id) {
+        ui.data_mut(|data| data.remove::<String>(search_id));
+    }
 
     egui::ComboBox::from_id_salt(id)
         .selected_text(egui::RichText::new(current).font(crate::theme::regular(12.5)))
         .width(240.0)
+        // Обычный ComboBox закрывается от клика в любом месте, в том числе
+        // внутри своего списка. Поле поиска тогда не получает фокус, и
+        // набрать запрос нельзя. Закрываем список только по клику снаружи
+        // или после выбора строки.
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            let search_id = ui.scope_id().with("assignee_query");
             let mut query = ui
                 .data(|data| data.get_temp::<String>(search_id))
                 .unwrap_or_default();
 
             ui.add(
                 egui::TextEdit::singleline(&mut query)
+                    .id(search_id)
                     .desired_width(240.0)
                     .hint_text("Поиск: имя или логин"),
             );
@@ -142,6 +156,9 @@ pub fn assignee_combo(
             }
 
             if shown_active || shown_others {
+                if choice.is_some() {
+                    ui.close();
+                }
                 return;
             }
 
@@ -150,6 +167,9 @@ pub fn assignee_combo(
                     .font(crate::theme::regular(11.5))
                     .color(crate::theme::MUTED()),
             );
+            if choice.is_some() {
+                ui.close();
+            }
         });
 
     choice
@@ -913,6 +933,184 @@ pub fn human_duration(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    fn assignee_users() -> Vec<User> {
+        vec![
+            User {
+                login: Some("ivan.petrov".to_owned()),
+                ..User::new("1", "Иван Петров")
+            },
+            User {
+                login: Some("petr.sidorov".to_owned()),
+                ..User::new("2", "Пётр Сидоров")
+            },
+        ]
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// Кадр выбора исполнителя: выбор, кнопка раскрытия списка и rect
+    /// строки поиска, если список сейчас раскрыт.
+    fn assignee_frame(
+        ctx: &egui::Context,
+        users: &[User],
+        active: &HashSet<String>,
+        events: Vec<egui::Event>,
+    ) -> (
+        Option<Option<String>>,
+        egui::Id,
+        egui::Rect,
+        Option<egui::Rect>,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut choice = None;
+        let mut button_id = None;
+        let mut combo_rect = egui::Rect::NOTHING;
+        let mut search_rect = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            choice = assignee_combo(ui, "assignee_combo", "не назначен", "", users, active);
+            let id = ui.make_persistent_id(egui::IdSalt::new("assignee_combo"));
+            button_id = Some(id);
+            combo_rect = ui
+                .ctx()
+                .read_response(id)
+                .expect("кнопка выбора исполнителя")
+                .rect;
+            search_rect = ui
+                .ctx()
+                .read_response(id.with("assignee_query"))
+                .map(|response| response.rect);
+        });
+        // Текстуры — забота настоящего окна: в тесте их некому применить.
+        output.textures_delta.clear();
+        (
+            choice,
+            button_id.expect("поле нарисовано"),
+            combo_rect,
+            search_rect,
+        )
+    }
+
+    fn click_assignee(
+        ctx: &egui::Context,
+        users: &[User],
+        active: &HashSet<String>,
+        pos: egui::Pos2,
+    ) -> Option<Option<String>> {
+        let frames = [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![pointer_button(pos, true)],
+            vec![pointer_button(pos, false)],
+            Vec::new(),
+        ];
+        let mut picked = None;
+        for events in frames {
+            let (choice, ..) = assignee_frame(ctx, users, active, events);
+            if choice.is_some() {
+                picked = choice;
+            }
+        }
+        picked
+    }
+
+    /// Клик по строке поиска не закрывает список, а набранный запрос
+    /// остаётся в поле и фильтрует сотрудников.
+    #[test]
+    fn assignee_search_field_keeps_the_list_open_and_takes_text() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let users = assignee_users();
+        let active = HashSet::new();
+
+        let (_, button_id, combo_rect, search_rect) =
+            assignee_frame(&ctx, &users, &active, Vec::new());
+        assert!(search_rect.is_none(), "пока список закрыт, поиска нет");
+        assert!(!egui::ComboBox::is_open(&ctx, button_id));
+
+        assert_eq!(
+            click_assignee(&ctx, &users, &active, combo_rect.center()),
+            None,
+            "раскрытие списка ещё ничего не назначает"
+        );
+        assert!(
+            egui::ComboBox::is_open(&ctx, button_id),
+            "клик по кнопке раскрывает список исполнителей"
+        );
+
+        let search_id = button_id.with("assignee_query");
+        let (_, _, _, search_rect) = assignee_frame(&ctx, &users, &active, Vec::new());
+        let search_rect = search_rect.expect("строка поиска в раскрытом списке");
+        assert_eq!(
+            click_assignee(&ctx, &users, &active, search_rect.center()),
+            None
+        );
+        assert!(
+            egui::ComboBox::is_open(&ctx, button_id),
+            "клик по строке поиска не должен закрывать список"
+        );
+
+        assignee_frame(
+            &ctx,
+            &users,
+            &active,
+            vec![egui::Event::Text("ivan".to_owned())],
+        );
+        let query = ctx
+            .data(|data| data.get_temp::<String>(search_id))
+            .unwrap_or_default();
+        assert_eq!(query, "ivan", "строка поиска должна принимать ввод");
+        assert!(
+            egui::ComboBox::is_open(&ctx, button_id),
+            "ввод запроса не должен закрывать список"
+        );
+
+        let rows: Vec<egui::Rect> = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|rect| {
+                rect.center().y > search_rect.bottom() && (20.0..40.0).contains(&rect.height())
+            })
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "после запроса остаются «не назначен» и один подходящий сотрудник"
+        );
+        let picked = click_assignee(&ctx, &users, &active, rows[1].center());
+        assert_eq!(picked, Some(Some("ivan.petrov".to_owned())));
+        assert!(
+            !egui::ComboBox::is_open(&ctx, button_id),
+            "после выбора сотрудника список закрывается"
+        );
+
+        assert_eq!(
+            click_assignee(&ctx, &users, &active, combo_rect.center()),
+            None
+        );
+        assert!(egui::ComboBox::is_open(&ctx, button_id));
+        let query = ctx
+            .data(|data| data.get_temp::<String>(search_id))
+            .unwrap_or_default();
+        assert!(
+            query.is_empty(),
+            "новое открытие списка начинается с пустого поиска"
+        );
+    }
 
     #[test]
     fn durations_are_readable() {

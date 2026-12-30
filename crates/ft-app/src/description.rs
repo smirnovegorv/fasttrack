@@ -13,7 +13,9 @@ use eframe::egui::{
     Ui, Vec2,
 };
 use ft_core::{Attachment, IssueKey};
-use ft_wiki::{Block, Document, Inline, ListItem};
+use ft_wiki::{
+    Block, BlockAlign, BlockBorder, BlockBorderColor, DesignBlockStyle, Document, Inline, ListItem,
+};
 
 use crate::theme::*;
 
@@ -27,25 +29,40 @@ pub struct DescriptionContext<'a> {
     pub attachments: &'a [Attachment],
     /// Загруженные картинки: обложки и изображения из описания.
     pub images: &'a HashMap<String, egui::TextureHandle>,
+    /// К какому тексту относится разметка: описание или конкретный
+    /// комментарий. Вместе с путём блока даёт стабильный id для ката.
+    pub scope: egui::Id,
 }
 
 /// Рисует разметку и возвращает номер вложения, по картинке которого щёлкнули.
 pub fn show(ui: &mut Ui, document: &Document, context: &DescriptionContext<'_>) -> Option<u64> {
-    blocks(ui, &document.blocks, context)
+    blocks(ui, &document.blocks, context, &mut Vec::new())
 }
 
-fn blocks(ui: &mut Ui, blocks: &[Block], context: &DescriptionContext<'_>) -> Option<u64> {
+fn blocks(
+    ui: &mut Ui,
+    blocks: &[Block],
+    context: &DescriptionContext<'_>,
+    path: &mut Vec<usize>,
+) -> Option<u64> {
     let mut clicked = None;
-    for block in blocks {
-        if let Some(id) = block_view(ui, block, context) {
+    for (index, block) in blocks.iter().enumerate() {
+        path.push(index);
+        if let Some(id) = block_view(ui, block, context, path) {
             clicked = Some(id);
         }
+        path.pop();
         ui.add_space(6.0);
     }
     clicked
 }
 
-fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> Option<u64> {
+fn block_view(
+    ui: &mut Ui,
+    block: &Block,
+    context: &DescriptionContext<'_>,
+    path: &mut Vec<usize>,
+) -> Option<u64> {
     match block {
         Block::Heading { level, content } => {
             let size = match level {
@@ -74,7 +91,7 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
                         let (rect, _) = ui.allocate_exact_size(bar, Sense::hover());
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(2), MUTED());
-                        ui.vertical(|ui| blocks(ui, inner, context)).inner
+                        ui.vertical(|ui| blocks(ui, inner, context, path)).inner
                     })
                     .inner
                 })
@@ -99,9 +116,199 @@ fn block_view(ui: &mut Ui, block: &Block, context: &DescriptionContext<'_>) -> O
         Block::Image { source, alt, width } => {
             return image(ui, source, alt, *width, context);
         }
+        Block::Cut { title, content } => {
+            return cut(ui, title, content, context, path);
+        }
+        Block::DesignBlock { style, content } => {
+            return design_block(ui, style, content, context, path);
+        }
     }
 
     None
+}
+
+/// Кат YFM: строка-заголовок со стрелкой и сворачиваемое содержимое.
+///
+/// Состояние лежит в памяти egui по id документа и пути блока: тогда у
+/// одинаковых катов в разных комментариях оно своё, а перерисовка его не
+/// сбрасывает.
+fn cut(
+    ui: &mut Ui,
+    title: &[Inline],
+    content: &[Block],
+    context: &DescriptionContext<'_>,
+    path: &mut Vec<usize>,
+) -> Option<u64> {
+    let state_id = egui::Id::unique(("yfm-cut", context.scope, path.as_slice()));
+    let mut open = ui
+        .data(|data| data.get_temp::<bool>(state_id))
+        .unwrap_or(false);
+
+    let mut job = egui::text::LayoutJob::default();
+    let mut targets = Targets::default();
+    let mut chars = 0;
+    append(
+        &mut job,
+        &mut targets,
+        &mut chars,
+        title,
+        Style::body(),
+        context,
+    );
+    let arrow_width = 22.0;
+    let available = ui.available_width();
+    job.wrap.max_width = (available - arrow_width).max(40.0);
+    let galley = ui.painter().layout_job(job);
+    let height = (galley.size().y + 6.0).max(24.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(available, height), Sense::click());
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    if response.hovered() || open {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            if open { ACCENT_SOFT() } else { GHOST() },
+        );
+    }
+
+    let center = egui::pos2(rect.left() + 10.0, rect.center().y);
+    let arrow = if open {
+        vec![
+            center + Vec2::new(-4.0, -2.0),
+            center + Vec2::new(4.0, -2.0),
+            center + Vec2::new(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            center + Vec2::new(-3.0, -4.0),
+            center + Vec2::new(3.0, 0.0),
+            center + Vec2::new(-3.0, 4.0),
+        ]
+    };
+    let arrow_color = if response.hovered() || open {
+        ACCENT()
+    } else {
+        MUTED()
+    };
+    painter.add(egui::Shape::convex_polygon(
+        arrow,
+        arrow_color,
+        Stroke::NONE,
+    ));
+    painter.galley(
+        egui::pos2(
+            rect.left() + arrow_width,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        TEXT(),
+    );
+
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|data| data.insert_temp(state_id, open));
+    }
+    if !open {
+        return None;
+    }
+
+    ui.indent(state_id.with("content"), |ui| {
+        blocks(ui, content, context, path)
+    })
+    .inner
+}
+
+/// Блок оформления YFM: рамка с отступами, цветом и выравниванием.
+fn design_block(
+    ui: &mut Ui,
+    style: &DesignBlockStyle,
+    content: &[Block],
+    context: &DescriptionContext<'_>,
+    path: &mut Vec<usize>,
+) -> Option<u64> {
+    let available = ui.available_width().max(40.0);
+    let desired = style
+        .width
+        .map(|width| width as f32)
+        .unwrap_or(available)
+        .clamp(40.0, available);
+    let padding = f32::from(style.padding);
+    let border = if style.border == BlockBorder::None {
+        0.0
+    } else {
+        f32::from(style.border_size.max(1))
+    };
+    let inset = padding + border;
+    let content_width = (desired - inset * 2.0).max(20.0);
+    let leading = match style.align {
+        BlockAlign::Left => 0.0,
+        BlockAlign::Center => (available - desired) / 2.0,
+        BlockAlign::Right => available - desired,
+    }
+    .max(0.0);
+
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if leading > 0.0 {
+            ui.add_space(leading);
+        }
+        let frame = Frame::NONE
+            .fill(BG())
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(inset.round() as i8))
+            .show(ui, |ui| {
+                ui.set_width(content_width);
+                ui.vertical(|ui| blocks(ui, content, context, path)).inner
+            });
+        paint_design_block_border(ui.painter(), frame.response.rect, style);
+        clicked = frame.inner;
+    });
+    clicked
+}
+
+fn paint_design_block_border(painter: &egui::Painter, rect: egui::Rect, style: &DesignBlockStyle) {
+    if style.border == BlockBorder::None {
+        return;
+    }
+    let color = match style.border_color {
+        BlockBorderColor::Default => TEXT(),
+        BlockBorderColor::Info => ACCENT(),
+        BlockBorderColor::Tip => SUCCESS(),
+        BlockBorderColor::Warning => WARNING(),
+        BlockBorderColor::Alert => DANGER(),
+    };
+    let stroke = Stroke::new(f32::from(style.border_size.max(1)), color);
+
+    match style.border {
+        BlockBorder::Solid => {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        BlockBorder::Dashed => {
+            let rect = rect.shrink(stroke.width / 2.0);
+            let dash = (stroke.width * 3.0).max(5.0);
+            let gap = (stroke.width * 2.0).max(3.0);
+            let edges = [
+                [rect.left_top(), rect.right_top()],
+                [rect.right_top(), rect.right_bottom()],
+                [rect.right_bottom(), rect.left_bottom()],
+                [rect.left_bottom(), rect.left_top()],
+            ];
+            for edge in edges {
+                painter.extend(egui::Shape::dashed_line(&edge, stroke, dash, gap));
+            }
+        }
+        BlockBorder::None => {}
+    }
 }
 
 /// Абзац: текст с карточками файлов.
@@ -953,6 +1160,7 @@ mod tests {
             issue: &key,
             attachments: &attachments,
             images: &images,
+            scope: egui::Id::unique("description-test"),
         };
 
         let own = Inline::Image {
@@ -971,6 +1179,95 @@ mod tests {
         assert!(
             inline_image(&foreign, &context).is_none(),
             "чужую картинку показать нечем"
+        );
+    }
+
+    #[test]
+    fn design_block_with_cut_renders_and_cut_toggles() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let key = IssueKey::parse("BACKEND-1384").expect("ключ корректен");
+        let attachments = Vec::new();
+        let images = HashMap::new();
+        let scope = egui::Id::unique("description-test-cut");
+        let context = DescriptionContext {
+            issue: &key,
+            attachments: &attachments,
+            images: &images,
+            scope,
+        };
+        let document = ft_wiki::parse(
+            "{% block padding=s border=dashed %}\n\n\
+             {% cut \"**Заголовок**\" %}\n\n\
+             Скрытый текст.\n\n\
+             {% endcut %}\n\n\
+             {% endblock %}",
+        );
+        let state_id = egui::Id::unique(("yfm-cut", scope, &[0usize, 0usize][..]));
+
+        let frame = |events: Vec<egui::Event>| -> Option<u64> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(700.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                clicked = show(ui, &document, &context);
+            });
+            output.textures_delta.clear();
+            clicked
+        };
+
+        assert_eq!(frame(Vec::new()), None);
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<bool>(state_id)),
+            None,
+            "по умолчанию кат свёрнут"
+        );
+
+        let rects = ctx.interactive_rects_last_pass();
+        assert_eq!(rects.len(), 1, "в свёрнутом кате кликабельна шапка");
+        let header_pos = rects[0].center();
+
+        let press = |pressed| egui::Event::PointerButton {
+            pos: header_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(header_pos)]);
+        frame(vec![press(true)]);
+        frame(vec![press(false)]);
+        frame(Vec::new());
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<bool>(state_id)),
+            Some(true),
+            "клик по шапке раскрывает кат"
+        );
+
+        let rects = ctx.interactive_rects_last_pass();
+        assert!(
+            rects.len() > 1,
+            "раскрытый кат показывает содержимое под шапкой"
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos: header_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(header_pos)]);
+        frame(vec![press(true)]);
+        frame(vec![press(false)]);
+        frame(Vec::new());
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<bool>(state_id)),
+            Some(false),
+            "повторный клик сворачивает кат"
         );
     }
 

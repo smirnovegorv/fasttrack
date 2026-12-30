@@ -312,7 +312,7 @@ fn fields_block(
                 if let Some(login) = &my_login {
                     if *login != assignee_login
                         && ui
-                            .small_button("назначить меня")
+                            .button("назначить меня")
                             .on_hover_text(format!("Назначить исполнителем {login}"))
                             .clicked()
                     {
@@ -634,6 +634,7 @@ fn description_section(
         issue: &key,
         attachments: &attachments,
         images,
+        scope: egui::Id::unique(("description", key.as_str())),
     };
 
     if let Some(id) = description::show(ui, document.as_ref(), &context) {
@@ -734,11 +735,6 @@ fn comments(
 
     let mut action = None;
     let attachment_list = open.attachments.clone().unwrap_or_default();
-    let context = DescriptionContext {
-        issue: &open.key,
-        attachments: &attachment_list,
-        images,
-    };
 
     if let Some(comments) = &open.comments {
         for comment in comments {
@@ -752,6 +748,12 @@ fn comments(
                 .get(&comment.id)
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(ft_wiki::parse(&comment.text)));
+            let context = DescriptionContext {
+                issue: &open.key,
+                attachments: &attachment_list,
+                images,
+                scope: egui::Id::unique(("comment", open.key.as_str(), comment.id.as_str())),
+            };
 
             Frame::NONE
                 .fill(PANEL())

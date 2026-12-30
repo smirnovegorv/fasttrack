@@ -981,10 +981,56 @@ impl BoardModel {
     /// загруженный список отличается от полного. Во время поиска доска лежит
     /// в `board_issues`, иначе — в `issues`.
     pub fn board_loaded(&self) -> usize {
+        self.board_cards().len()
+    }
+
+    /// Полный список карточек текущей доски.
+    ///
+    /// Во время поиска видимый `issues` содержит только результаты, а сама
+    /// доска лежит в `board_issues`. Все правила «есть ли задача на доске» и
+    /// «какая у неё карточка» должны смотреть сюда, а не на то, что сейчас
+    /// показано в строке результатов.
+    fn board_cards(&self) -> &[Issue] {
         if self.is_searching() {
-            self.board_issues.len()
+            &self.board_issues
         } else {
-            self.issues.len()
+            &self.issues
+        }
+    }
+
+    fn board_cards_mut(&mut self) -> &mut Vec<Issue> {
+        if self.is_searching() {
+            &mut self.board_issues
+        } else {
+            &mut self.issues
+        }
+    }
+
+    /// Применяет свежую карточку к обеим копиям доски.
+    ///
+    /// Во время поиска одна и та же задача может быть и в `board_issues`,
+    /// и в результатах поиска. Обновить только видимую копию нельзя: после
+    /// очистки строки вернулась бы старая версия карточки.
+    fn replace_card(&mut self, issue: &Issue) {
+        for cards in [&mut self.issues, &mut self.board_issues] {
+            if let Some(card) = cards.iter_mut().find(|card| card.key == issue.key) {
+                *card = issue.clone();
+            }
+        }
+    }
+
+    /// Добавляет только что созданную задачу в полный список доски.
+    ///
+    /// В результаты активного поиска её не подмешиваем: она там не искалась
+    /// и может не совпадать с запросом. После очистки строки карточка уже
+    /// будет на своём месте.
+    fn add_created_issue(&mut self, issue: Issue) {
+        if !self.issue_fits_board(&issue) {
+            return;
+        }
+        let cards = self.board_cards_mut();
+        if !cards.iter().any(|card| card.key == issue.key) {
+            cards.insert(0, issue);
         }
     }
 
@@ -1185,8 +1231,13 @@ impl BoardModel {
                 }
 
                 let mut effects = self.cover_effects();
+                let prefetch_keys = self
+                    .board_cards()
+                    .iter()
+                    .map(|issue| issue.key.clone())
+                    .collect();
                 effects.push(Effect::Worker(Command::Prefetch {
-                    keys: self.issues.iter().map(|issue| issue.key.clone()).collect(),
+                    keys: prefetch_keys,
                 }));
                 effects
             }
@@ -1219,6 +1270,7 @@ impl BoardModel {
                 }
                 self.page = page;
                 self.has_more = has_more;
+                self.status = Status::Ready;
                 self.cover_effects()
             }
             Event::Links { key, links } => {
@@ -1306,9 +1358,7 @@ impl BoardModel {
             Event::LinkedIssueCreated { key, issue, link } => {
                 let issue = *issue;
                 let created = issue.key.clone();
-                if self.issue_fits_board(&issue) {
-                    self.issues.insert(0, issue);
-                }
+                self.add_created_issue(issue);
                 self.link_dialog = LinkDialog::default();
 
                 match link {
@@ -1508,10 +1558,7 @@ impl BoardModel {
                 // появляется только через пару секунд, а ждать не хочется.
                 // Сверку с сервером поток сделает сам.
                 if let Some(issue) = issue {
-                    let issue = *issue;
-                    if self.issue_fits_board(&issue) {
-                        self.issues.insert(0, issue);
-                    }
+                    self.add_created_issue(*issue);
                 }
                 Vec::new()
             }
@@ -1523,13 +1570,13 @@ impl BoardModel {
                     open.comment_draft.clear();
                     open.reply_to = None;
                     open.focus_comment = false;
-                }
-                if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
-                    card.comments_count += 1;
-                }
-                if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
                     if let Some(issue) = open.issue.as_mut() {
                         issue.comments_count += 1;
+                    }
+                }
+                for cards in [&mut self.issues, &mut self.board_issues] {
+                    if let Some(card) = cards.iter_mut().find(|card| card.key == key) {
+                        card.comments_count += 1;
                     }
                 }
                 // Картинки нового комментария ещё не запрашивали.
@@ -1624,9 +1671,7 @@ impl BoardModel {
             open.validating = cached;
         }
 
-        if let Some(card) = self.issues.iter_mut().find(|card| card.key == key) {
-            *card = issue;
-        }
+        self.replace_card(&issue);
     }
 
     /// Применяет задачу, изменившуюся вне интерфейса (MCP).
@@ -1639,21 +1684,12 @@ impl BoardModel {
         let fits = self.issue_fits_board(&issue);
         self.apply_issue(issue.clone(), false);
 
-        let searching = self.is_searching();
-        let board_empty = if searching {
-            self.board_issues.is_empty()
-        } else {
-            self.issues.is_empty()
-        };
+        let board_empty = self.board_cards().is_empty();
         if !fits && !(created && board_empty) {
             return;
         }
 
-        let cards = if searching {
-            &mut self.board_issues
-        } else {
-            &mut self.issues
-        };
+        let cards = self.board_cards_mut();
         if let Some(card) = cards.iter_mut().find(|card| card.key == issue.key) {
             *card = issue;
         } else {
@@ -1855,6 +1891,15 @@ impl BoardModel {
         self.requested_images.clear();
         // Ключи задач в другой организации могут совпадать, а тексты — нет.
         self.drafts.clear();
+        self.config.open_issue = None;
+        // Снимок наблюдения и уведомления привязаны к ключам задач, а они
+        // в разных организациях совпадают. Иначе первая же проверка новой
+        // организации сравнила бы задачи с чужими и прислала ложные события.
+        self.config.watch.clear();
+        self.config.last_watch = None;
+        self.config.watch_version = 0;
+        self.notifications.clear();
+        self.notifications_open = false;
         self.status = Status::Loading;
 
         vec![
@@ -2151,7 +2196,7 @@ impl BoardModel {
 
     /// Известный статус задачи: из карточки на доске или из открытой панели.
     fn known_status(&self, key: &IssueKey) -> Option<EntityRef> {
-        self.issues
+        self.board_cards()
             .iter()
             .find(|issue| &issue.key == key)
             .map(|issue| issue.status.clone())
@@ -2271,8 +2316,10 @@ impl BoardModel {
 
     /// Меняет статус задачи и в списке, и в открытой панели.
     fn set_status(&mut self, key: &IssueKey, status: EntityRef) {
-        if let Some(issue) = self.issues.iter_mut().find(|issue| &issue.key == key) {
-            issue.status = status.clone();
+        for cards in [&mut self.issues, &mut self.board_issues] {
+            if let Some(issue) = cards.iter_mut().find(|issue| &issue.key == key) {
+                issue.status = status.clone();
+            }
         }
         if let Some(open) = self.open.as_mut().filter(|open| &open.key == key) {
             if let Some(issue) = open.issue.as_mut() {
@@ -2312,7 +2359,7 @@ impl BoardModel {
         // По умолчанию подставляем очередь текущей доски: чаще всего задачу
         // создают там, где сейчас смотрят.
         let queue = self
-            .issues
+            .board_cards()
             .iter()
             .find_map(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()))
             .unwrap_or_default();
@@ -2680,7 +2727,7 @@ impl BoardModel {
     /// действительно работает, а не всех сотрудников организации.
     pub fn active_users(&self) -> std::collections::HashSet<String> {
         let mut active = std::collections::HashSet::new();
-        for issue in &self.issues {
+        for issue in self.board_cards() {
             if let Some(user) = &issue.assignee {
                 active.insert(user.id.clone());
             }
@@ -2936,7 +2983,7 @@ impl BoardModel {
     /// Открывает диалог добавления связи.
     pub fn open_link_dialog(&mut self) {
         let queue = self
-            .issues
+            .board_cards()
             .iter()
             .find_map(|issue| issue.queue.as_ref().map(|queue| queue.key.clone()))
             .unwrap_or_default();
@@ -3259,7 +3306,7 @@ impl BoardModel {
             return false;
         };
 
-        self.issues.iter().any(|known| {
+        self.board_cards().iter().any(|known| {
             known
                 .queue
                 .as_ref()
@@ -4017,6 +4064,13 @@ mod tests {
             has_more: false,
         });
         model.open_issue(key("A-1"));
+        model.config.last_watch = Some("2026-12-09 10:00:00".to_owned());
+        model.config.watch_version = WATCH_SNAPSHOT_VERSION;
+        model.apply_watch(vec![issue("A-1")]);
+        assert!(
+            !model.notifications.is_empty(),
+            "у старой организации было уведомление"
+        );
 
         let effects = model.switch_organization(SavedOrganization::new(
             "bpf1",
@@ -4028,6 +4082,18 @@ mod tests {
         assert!(model.issues.is_empty());
         assert!(model.open.is_none());
         assert_eq!(model.organization(), Some("bpf1"));
+        assert!(
+            model.config.open_issue.is_none(),
+            "после перезапуска старая задача не откроется в новой организации"
+        );
+        assert!(model.config.watch.is_empty());
+        assert!(model.config.last_watch.is_none());
+        assert!(model.notifications.is_empty());
+        model.apply_watch(vec![issue("A-1")]);
+        assert!(
+            model.notifications.is_empty(),
+            "первый снимок новой организации не сравнивается с чужим"
+        );
         assert!(matches!(
             effects.as_slice(),
             [
@@ -5500,6 +5566,23 @@ mod page_tests {
     }
 
     #[test]
+    fn loaded_page_finishes_the_loading_state() {
+        let mut model = ready();
+        model.load_more();
+        assert_eq!(model.status, Status::Loading);
+
+        model.on_event(Event::BoardPage {
+            board_id: 5,
+            page: 2,
+            issues: vec![issue("A-2")],
+            has_more: true,
+        });
+
+        assert_eq!(model.status, Status::Ready);
+        assert_ne!(model.status_line(), "Загрузка…");
+    }
+
+    #[test]
     fn duplicate_page_is_ignored() {
         let mut model = ready();
         model.on_event(Event::BoardPage {
@@ -5639,7 +5722,18 @@ mod search_tests {
             board: Board {
                 id: 5,
                 name: "Пять".to_owned(),
-                columns: Vec::new(),
+                columns: vec![
+                    ft_core::BoardColumn {
+                        id: "10".to_owned(),
+                        name: "Открыто".to_owned(),
+                        statuses: vec![EntityRef::new("1", "open", "Открыт")],
+                    },
+                    ft_core::BoardColumn {
+                        id: "11".to_owned(),
+                        name: "В работе".to_owned(),
+                        statuses: vec![EntityRef::new("2", "inProgress", "В работе")],
+                    },
+                ],
                 use_ranking: false,
             },
             issues: vec![issue("A-1", "Рельеф участка", "", None)],
@@ -5827,6 +5921,153 @@ mod search_tests {
             model.issues[0].key.as_str(),
             "A-9",
             "результаты поиска остаются на месте"
+        );
+    }
+
+    #[test]
+    fn new_issue_during_search_goes_to_the_board_not_the_results() {
+        let mut model = model();
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-9", "Рельеф", "", None)],
+        });
+
+        let mut created = issue("A-10", "Новая задача", "", None);
+        created.comments_count = 0;
+        model.on_event(Event::IssueCreated(Some(Box::new(created))));
+
+        assert!(model.is_searching());
+        assert_eq!(
+            model
+                .issues
+                .iter()
+                .map(|card| card.key.as_str())
+                .collect::<Vec<_>>(),
+            ["A-9"],
+            "новая задача не подмешивается в результаты чужого запроса"
+        );
+        assert!(
+            model
+                .board_issues
+                .iter()
+                .any(|card| card.key.as_str() == "A-10"),
+            "новая задача сразу попадает в полный список доски"
+        );
+
+        model.search("");
+
+        assert!(!model.is_searching());
+        assert_eq!(model.issues[0].key.as_str(), "A-10");
+        assert!(model.issues.iter().any(|card| card.key.as_str() == "A-1"));
+    }
+
+    #[test]
+    fn linked_issue_during_search_goes_to_the_board_not_the_results() {
+        let mut model = model();
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-9", "Рельеф", "", None)],
+        });
+
+        model.on_event(Event::LinkedIssueCreated {
+            key: key("A-1"),
+            issue: Box::new(issue("A-11", "Связанная", "", None)),
+            link: Err("связь не добавилась".to_owned()),
+        });
+
+        assert_eq!(model.issues.len(), 1, "результаты поиска не изменились");
+        assert!(model
+            .board_issues
+            .iter()
+            .any(|card| card.key.as_str() == "A-11"));
+        model.search("");
+        assert!(model.issues.iter().any(|card| card.key.as_str() == "A-11"));
+    }
+
+    #[test]
+    fn saved_title_during_search_stays_updated_after_clearing_it() {
+        let mut model = model();
+        model.open_issue(key("A-1"));
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-1", "Рельеф участка", "", None)],
+        });
+
+        model.start_title_edit();
+        model.save_title("Новое название".to_owned());
+        model.on_event(Event::Saved {
+            key: key("A-1"),
+            field: SavedField::Title,
+            issue: Box::new(issue("A-1", "Новое название", "", None)),
+        });
+
+        assert_eq!(
+            model.issues[0].summary, "Новое название",
+            "видимая карточка обновлена сразу"
+        );
+        model.search("");
+        assert_eq!(
+            model.issues[0].summary, "Новое название",
+            "после возврата к доске сохранённый заголовок не откатывается"
+        );
+    }
+
+    #[test]
+    fn moved_card_during_search_keeps_its_status_after_clearing_it() {
+        let mut model = model();
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-1", "Рельеф участка", "", None)],
+        });
+
+        let effects = model.move_issue_to_status(&key("A-1"), "inProgress");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Worker(Command::MoveIssue { to_status, .. })] if to_status == "inProgress"
+        ));
+        model.on_event(Event::IssueMoved { key: key("A-1") });
+
+        model.search("");
+        assert_eq!(
+            model.issues[0].status.key, "inProgress",
+            "перенос не откатывается после очистки поиска"
+        );
+    }
+
+    #[test]
+    fn comment_added_during_search_updates_the_board_counter() {
+        let mut model = model();
+        model.open_issue(key("A-1"));
+        model.search("рельеф");
+        model.on_event(Event::BoardSearch {
+            board_id: 5,
+            request_id: 2,
+            issues: vec![issue("A-1", "Рельеф участка", "", None)],
+        });
+
+        model.on_event(Event::CommentAdded {
+            key: key("A-1"),
+            comment: Comment {
+                id: "7".to_owned(),
+                long_id: None,
+                text: "Новый комментарий".to_owned(),
+                author: None,
+                created_at: None,
+            },
+        });
+
+        model.search("");
+        assert_eq!(
+            model.issues[0].comments_count, 1,
+            "счётчик комментариев сохраняется и на карточке доски"
         );
     }
 }

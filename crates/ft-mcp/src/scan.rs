@@ -93,6 +93,11 @@ fn walk_blocks(blocks: &[Block], context: &str, visitor: &mut Visitor) {
                     }
                 }
             }
+            Block::Cut { title, content } => {
+                walk_inlines(title, context, visitor);
+                walk_blocks(content, context, visitor);
+            }
+            Block::DesignBlock { content, .. } => walk_blocks(content, context, visitor),
             Block::Image { source, alt, .. } => push_image(source, alt, context, visitor),
             Block::Code(_) | Block::Rule => {}
         }
@@ -197,6 +202,18 @@ mod tests {
     fn nested_markup_is_walked() {
         let description = "- **жирный**\n  - ![внутри](https://example.test/c.png)";
         assert_eq!(images(description, &[]).len(), 1);
+    }
+
+    #[test]
+    fn cut_and_design_block_are_walked() {
+        let description = "{% block padding=s border=dashed %}\n\n\
+                           {% cut \"Файлы\" %}\n\n\
+                           ![схема](https://api.tracker.yandex.net/v3/issues/A-1/attachments/10/a.png)\n\n\
+                           :file[лог](https://api.tracker.yandex.net/v3/issues/A-1/attachments/11/log.txt){type=\"text/plain\"}\n\n\
+                           {% endcut %}\n\n\
+                           {% endblock %}";
+        assert_eq!(images(description, &[]).len(), 1);
+        assert_eq!(files(description, &[]).len(), 1);
     }
 
     #[test]

@@ -18,20 +18,94 @@ pub fn remove(text: &str, id: &str) -> (String, usize) {
     }
     let removed = spans.len();
 
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (start, mut end) in spans {
-        // Ссылка стояла посреди фразы: убираем один из двух пробелов,
-        // иначе на её месте останется двойной.
-        if text[..start].ends_with(' ') && text[end..].starts_with(' ') {
-            end += 1;
-        }
-        result.push_str(&text[cursor..start]);
-        cursor = end;
-    }
-    result.push_str(&text[cursor..]);
+    let mut result = text.to_owned();
+    // Правки идут справа налево, чтобы позиции ещё не обработанных ссылок
+    // не сдвигались. Чистим только шов на месте удалённой ссылки: остальной
+    // текст, включая значимые пробелы и пустые строки, остаётся как был.
+    for (start, end) in spans.into_iter().rev() {
+        let line_start = result[..start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = result[end..].find('\n').map_or(result.len(), |at| end + at);
+        let standalone =
+            result[line_start..start].trim().is_empty() && result[end..line_end].trim().is_empty();
 
-    (tidy(&result), removed)
+        let (delete_start, delete_end) = if standalone {
+            if line_end < result.len() {
+                // Ссылка занимала всю строку — убираем её вместе с переводом
+                // строки. Соседние пустые строки подчистит collapse_gap.
+                (line_start, line_end + 1)
+            } else {
+                (line_start, line_end)
+            }
+        } else {
+            (start, end)
+        };
+
+        result.replace_range(delete_start..delete_end, "");
+        if standalone {
+            collapse_gap(&mut result, delete_start);
+        } else {
+            clean_inline_seam(&mut result, delete_start);
+        }
+    }
+
+    (result, removed)
+}
+
+/// Оставляет на месте удалённой отдельной строки не больше одной пустой.
+fn collapse_gap(text: &mut String, seam: usize) {
+    let bytes = text.as_bytes();
+    let mut left = seam;
+    while left > 0 && matches!(bytes[left - 1], b'\n' | b'\r') {
+        left -= 1;
+    }
+    let mut right = seam;
+    while right < bytes.len() && matches!(bytes[right], b'\n' | b'\r') {
+        right += 1;
+    }
+    if left == right {
+        return;
+    }
+
+    let replacement = if left == 0 || right == text.len() {
+        String::new()
+    } else {
+        let mut kept = String::new();
+        let run = &text[left..right];
+        let bytes = run.as_bytes();
+        let mut at = 0;
+        let mut lines = 0;
+        while at < bytes.len() && lines < 2 {
+            if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') {
+                kept.push_str("\r\n");
+                at += 2;
+            } else {
+                kept.push(bytes[at] as char);
+                at += 1;
+            }
+            lines += 1;
+        }
+        kept
+    };
+    text.replace_range(left..right, &replacement);
+}
+
+/// Чистит пробелы вокруг ссылки, удалённой из середины строки.
+fn clean_inline_seam(text: &mut String, seam: usize) {
+    let left_trimmed = text[..seam].trim_end_matches([' ', '\t']).len();
+    let right_trimmed = text.len() - text[seam..].trim_start_matches([' ', '\t']).len();
+    let at_line_start = left_trimmed == 0 || text[..left_trimmed].ends_with(['\n', '\r']);
+    let at_line_end =
+        right_trimmed == text.len() || text[right_trimmed..].starts_with(['\n', '\r']);
+
+    if at_line_start || at_line_end {
+        // Ссылка была в начале или в конце строки: пробелы, отделявшие её,
+        // после удаления стали бы висячими.
+        text.replace_range(left_trimmed..right_trimmed, "");
+    } else if left_trimmed < seam && right_trimmed > seam {
+        // Ссылка стояла между словами с пробелами с обеих сторон: из двух
+        // разделителей оставляем один.
+        text.remove(seam);
+    }
 }
 
 /// Заменяет ссылки на вложение `id` готовой разметкой.
@@ -122,38 +196,6 @@ fn markup_start(text: &str, url_at: usize) -> Option<usize> {
     Some(start)
 }
 
-/// Приводит текст в порядок после удаления ссылки.
-///
-/// Убирает пробелы в конце строк и не оставляет больше одной пустой строки
-/// подряд: ссылки обычно дописывались отдельными строками.
-fn tidy(text: &str) -> String {
-    let mut lines = Vec::new();
-    let mut blank = 0;
-
-    for line in text.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            blank += 1;
-            if blank > 1 {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        lines.push(line);
-    }
-
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    let first = lines
-        .iter()
-        .position(|line| !line.is_empty())
-        .unwrap_or(lines.len());
-    lines.drain(..first);
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +266,27 @@ mod tests {
         let (result, removed) = remove(&text, "2938");
         assert_eq!(removed, 2);
         assert_eq!(result, "ещё раз");
+    }
+
+    #[test]
+    fn removing_a_reference_does_not_reformat_the_rest_of_the_text() {
+        let text = format!(
+            "жёсткий перенос  \n\n{FILE}\n\n\
+             Код с отступами   \n\n\n\n```\n\
+             строка внутри блока   \n\n\n\n\
+             ```\n\nКонец"
+        );
+        let (result, removed) = remove(&text, "2938");
+
+        assert_eq!(removed, 1);
+        assert_eq!(
+            result,
+            "жёсткий перенос  \n\n\
+             Код с отступами   \n\n\n\n```\n\
+             строка внутри блока   \n\n\n\n\
+             ```\n\nКонец",
+            "меняется только строка с вложением и пустая строка на её месте"
+        );
     }
 
     #[test]

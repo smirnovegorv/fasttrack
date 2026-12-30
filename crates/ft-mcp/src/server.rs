@@ -545,7 +545,6 @@ impl FtMcp {
 
 #[tool_handler(
     name = "fasttracker",
-    version = "0.6.0",
     instructions = "Инструменты FastTracker дают доступ к задачам Яндекс Трекера из запущенного \
                     приложения: список задач текущей доски, карточка задачи с комментариями и \
                     вложениями, картинки и файлы, правка текста и любых полей, перевод по \
@@ -658,6 +657,17 @@ mod tests {
 
         let initialized = post(handle.addr(), Some("secret"), None, INITIALIZE);
         assert_eq!(initialized.status, 200, "{}", initialized.body);
+        let (_, payload) = initialized
+            .body
+            .split_once("\r\n\r\n")
+            .expect("HTTP-ответ с телом");
+        let info: serde_json::Value =
+            serde_json::from_str(payload.trim()).expect("ответ initialize — JSON");
+        assert_eq!(
+            info["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION"),
+            "версия MCP-сервера не должна отставать от версии пакета"
+        );
 
         let listed = post(handle.addr(), Some("secret"), None, LIST_TOOLS);
         assert_eq!(listed.status, 200, "{}", listed.body);

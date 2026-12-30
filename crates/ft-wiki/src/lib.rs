@@ -45,6 +45,68 @@ pub enum Block {
         alt: String,
         width: Option<u32>,
     },
+    /// Сворачиваемый блок YFM: `{% cut "Заголовок" %} … {% endcut %}`.
+    Cut {
+        /// Заголовок ката. В нём работает строчная разметка Markdown.
+        title: Vec<Inline>,
+        content: Vec<Block>,
+    },
+    /// Блок оформления YFM: `{% block … %} … {% endblock %}`.
+    DesignBlock {
+        style: DesignBlockStyle,
+        content: Vec<Block>,
+    },
+}
+
+/// Параметры блока оформления YFM. Значения, не указанные в разметке,
+/// остаются по умолчанию — как и в веб-клиенте.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignBlockStyle {
+    pub align: BlockAlign,
+    pub width: Option<u32>,
+    pub padding: u8,
+    pub border: BlockBorder,
+    pub border_size: u8,
+    pub border_color: BlockBorderColor,
+}
+
+impl Default for DesignBlockStyle {
+    fn default() -> Self {
+        Self {
+            align: BlockAlign::Left,
+            width: None,
+            padding: 0,
+            border: BlockBorder::None,
+            border_size: 1,
+            border_color: BlockBorderColor::Default,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockBorder {
+    #[default]
+    None,
+    Solid,
+    Dashed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockBorderColor {
+    #[default]
+    Default,
+    Info,
+    Tip,
+    Warning,
+    Alert,
 }
 
 /// Пункт списка.
@@ -86,6 +148,15 @@ pub enum Inline {
 
 /// Разбирает описание задачи.
 pub fn parse(text: &str) -> Document {
+    let segments = parse_directives(text);
+    Document {
+        blocks: segments_into_blocks(segments),
+    }
+}
+
+/// Разбирает кусок без блочных директив: им может быть и содержимое блока,
+/// и заголовок ката, где директивы не нужны.
+fn parse_markdown(text: &str) -> Document {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -98,6 +169,381 @@ pub fn parse(text: &str) -> Document {
     builder.finish()
 }
 
+/// Часть текста между блочными директивами YFM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    Markdown(String),
+    Directive {
+        kind: DirectiveKind,
+        children: Vec<Segment>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DirectiveKind {
+    Cut { title: Vec<Inline> },
+    DesignBlock { style: DesignBlockStyle },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectiveTag {
+    Cut,
+    DesignBlock,
+}
+
+struct OpenDirective {
+    tag: DirectiveTag,
+    args: String,
+    children: Vec<Segment>,
+}
+
+/// Разбивает текст на обычный Markdown и блоки YFM.
+///
+/// Директивы бывают только отдельной строкой и не работают внутри блоков
+/// кода. Неизвестные теги остаются обычным текстом, незакрытый известный блок
+/// заканчивается в конце текста: потерять содержимое из-за опечатки нельзя.
+fn parse_directives(text: &str) -> Vec<Segment> {
+    let mut root = Vec::new();
+    let mut stack: Vec<OpenDirective> = Vec::new();
+    let mut markdown = String::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches('\n').trim_end_matches('\r');
+
+        if let Some((marker, length)) = fence {
+            markdown.push_str(raw_line);
+            if is_fence_end(line, marker, length) {
+                fence = None;
+            }
+            continue;
+        }
+
+        if let Some(open) = fence_start(line) {
+            fence = Some(open);
+            markdown.push_str(raw_line);
+            continue;
+        }
+
+        let Some((tag, args)) = directive_line(line) else {
+            markdown.push_str(raw_line);
+            continue;
+        };
+
+        let tag = tag.to_ascii_lowercase();
+        let opens = match tag.as_str() {
+            "cut" => Some(DirectiveTag::Cut),
+            "block" => Some(DirectiveTag::DesignBlock),
+            _ => None,
+        };
+
+        if let Some(tag) = opens {
+            flush_markdown(&mut markdown, &mut root, &mut stack);
+            stack.push(OpenDirective {
+                tag,
+                args: args.to_owned(),
+                children: Vec::new(),
+            });
+            continue;
+        }
+
+        let closes = match tag.as_str() {
+            "endcut" => Some(DirectiveTag::Cut),
+            "endblock" => Some(DirectiveTag::DesignBlock),
+            _ => None,
+        };
+
+        if let Some(tag) = closes {
+            let matches_top = stack.last().is_some_and(|open| open.tag == tag);
+            if matches_top {
+                flush_markdown(&mut markdown, &mut root, &mut stack);
+                if let Some(open) = stack.pop() {
+                    let segment = finish_directive(open);
+                    push_segment(&mut root, &mut stack, segment);
+                }
+                continue;
+            }
+        }
+
+        // Неизвестный тег или закрывающий тег не от того блока — это текст.
+        markdown.push_str(raw_line);
+    }
+
+    flush_markdown(&mut markdown, &mut root, &mut stack);
+    // Оборванная разметка не должна проглатывать остаток текста.
+    while let Some(open) = stack.pop() {
+        let segment = finish_directive(open);
+        push_segment(&mut root, &mut stack, segment);
+    }
+    root
+}
+
+fn flush_markdown(markdown: &mut String, root: &mut Vec<Segment>, stack: &mut [OpenDirective]) {
+    if markdown.is_empty() {
+        return;
+    }
+    let text = std::mem::take(markdown);
+    push_segment(root, stack, Segment::Markdown(text));
+}
+
+fn push_segment(root: &mut Vec<Segment>, stack: &mut [OpenDirective], segment: Segment) {
+    match stack.last_mut() {
+        Some(open) => open.children.push(segment),
+        None => root.push(segment),
+    }
+}
+
+fn finish_directive(open: OpenDirective) -> Segment {
+    let kind = match open.tag {
+        DirectiveTag::Cut => DirectiveKind::Cut {
+            title: parse_inlines(&cut_title(&open.args)),
+        },
+        DirectiveTag::DesignBlock => DirectiveKind::DesignBlock {
+            style: block_style(&open.args),
+        },
+    };
+    Segment::Directive {
+        kind,
+        children: open.children,
+    }
+}
+
+fn segments_into_blocks(segments: Vec<Segment>) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for segment in segments {
+        match segment {
+            Segment::Markdown(text) => blocks.extend(parse_markdown(&text).blocks),
+            Segment::Directive { kind, children } => {
+                let content = segments_into_blocks(children);
+                match kind {
+                    DirectiveKind::Cut { title } => blocks.push(Block::Cut { title, content }),
+                    DirectiveKind::DesignBlock { style } => {
+                        blocks.push(Block::DesignBlock { style, content });
+                    }
+                }
+            }
+        }
+    }
+    blocks.into_iter().flat_map(promote_images).collect()
+}
+
+/// Разбирает текст только как строчную разметку — для заголовка ката.
+fn parse_inlines(text: &str) -> Vec<Inline> {
+    let mut inlines = Vec::new();
+    for block in parse_markdown(text).blocks {
+        match block {
+            Block::Paragraph(content) | Block::Heading { content, .. } => {
+                if !inlines.is_empty() && !content.is_empty() {
+                    inlines.push(Inline::Text(" ".to_owned()));
+                }
+                inlines.extend(content);
+            }
+            _ => {}
+        }
+    }
+    inlines
+}
+
+/// Строка директивы: только отдельная строка с отступом не больше трёх
+/// пробелов. Возвращает имя тега и остаток после него.
+fn directive_line(line: &str) -> Option<(&str, &str)> {
+    let content = line.trim_end();
+    let trimmed = content.trim_start_matches(' ');
+    if content.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let inner = trimmed.strip_prefix("{%")?.strip_suffix("%}")?.trim();
+    let mut parts = inner.splitn(2, char::is_whitespace);
+    let tag = parts.next()?;
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || symbol == '_' || symbol == '-')
+    {
+        return None;
+    }
+    Some((tag, parts.next().unwrap_or_default().trim()))
+}
+
+fn fence_start(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let length = trimmed
+        .chars()
+        .take_while(|symbol| *symbol == marker)
+        .count();
+    if length < 3 {
+        return None;
+    }
+    // У backtick-фенса строка с обратными кавычками в info string — это
+    // inline-код, а не начало блока кода. Иначе следующий за такой строкой
+    // кат или блок оформления уже не распознавался бы.
+    if marker == '`' && trimmed[length..].contains('`') {
+        return None;
+    }
+    Some((marker, length))
+}
+
+fn is_fence_end(line: &str, marker: char, length: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let count = trimmed
+        .chars()
+        .take_while(|symbol| *symbol == marker)
+        .count();
+    count >= length && trimmed[count..].trim().is_empty()
+}
+
+/// Заголовок ката — строка в кавычках; внутри допустимы кавычки с обратным
+/// слешем. Без кавычек берём остаток как есть.
+fn cut_title(args: &str) -> String {
+    let args = args.trim();
+    let mut chars = args.chars();
+    if chars.next() != Some('"') {
+        return args.to_owned();
+    }
+
+    let mut title = String::new();
+    let mut escaped = false;
+    let mut closed = false;
+    for symbol in chars {
+        if escaped {
+            match symbol {
+                'n' => title.push('\n'),
+                't' => title.push('\t'),
+                other => title.push(other),
+            }
+            escaped = false;
+        } else if symbol == '\\' {
+            escaped = true;
+        } else if symbol == '"' {
+            closed = true;
+            break;
+        } else {
+            title.push(symbol);
+        }
+    }
+    if closed {
+        title
+    } else {
+        args.to_owned()
+    }
+}
+
+/// Атрибуты `key=value` из открывающего тега `{% block … %}`.
+fn block_style(args: &str) -> DesignBlockStyle {
+    let mut style = DesignBlockStyle::default();
+    for token in split_args(args) {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = unquote(value.trim());
+        match key.as_str() {
+            "align" => {
+                style.align = match value.to_ascii_lowercase().as_str() {
+                    "center" => BlockAlign::Center,
+                    "right" => BlockAlign::Right,
+                    _ => BlockAlign::Left,
+                };
+            }
+            "width" => {
+                style.width = value.parse::<u32>().ok().filter(|width| *width > 0);
+            }
+            "padding" => {
+                if let Some(padding) = size_value(
+                    &value,
+                    &[("xs", 4), ("s", 8), ("m", 12), ("l", 16), ("xl", 20)],
+                ) {
+                    style.padding = padding;
+                }
+            }
+            "border" => {
+                style.border = match value.to_ascii_lowercase().as_str() {
+                    "solid" => BlockBorder::Solid,
+                    "dashed" => BlockBorder::Dashed,
+                    _ => BlockBorder::None,
+                };
+            }
+            "bordersize" => {
+                if let Some(size) = size_value(&value, &[("xs", 1), ("s", 2), ("m", 4), ("l", 6)]) {
+                    style.border_size = size;
+                }
+            }
+            "bordercolor" => {
+                style.border_color = match value.to_ascii_lowercase().as_str() {
+                    "info" => BlockBorderColor::Info,
+                    "tip" => BlockBorderColor::Tip,
+                    "warning" => BlockBorderColor::Warning,
+                    "alert" => BlockBorderColor::Alert,
+                    _ => BlockBorderColor::Default,
+                };
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
+fn split_args(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for symbol in args.chars() {
+        if let Some(quote_symbol) = quote {
+            token.push(symbol);
+            if escaped {
+                escaped = false;
+            } else if symbol == '\\' {
+                escaped = true;
+            } else if symbol == quote_symbol {
+                quote = None;
+            }
+        } else if symbol == '"' || symbol == '\'' {
+            quote = Some(symbol);
+            token.push(symbol);
+        } else if symbol.is_whitespace() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+        } else {
+            token.push(symbol);
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn unquote(value: &str) -> String {
+    if value.len() >= 2 {
+        let first = value.as_bytes()[0];
+        let last = value.as_bytes()[value.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return value[1..value.len() - 1].to_owned();
+        }
+    }
+    value.to_owned()
+}
+
+fn size_value(value: &str, named: &[(&str, u8)]) -> Option<u8> {
+    let lower = value.to_ascii_lowercase();
+    if let Some((_, size)) = named.iter().find(|(name, _)| *name == lower) {
+        return Some(*size);
+    }
+    lower.parse::<u8>().ok()
+}
+
 /// Приводит YFM к виду, который понимает CommonMark.
 ///
 /// Расхождения с CommonMark, которые встречаются в задачах:
@@ -106,9 +552,150 @@ pub fn parse(text: &str) -> Document {
 /// - атрибуты YFM после ссылки: `[текст](адрес){type="…"}`;
 /// - неразрывный пробел `&nbsp;`, которым в Трекере разводят абзацы.
 fn normalize_yfm(text: &str) -> String {
-    let text = text.replace("&nbsp;", "\u{a0}");
+    let (prefix, protected, code) = protect_code(text);
+    let text = protected.replace("&nbsp;", "\u{a0}");
     let images = normalize_image_sizes(&text);
-    strip_attributes(&normalize_file_roles(&images))
+    let mut normalized = strip_attributes(&normalize_file_roles(&images));
+    for (index, original) in code.iter().enumerate() {
+        normalized = normalized.replace(&code_token(&prefix, index), original);
+    }
+    normalized
+}
+
+fn code_token(prefix: &str, index: usize) -> String {
+    format!("{prefix}{index}__")
+}
+
+/// Заменяет блоки и отрезки кода временными метками.
+///
+/// Нормализация YFM ищет свои конструкции по всему тексту. Внутри кода это
+/// обычные символы: трогать их нельзя, иначе пример разметки в описании
+/// задачи показывался бы уже переписанным. Метки не содержат символов,
+/// за которые цепляются преобразования (`[`, `]`, `(`, `{`, пробелы и `&`),
+/// а префикс выбирается так, чтобы его не было в исходном тексте.
+fn protect_code(text: &str) -> (String, String, Vec<String>) {
+    let mut prefix = "__FT_CODE_".to_owned();
+    while text.contains(&prefix) {
+        prefix.push('_');
+    }
+
+    let mut ranges = Vec::new();
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut indented: Option<usize> = None;
+    let mut previous_blank = true;
+    let mut offset = 0;
+
+    for raw_line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += raw_line.len();
+        let end = offset;
+        let line = raw_line.trim_end_matches('\n').trim_end_matches('\r');
+
+        if let Some((marker, length, fence_start)) = fence {
+            if is_fence_end(line, marker, length) {
+                ranges.push((fence_start, end));
+                fence = None;
+            }
+            previous_blank = false;
+            continue;
+        }
+
+        if let Some(code_start) = indented {
+            if line.trim().is_empty() || is_indented_code(line) {
+                continue;
+            }
+            ranges.push((code_start, start));
+            indented = None;
+        }
+
+        if let Some((marker, length)) = fence_start(line) {
+            fence = Some((marker, length, start));
+            previous_blank = false;
+            continue;
+        }
+        if is_indented_code(line) && previous_blank {
+            indented = Some(start);
+            previous_blank = false;
+            continue;
+        }
+        previous_blank = line.trim().is_empty();
+    }
+
+    if let Some((_, _, fence_start)) = fence {
+        ranges.push((fence_start, text.len()));
+    }
+    if let Some(code_start) = indented {
+        ranges.push((code_start, text.len()));
+    }
+
+    let mut code = Vec::new();
+    let mut protected = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        protect_inline_code(&text[cursor..start], &prefix, &mut code, &mut protected);
+        let token = code_token(&prefix, code.len());
+        code.push(text[start..end].to_owned());
+        protected.push_str(&token);
+        cursor = end;
+    }
+    protect_inline_code(&text[cursor..], &prefix, &mut code, &mut protected);
+    (prefix, protected, code)
+}
+
+fn is_indented_code(line: &str) -> bool {
+    line.starts_with('\t') || line.starts_with("    ")
+}
+
+/// Прячет inline-код между метками, не трогая текст вокруг.
+fn protect_inline_code(text: &str, prefix: &str, code: &mut Vec<String>, protected: &mut String) {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+
+        let open_start = index;
+        while index < bytes.len() && bytes[index] == b'`' {
+            index += 1;
+        }
+        let open_length = index - open_start;
+
+        let mut search = index;
+        let mut close_end = None;
+        while search < bytes.len() {
+            if bytes[search] != b'`' {
+                search += 1;
+                continue;
+            }
+            let run_start = search;
+            while search < bytes.len() && bytes[search] == b'`' {
+                search += 1;
+            }
+            if search - run_start == open_length {
+                close_end = Some(search);
+                break;
+            }
+        }
+
+        let Some(close_end) = close_end else {
+            // Непарная серия кавычек — обычный текст. Идём дальше: следующая
+            // серия может оказаться началом настоящего inline-кода.
+            continue;
+        };
+
+        protected.push_str(&text[cursor..open_start]);
+        let token = code_token(prefix, code.len());
+        code.push(text[open_start..close_end].to_owned());
+        protected.push_str(&token);
+        cursor = close_end;
+        index = close_end;
+    }
+
+    protected.push_str(&text[cursor..]);
 }
 
 /// Убирает размер картинки из адреса: `![alt](адрес =400x)`.
@@ -178,7 +765,9 @@ fn normalize_file_roles(text: &str) -> String {
 
         let after_name = &after[name_end + 1..];
         if !after_name.starts_with('(') {
-            result.push_str(&rest[..start + ROLE.len()]);
+            // Префикс до `:file[` уже добавлен выше; дописываем только саму
+            // роль, иначе обычный текст с `:file[` задвоился бы.
+            result.push_str(ROLE);
             rest = after;
             continue;
         }
@@ -276,6 +865,11 @@ fn collect_images(blocks: &[Block], sources: &mut Vec<String>) {
                     }
                 }
             }
+            Block::Cut { title, content } => {
+                collect_inline_images(title, sources);
+                collect_images(content, sources);
+            }
+            Block::DesignBlock { content, .. } => collect_images(content, sources),
             Block::Code(_) | Block::Rule => {}
         }
     }
@@ -939,6 +1533,182 @@ mod tests {
     }
 
     #[test]
+    fn block_with_cut_is_parsed_and_cut_title_keeps_markdown() {
+        let source = "{% block padding=s border=dashed %}\n\n\
+                      {% cut \"**Причина.** `foo`\" %}\n\n\
+                      Текст внутри ката.\n\n\
+                      {% endcut %}\n\n\
+                      {% endblock %}";
+        let parsed = blocks(parse(source));
+
+        let [Block::DesignBlock { style, content }] = parsed.as_slice() else {
+            panic!("ожидался блок оформления: {parsed:?}");
+        };
+        assert_eq!(style.padding, 8);
+        assert_eq!(style.border, BlockBorder::Dashed);
+        assert_eq!(style.border_size, 1);
+        assert_eq!(style.align, BlockAlign::Left);
+        assert_eq!(style.width, None);
+
+        let [Block::Cut { title, content }] = content.as_slice() else {
+            panic!("внутри блока ожидался кат");
+        };
+        assert_eq!(
+            title,
+            &vec![
+                Inline::Bold(text("Причина.")),
+                Inline::Text(" ".to_owned()),
+                Inline::Code("foo".to_owned()),
+            ]
+        );
+        assert_eq!(content, &vec![Block::Paragraph(text("Текст внутри ката."))]);
+    }
+
+    #[test]
+    fn block_style_reads_all_documented_attributes() {
+        let source = "{% block align=center width=600 padding=m border=solid borderSize=l borderColor=warning %}\n\
+                      Текст\n\
+                      {% endblock %}";
+        let parsed = blocks(parse(source));
+        let [Block::DesignBlock { style, .. }] = parsed.as_slice() else {
+            panic!("ожидался блок оформления");
+        };
+
+        assert_eq!(style.align, BlockAlign::Center);
+        assert_eq!(style.width, Some(600));
+        assert_eq!(style.padding, 12);
+        assert_eq!(style.border, BlockBorder::Solid);
+        assert_eq!(style.border_size, 6);
+        assert_eq!(style.border_color, BlockBorderColor::Warning);
+    }
+
+    #[test]
+    fn cut_without_block_and_multiple_cuts() {
+        let source = "{% cut \"Первый\" %}\n\nодин\n\n{% endcut %}\n\n\
+                      {% cut \"Второй\" %}\n\nдва\n\n{% endcut %}";
+        let parsed = blocks(parse(source));
+        assert_eq!(parsed.len(), 2);
+        assert!(matches!(&parsed[0], Block::Cut { title, .. } if title == &text("Первый")));
+        assert!(matches!(&parsed[1], Block::Cut { title, .. } if title == &text("Второй")));
+    }
+
+    #[test]
+    fn directives_inside_code_fence_stay_code() {
+        let source = "```yfm\n{% cut \"не кат\" %}\n{% endcut %}\n```";
+        let parsed = blocks(parse(source));
+        let [Block::Code(code)] = parsed.as_slice() else {
+            panic!("ожидался блок кода: {parsed:?}");
+        };
+        assert!(code.contains("{% cut \"не кат\" %}"));
+        assert!(code.contains("{% endcut %}"));
+    }
+
+    #[test]
+    fn yfm_normalization_does_not_touch_code() {
+        let source = "```\n\
+                      :file[лог](https://example/log){type=\"text/plain\"}\n\
+                      ![x](https://example/a.png =400x)\n\
+                      ```\n\n\
+                      `[текст](https://example/){target=_blank}` и `a&nbsp;b`";
+        let parsed = blocks(parse(source));
+        let [Block::Code(code), Block::Paragraph(inline), ..] = parsed.as_slice() else {
+            panic!("ожидались блок кода и абзац: {parsed:?}");
+        };
+        assert_eq!(
+            code,
+            ":file[лог](https://example/log){type=\"text/plain\"}\n\
+             ![x](https://example/a.png =400x)"
+        );
+        let codes: Vec<&str> = inline
+            .iter()
+            .filter_map(|part| match part {
+                Inline::Code(code) => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            ["[текст](https://example/){target=_blank}", "a&nbsp;b"],
+            "inline-код показывается как написан"
+        );
+    }
+
+    #[test]
+    fn yfm_normalization_does_not_touch_indented_code() {
+        let source = "Пример:\n\n    :file[лог](https://example/log){type=\"text/plain\"}";
+        let parsed = blocks(parse(source));
+        let Some(Block::Code(code)) = parsed.last() else {
+            panic!("ожидался блок кода: {parsed:?}");
+        };
+        assert_eq!(code, ":file[лог](https://example/log){type=\"text/plain\"}");
+    }
+
+    #[test]
+    fn inline_directive_text_is_not_a_block() {
+        let parsed = blocks(parse("Текст {% cut \"не кат\" %} и `{% endblock %}`"));
+        assert!(!parsed
+            .iter()
+            .any(|block| matches!(block, Block::Cut { .. } | Block::DesignBlock { .. })));
+        let Block::Paragraph(content) = &parsed[0] else {
+            panic!("ожидался абзац");
+        };
+        let rendered = plain_text(content);
+        assert!(rendered.contains("{% cut"));
+        assert!(rendered.contains("{% endblock %}"));
+    }
+
+    #[test]
+    fn unknown_directive_stays_text() {
+        let parsed = blocks(parse(
+            "{% note info \"Подсказка\" %}\n\nтекст\n\n{% endnote %}",
+        ));
+        assert!(!parsed
+            .iter()
+            .any(|block| matches!(block, Block::Cut { .. } | Block::DesignBlock { .. })));
+        let rendered: String = parsed
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(content) => Some(plain_text(content)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered.contains("{% note info"));
+        assert!(rendered.contains("{% endnote %}"));
+    }
+
+    #[test]
+    fn unclosed_cut_keeps_its_content() {
+        let parsed = blocks(parse("до\n\n{% cut \"обрыв\" %}\n\nвнутри"));
+        let Some(Block::Cut { content, .. }) = parsed.last() else {
+            panic!("незакрытый кат всё равно должен быть катом: {parsed:?}");
+        };
+        assert_eq!(content, &vec![Block::Paragraph(text("внутри"))]);
+    }
+
+    #[test]
+    fn images_inside_cut_are_collected() {
+        let document = parse(
+            "{% cut \"схема\" %}\n\n![схема](/ajax/v2/attachments/1311?inline=true =400x)\n\n{% endcut %}",
+        );
+        assert_eq!(
+            document.image_sources(),
+            vec!["/ajax/v2/attachments/1311?inline=true".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cut_title_handles_escaped_quotes() {
+        let parsed = blocks(parse(
+            "{% cut \"Заголовок \\\"в кавычках\\\"\" %}\n\nтекст\n\n{% endcut %}",
+        ));
+        let [Block::Cut { title, .. }] = parsed.as_slice() else {
+            panic!("ожидался кат");
+        };
+        assert_eq!(title, &text("Заголовок \"в кавычках\""));
+    }
+
+    #[test]
     fn real_description_from_tracker() {
         let source = "http://author.nbpublish.com/urb/article_35029.html\n\n\
                       ![image.png](/ajax/v2/attachments/1311?inline=true =400x)\n\
@@ -988,6 +1758,30 @@ mod tests {
                 source: "/ajax/v2/attachments/6424?inline=true".to_owned(),
                 name: "BACKEND-1243-thinning.pdf".to_owned(),
             }])]
+        );
+    }
+
+    #[test]
+    fn text_that_only_resembles_a_file_role_is_not_duplicated() {
+        let parsed = blocks(parse("до :file[имя] после"));
+        assert_eq!(
+            parsed,
+            vec![Block::Paragraph(vec![Inline::Text(
+                "до :file[имя] после".to_owned()
+            )])]
+        );
+    }
+
+    #[test]
+    fn inline_code_with_three_backticks_does_not_open_a_fence() {
+        let parsed = blocks(parse(
+            "```код```\n\n{% cut \"обрыв\" %}\n\nвнутри\n\n{% endcut %}",
+        ));
+        assert!(
+            parsed
+                .iter()
+                .any(|block| matches!(block, Block::Cut { .. })),
+            "после inline-кода кат должен остаться катом: {parsed:?}"
         );
     }
 

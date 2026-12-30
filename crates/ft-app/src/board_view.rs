@@ -712,6 +712,16 @@ fn card(
         .as_ref()
         .and_then(|(_, target)| target.clone());
 
+    // Клик и контекстное меню должны работать по всей карточке, включая
+    // верхнюю строку и полосу родителя. Эти участки заняты ручками
+    // перетаскивания, поэтому отдельный `body` под ними кликов уже не видит;
+    // объединяем ответы, иначе клик по ключу/приоритету и правый клик по
+    // заголовку пропадали бы.
+    let mut card_response = body.union(grip.clone());
+    if let Some((response, _)) = &parent_handle {
+        card_response = card_response.union(response.clone());
+    }
+
     if grip.dragged()
         || parent_handle
             .as_ref()
@@ -731,7 +741,7 @@ fn card(
     // Правая кнопка открывает меню карточки. Действие возвращаем наверх:
     // окно само решит, что делать с ссылкой или назначением.
     let mut menu = None;
-    let _ = egui::Popup::context_menu(&body).show(|ui| {
+    let _ = egui::Popup::context_menu(&card_response).show(|ui| {
         ui.set_min_width(220.0);
 
         if ui.button("Открыть").clicked() {
@@ -771,7 +781,7 @@ fn card(
     });
 
     ui.add_space(CARD_GAP);
-    let open = parent_open.or_else(|| body.clicked().then(|| issue.key.clone()));
+    let open = parent_open.or_else(|| card_response.clicked().then(|| issue.key.clone()));
     (open, menu)
 }
 
@@ -1029,6 +1039,82 @@ mod tests {
     #[test]
     fn card_without_parent_has_no_strip() {
         assert_eq!(parent_caption(&issue_with_parent(None)), None);
+    }
+
+    fn card_frame(
+        ctx: &egui::Context,
+        issue: &Issue,
+        events: Vec<egui::Event>,
+    ) -> (Option<IssueKey>, Rect) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 500.0))),
+            events,
+            ..Default::default()
+        };
+        let mut opened = None;
+        let mut header = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(280.0);
+            opened = card(ui, issue, None, None, false, None).0;
+            header = ui
+                .ctx()
+                .read_response(ui.make_persistent_id(("card_head", issue.key.as_str())))
+                .map_or(Rect::NOTHING, |response| response.rect);
+        });
+        output.textures_delta.clear();
+        (opened, header)
+    }
+
+    fn click_card_header(
+        ctx: &egui::Context,
+        issue: &Issue,
+        button: egui::PointerButton,
+    ) -> Option<IssueKey> {
+        let (_, header) = card_frame(ctx, issue, Vec::new());
+        let pos = header.center();
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        card_frame(ctx, issue, vec![egui::Event::PointerMoved(pos)]);
+        card_frame(ctx, issue, vec![event(true)]);
+        let (opened, _) = card_frame(ctx, issue, vec![event(false)]);
+        card_frame(ctx, issue, Vec::new());
+        opened
+    }
+
+    #[test]
+    fn click_on_card_header_opens_the_issue() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let issue = issue_with_parent(None);
+
+        let (_, header) = card_frame(&ctx, &issue, Vec::new());
+        assert!(header.is_positive(), "верхняя строка карточки нарисована");
+        let opened = click_card_header(&ctx, &issue, egui::PointerButton::Primary);
+
+        assert_eq!(
+            opened,
+            Some(issue.key.clone()),
+            "заголовок — часть карточки, а не только ручка перетаскивания"
+        );
+    }
+
+    #[test]
+    fn context_menu_opens_on_card_header() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let issue = issue_with_parent(None);
+
+        click_card_header(&ctx, &issue, egui::PointerButton::Secondary);
+        card_frame(&ctx, &issue, Vec::new());
+
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "правая кнопка по заголовку должна открывать меню карточки"
+        );
     }
 
     #[test]
